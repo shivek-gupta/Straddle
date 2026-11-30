@@ -89,7 +89,7 @@ def index():
 
 @app.route("/manifest.json")
 def manifest():
-    manifest_path = Path("static/manifest.json")
+    manifest_path = getattr(config, "PROJECT_ROOT", Path(".")) / "static" / "manifest.json"
     if manifest_path.exists():
         content = manifest_path.read_text(encoding="utf-8")
         resp = Response(content, mimetype="application/manifest+json")
@@ -100,18 +100,22 @@ def manifest():
 
 @app.route("/sw.js")
 def service_worker():
-    sw_path = Path("static/sw.js")
+    sw_path = getattr(config, "PROJECT_ROOT", Path(".")) / "static" / "sw.js"
     if sw_path.exists():
         content = sw_path.read_text(encoding="utf-8")
         resp = Response(content, mimetype="application/javascript")
         resp.headers["Service-Worker-Allowed"] = "/"
-        resp.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
+        resp.headers["Cache-Control"] = "no-cache"
         return resp
     return Response("// no-op sw", mimetype="application/javascript")
 
 
 @app.after_request
 def add_cache_headers(response):
+    path = getattr(request, "path", "") or ""
+    if path == "/manifest.json" or path.startswith("/static/icons/"):
+        response.headers["Cache-Control"] = "public, max-age=86400"
+        return response
     response.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
     response.headers["Pragma"] = "no-cache"
     response.headers["Expires"] = "0"

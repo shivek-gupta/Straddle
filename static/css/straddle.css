@@ -11677,6 +11677,99 @@ input[type="checkbox"]:checked + .tradeable-toggle-switch .toggle-circle {
     }
 }
 
+/* ==========================================================
+   ALGO BUILDER & SUB-PANELS PORTRAIT MOBILE FIX (<= 768px)
+   Prevents lines, grids, and fields from getting cut off in portrait.
+   ========================================================== */
+@media (max-width: 768px) {
+    /* Never clip Algo builder cards or accordion bodies horizontally */
+    #straddleSubView_settings,
+    #straddleSettingsPanel,
+    #straddleSettingsPanel .straddle-card,
+    #straddleSettingsPanel .straddle-collapsible-body,
+    #straddleSubView_terminal .straddle-card {
+        max-width: 100% !important;
+        overflow-x: visible !important;
+        box-sizing: border-box !important;
+    }
+
+    /* Wrap all inline-flex / flex rows inside Algo Builder & Modals */
+    #straddleSettingsPanel [style*="display:flex"],
+    #straddleSettingsPanel [style*="display: flex"],
+    #straddleSettingsPanel [style*="display:inline-flex"],
+    #straddleSettingsPanel [style*="display: inline-flex"],
+    .straddle-modal-body [style*="display:flex"],
+    .straddle-modal-body [style*="display: flex"],
+    .straddle-modal-body [style*="display:inline-flex"],
+    .straddle-modal-body [style*="display: inline-flex"] {
+        flex-wrap: wrap !important;
+        max-width: 100% !important;
+        box-sizing: border-box !important;
+    }
+
+    /* Collapse multi-column Algo & P&L grids cleanly on portrait/tablet */
+    .pnl-main-layout {
+        grid-template-columns: 1fr !important;
+    }
+
+    #straddleSettingsPanel [style*="grid-template-columns"] {
+        grid-template-columns: 1fr !important;
+    }
+
+    /* Ensure labels, spans, inputs, and selects wrap & stay inside viewport */
+    #straddleSettingsPanel label,
+    #straddleSettingsPanel span,
+    #straddleSettingsPanel .straddle-input,
+    #straddleSettingsPanel .straddle-select,
+    #straddleSettingsPanel .straddle-form-input,
+    #straddleSettingsPanel select,
+    #straddleSettingsPanel input[type="text"],
+    #straddleSettingsPanel input[type="number"],
+    #straddleSettingsPanel input[type="time"] {
+        max-width: 100% !important;
+        box-sizing: border-box !important;
+        white-space: normal !important;
+        word-break: break-word !important;
+    }
+
+    /* Keep leg builder & positions tables horizontally scrollable inside their wrapper */
+    #sec_builder_legs .straddle-table-wrap,
+    #straddleSubView_terminal .straddle-table-wrap,
+    .straddle-table-wrap {
+        width: 100% !important;
+        max-width: 100% !important;
+        overflow-x: auto !important;
+        -webkit-overflow-scrolling: touch !important;
+        display: block !important;
+    }
+
+    /* Collapse multi-column modal grids in portrait mobile */
+    @supports (display: grid) {
+        .straddle-modal-body [style*="grid-template-columns:repeat(3"],
+        .straddle-modal-body [style*="grid-template-columns: repeat(3"],
+        .straddle-modal-body [style*="grid-template-columns:repeat(4"],
+        .straddle-modal-body [style*="grid-template-columns: repeat(4"],
+        .straddle-modal-body [style*="grid-template-columns:1fr 1fr 1fr"],
+        .straddle-modal-body [style*="grid-template-columns: 1fr 1fr 1fr"],
+        .straddle-modal-body [style*="grid-template-columns:1.2fr 1fr"] {
+            grid-template-columns: 1fr !important;
+        }
+    }
+}
+
+@media (max-width: 520px) {
+    .straddle-modal-body [style*="grid-template-columns:1fr 1fr"],
+    .straddle-modal-body [style*="grid-template-columns: 1fr 1fr"] {
+        grid-template-columns: 1fr !important;
+    }
+
+    /* Ensure Algo Builder accordion bodies have comfortable mobile padding */
+    #straddleSettingsPanel .straddle-collapsible-body {
+        padding: 10px 8px !important;
+    }
+}
+
+
 
 
 

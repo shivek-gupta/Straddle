@@ -20,14 +20,9 @@ self.addEventListener('activate', (event) => {
 });
 
 self.addEventListener('fetch', (event) => {
-  // Real-time API requests and non-GET requests bypass cache completely
+  // Always use network-first strategy for real-time live trading data & dashboard
   if (event.request.method !== 'GET') return;
-  const url = new URL(event.request.url);
-  if (url.pathname.startsWith('/api/') || url.pathname.startsWith('/ws')) {
-    return;
-  }
 
-  // Network-first strategy for live trading dashboard
   event.respondWith(
     fetch(event.request)
       .then((networkResponse) => {

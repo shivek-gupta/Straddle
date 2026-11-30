@@ -6549,6 +6549,8 @@
                 const isStandalone = window.matchMedia("(display-mode: standalone)").matches || window.navigator.standalone;
                 if (isStandalone) {
                     safeStraddleToast("Straddle Pro is already running as an installed app.", "info");
+                } else if (!window.isSecureContext) {
+                    safeStraddleToast("Chrome blocks 1-click PWA install on plain HTTP IPs. Use Chrome ⋮ -> Cast, save, and share -> Create shortcut (Open as window), or access via HTTPS.", "warning");
                 } else {
                     safeStraddleToast("In Chrome: open ⋮ menu -> 'Cast, save, and share' -> 'Install StraddlePro...' (or Add to Home screen on Android).", "info");
                 }
