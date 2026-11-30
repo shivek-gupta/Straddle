@@ -11588,5 +11588,95 @@ input[type="checkbox"]:checked + .tradeable-toggle-switch .toggle-circle {
     border-color: rgba(255, 255, 255, 0.22) !important;
 }
 
+/* ==========================================================
+   MOBILE VIEW POLISH & PWA STANDALONE SAFE-AREA (<= 768px)
+   Strictly scoped to mobile viewports; desktop (> 768px) untouched.
+   ========================================================== */
+@media (max-width: 768px) {
+    .straddle-topbar {
+        padding: 6px 8px calc(6px + env(safe-area-inset-top, 0px)) 8px !important;
+        gap: 6px !important;
+        flex-wrap: wrap !important;
+    }
+
+    .straddle-topbar-right,
+    .straddle-topbar-left {
+        flex-wrap: wrap !important;
+        gap: 5px !important;
+        max-width: 100% !important;
+    }
+
+    #topbarSettingsDropdown,
+    #topbarAssetDropdown {
+        max-width: calc(100vw - 16px) !important;
+        right: 0 !important;
+    }
+
+    .straddle-modal-dialog,
+    .straddle-modal-card {
+        width: calc(100vw - 16px) !important;
+        max-width: calc(100vw - 16px) !important;
+        max-height: 92dvh !important;
+        display: flex !important;
+        flex-direction: column !important;
+        border-radius: 12px !important;
+    }
+
+    .straddle-modal-body {
+        max-height: calc(92dvh - 116px) !important;
+        overflow-y: auto !important;
+        -webkit-overflow-scrolling: touch !important;
+        padding: 12px !important;
+    }
+
+    .straddle-modal-footer {
+        flex-wrap: wrap !important;
+        gap: 8px !important;
+        padding: 10px 12px calc(10px + env(safe-area-inset-bottom, 0px)) 12px !important;
+    }
+
+    .straddle-modal-footer .straddle-btn {
+        flex: 1 1 auto !important;
+        min-height: 38px !important;
+        justify-content: center !important;
+    }
+
+    .straddle-btn,
+    .straddle-sys-btn,
+    .topbar-pill-btn {
+        min-height: 34px !important;
+        padding: 5px 9px !important;
+        font-size: 11px !important;
+    }
+
+    .straddle-form-input,
+    .straddle-input,
+    .straddle-select {
+        min-height: 36px !important;
+        font-size: 13px !important;
+    }
+
+    .straddle-card {
+        border-radius: 10px !important;
+    }
+
+    .straddle-main {
+        padding-bottom: calc(20px + env(safe-area-inset-bottom, 0px)) !important;
+    }
+}
+
+@media (max-width: 520px) {
+    #modalKotakSettings .straddle-modal-body > div[style*="grid-template-columns"],
+    #modalTelegramSettings .straddle-modal-body > div[style*="grid-template-columns"] {
+        grid-template-columns: 1fr !important;
+    }
+
+    .straddle-brand-sub,
+    .hide-on-xs {
+        display: none !important;
+    }
+}
+
+
 
 

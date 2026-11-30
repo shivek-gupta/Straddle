@@ -131,8 +131,28 @@ def get_last_auth_error() -> str:
     return _LAST_AUTH_ERROR
 
 
-def send_telegram_notification(message: str) -> bool:
-    """Send alert to user Telegram."""
+def _get_telegram_pref(category: str, default: bool = False) -> bool:
+    """Read Telegram notification category preference from straddle_state.json."""
+    try:
+        state_file = getattr(config, "STRADDLE_STATE_FILE", None)
+        if state_file and state_file.exists():
+            with open(state_file, "r", encoding="utf-8") as f:
+                st = json.load(f)
+            tg = st.get("telegram_settings") or {}
+            if not tg.get("enabled", True):
+                return False
+            cats = tg.get("categories") or {}
+            if category in cats:
+                return bool(cats[category])
+    except Exception:
+        pass
+    return default
+
+
+def send_telegram_notification(message: str, category: str = "auth_events") -> bool:
+    """Send alert to user Telegram if enabled for the given category."""
+    if not _get_telegram_pref(category, default=(category == "errors")):
+        return False
     token = getattr(config, "TELEGRAM_BOT_TOKEN", "")
     chat_id = getattr(config, "TELEGRAM_CHAT_ID", "")
     if not token or not chat_id:
@@ -373,15 +393,15 @@ def get_authenticated_client(force: bool = False) -> Optional[NeoAPI]:
             save_cached_session(session_data)
 
             msg = "Kotak Neo Auto-Login Successful\nUCC: " + str(ucc) + "\nTime: " + now_ist().strftime("%d-%b-%Y %H:%M:%S IST")
-            send_telegram_notification(msg)
+            send_telegram_notification(msg, category="auth_events")
             print(f"[{now_ist().strftime('%H:%M:%S')}] [KOTAK-AUTH] Login successful! Session established with verified 2FA trading permissions.")
             return _ACTIVE_CLIENT
 
         except Exception as e:
             _LAST_AUTH_ERROR = str(e)
             logger.error(f"[Kotak Auth] Auto-login failed: {e}")
-            err_msg = "Kotak Neo Auto-Login Failed\nError: " + str(e) + "\nTime: " + now_ist().strftime("%d-%b-%Y %H:%M:%S IST")
-            send_telegram_notification(err_msg)
+            err_msg = "🚨 Kotak Neo Auto-Login Failed\nError: " + str(e) + "\nTime: " + now_ist().strftime("%d-%b-%Y %H:%M:%S IST")
+            send_telegram_notification(err_msg, category="errors")
             return None
 
 

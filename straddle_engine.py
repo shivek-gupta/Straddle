@@ -2011,11 +2011,119 @@ class StraddleManager:
                     break
             return enriched
 
-    def _send_telegram_alert(self, message: str):
-        """Dispatches an asynchronous Telegram notification alert if configured."""
+    DEFAULT_TELEGRAM_SETTINGS = {
+        "enabled": True,
+        "bot_token": "",
+        "chat_id": "",
+        "categories": {
+            "errors": True,
+            "unexpected_cancellations": True,
+            "margin_safety": True,
+            "sl_target_hits": False,
+            "order_fills": False,
+            "auth_events": False,
+            "system_events": False,
+        },
+    }
+
+    def get_telegram_settings(self) -> Dict[str, Any]:
+        """Return merged Telegram notification preferences and effective config status."""
+        saved = self._state.get("telegram_settings") or {}
+        cats = dict(self.DEFAULT_TELEGRAM_SETTINGS["categories"])
+        if isinstance(saved.get("categories"), dict):
+            for k in cats:
+                if k in saved["categories"]:
+                    cats[k] = bool(saved["categories"][k])
+
+        env_token = os.environ.get("TELEGRAM_BOT_TOKEN") or getattr(config, "TELEGRAM_BOT_TOKEN", "")
+        env_chat = os.environ.get("TELEGRAM_CHAT_ID") or getattr(config, "TELEGRAM_CHAT_ID", "")
+        custom_token = str(saved.get("bot_token") or self._state.get("telegram_bot_token") or "").strip()
+        custom_chat = str(saved.get("chat_id") or self._state.get("telegram_chat_id") or "").strip()
+        eff_token = custom_token or env_token
+        eff_chat = custom_chat or env_chat
+
+        return {
+            "enabled": bool(saved.get("enabled", True)),
+            "bot_token": custom_token,
+            "chat_id": custom_chat,
+            "has_effective_config": bool(eff_token and eff_chat),
+            "effective_chat_id_masked": (f"...{str(eff_chat)[-4:]}" if eff_chat else "Not Set"),
+            "categories": cats,
+        }
+
+    def update_telegram_settings(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """Persist user-configured Telegram notification preferences."""
+        with _ENGINE_LOCK:
+            current = self.get_telegram_settings()
+            new_cats = dict(current["categories"])
+            if isinstance(payload.get("categories"), dict):
+                for k in new_cats:
+                    if k in payload["categories"]:
+                        new_cats[k] = bool(payload["categories"][k])
+
+            new_cfg = {
+                "enabled": bool(payload.get("enabled", current["enabled"])),
+                "bot_token": str(payload.get("bot_token", current["bot_token"]) or "").strip(),
+                "chat_id": str(payload.get("chat_id", current["chat_id"]) or "").strip(),
+                "categories": new_cats,
+            }
+            self._state["telegram_settings"] = new_cfg
+            if new_cfg["bot_token"]:
+                self._state["telegram_bot_token"] = new_cfg["bot_token"]
+            else:
+                self._state.pop("telegram_bot_token", None)
+            if new_cfg["chat_id"]:
+                self._state["telegram_chat_id"] = new_cfg["chat_id"]
+            else:
+                self._state.pop("telegram_chat_id", None)
+            self._save_state(force=True)
+            return {"success": True, "settings": self.get_telegram_settings()}
+
+    def _is_telegram_category_enabled(self, category: str = "errors") -> bool:
+        """Check whether Telegram alerts are enabled globally and for the requested category."""
+        cfg = self.get_telegram_settings()
+        if not cfg.get("enabled", True):
+            return False
+        cats = cfg.get("categories") or {}
+        return bool(cats.get(category, category == "errors"))
+
+    def test_telegram_alert(self) -> Dict[str, Any]:
+        """Send a synchronous test notification to verify Telegram Bot Token & Chat ID."""
+        cfg = self.get_telegram_settings()
+        token = cfg.get("bot_token") or os.environ.get("TELEGRAM_BOT_TOKEN") or getattr(config, "TELEGRAM_BOT_TOKEN", "")
+        chat_id = cfg.get("chat_id") or os.environ.get("TELEGRAM_CHAT_ID") or getattr(config, "TELEGRAM_CHAT_ID", "")
+        if not token or not chat_id:
+            return {"success": False, "error": "Telegram Bot Token or Chat ID is not configured."}
+        try:
+            import urllib.request
+            url = f"https://api.telegram.org/bot{token}/sendMessage"
+            text = (
+                "✅ *[STRADDLE PRO] Telegram Test Alert*\n"
+                f"• Status: `Connected & Active`\n"
+                f"• Errors Alerts: `{'ON' if cfg['categories'].get('errors') else 'OFF'}`\n"
+                f"• Time: `{now_ist_str()}`"
+            )
+            payload = json.dumps({
+                "chat_id": str(chat_id),
+                "text": text,
+                "parse_mode": "Markdown",
+                "disable_web_page_preview": True,
+            }).encode("utf-8")
+            req = urllib.request.Request(url, data=payload, headers={"Content-Type": "application/json"})
+            with urllib.request.urlopen(req, timeout=6.0) as resp:
+                if resp.status == 200:
+                    return {"success": True, "message": "Test alert sent to Telegram!"}
+                return {"success": False, "error": f"Telegram HTTP {resp.status}"}
+        except Exception as e:
+            return {"success": False, "error": str(e)}
+
+    def _send_telegram_alert(self, message: str, category: str = "errors"):
+        """Dispatches an asynchronous Telegram notification alert if configured & enabled for category."""
+        if not self._is_telegram_category_enabled(category):
+            return
         def _post_telegram():
-            token = os.environ.get("TELEGRAM_BOT_TOKEN") or self._state.get("telegram_bot_token") or getattr(config, "TELEGRAM_BOT_TOKEN", "")
-            chat_id = os.environ.get("TELEGRAM_CHAT_ID") or self._state.get("telegram_chat_id") or getattr(config, "TELEGRAM_CHAT_ID", "")
+            token = self._state.get("telegram_bot_token") or os.environ.get("TELEGRAM_BOT_TOKEN") or getattr(config, "TELEGRAM_BOT_TOKEN", "")
+            chat_id = self._state.get("telegram_chat_id") or os.environ.get("TELEGRAM_CHAT_ID") or getattr(config, "TELEGRAM_CHAT_ID", "")
             if not token or not chat_id:
                 return
             try:
@@ -2082,7 +2190,7 @@ class StraddleManager:
             f"• *Reason:* {clean_msg}\n"
             f"• *Time:* `{now_ist_str()}`"
         )
-        self._send_telegram_alert(tg_text)
+        self._send_telegram_alert(tg_text, category="errors")
 
     # ==========================================================
     # Option Instruments & Expiry Discovery
@@ -10303,7 +10411,8 @@ class StraddleManager:
             f"• Benchmark Minute: `{hh_mm}`\n"
             f"• Candle Close Ref Price: *₹{ref_price:.2f}* (Entry Fill: ₹{ent_p:.2f})\n"
             f"• New Stoploss: *₹{pos.get('sl_price', 0):.2f}*\n"
-            f"• New Target: *₹{pos.get('target_price', 0):.2f}*"
+            f"• New Target: *₹{pos.get('target_price', 0):.2f}*",
+            category="order_fills"
         )
         self._save_strategies()
         self._save_state(force=True)
@@ -11145,7 +11254,8 @@ class StraddleManager:
             f"• Strategy: `{strat.get('name')}`\n"
             f"• Open Positions: `{len(open_positions)}`\n"
             f"• Auto-Exit Countdown: *{grace_sec} SECONDS*\n"
-            f"Algo will auto square-off all open positions in {grace_sec}s to prevent naked risk unless cancelled from dashboard."
+            f"Algo will auto square-off all open positions in {grace_sec}s to prevent naked risk unless cancelled from dashboard.",
+            category="margin_safety"
         )
         return True
 
@@ -11191,7 +11301,8 @@ class StraddleManager:
                 f"🛑 *[MANUAL SQUARE OFF] Margin Auto-Exit Triggered Immediately!*\n"
                 f"• Strategy: `{strat.get('name')}`\n"
                 f"• All {len(open_positions)} open positions squared off immediately.\n"
-                f"• Click [Reset Algo] once funds are replenished."
+                f"• Click [Reset Algo] once funds are replenished.",
+                category="margin_safety"
             )
             return {"success": True, "message": f"Successfully squared off {len(open_positions)} open positions."}
 
@@ -11221,7 +11332,8 @@ class StraddleManager:
             self._send_telegram_alert(
                 f"ℹ️ *[SAFETY GUARD] Margin Auto-Exit Cancelled by Trader!*\n"
                 f"• Strategy: `{strat.get('name')}`\n"
-                f"• Open positions retained and will remain active under live monitoring."
+                f"• Open positions retained and will remain active under live monitoring.",
+                category="margin_safety"
             )
             return {"success": True, "message": "Margin auto-exit countdown cancelled. Positions kept open."}
 
@@ -17168,7 +17280,8 @@ class StraddleManager:
                                         f"• Leg: `{pos.get('symbol')}`\n"
                                         f"• Status: Target order cancelled on broker.\n"
                                         f"• Auto-Handling: *ACTIVE*\n"
-                                        f"• Protection: Algo transitioned to Platform monitoring (Target: ₹{pos.get('target_price', 0):.2f}) & will auto-exit on hit."
+                                        f"• Protection: Algo transitioned to Platform monitoring (Target: ₹{pos.get('target_price', 0):.2f}) & will auto-exit on hit.",
+                                        category="unexpected_cancellations"
                                     )
                                     self._save_state(force=True)
                         else:
@@ -17213,7 +17326,8 @@ class StraddleManager:
                                             f"• Leg: `{pos.get('symbol')}`\n"
                                             f"• Status: Target order cancelled on broker.\n"
                                             f"• Auto-Handling: *ACTIVE*\n"
-                                            f"• Protection: Algo transitioned to Platform monitoring (Target: ₹{pos.get('target_price', 0):.2f}) & will auto-exit on hit."
+                                            f"• Protection: Algo transitioned to Platform monitoring (Target: ₹{pos.get('target_price', 0):.2f}) & will auto-exit on hit.",
+                                            category="unexpected_cancellations"
                                         )
                                         self._save_state(force=True)
                             except Exception:
@@ -17289,7 +17403,8 @@ class StraddleManager:
                                             f"• Leg: `{pos.get('symbol')}`\n"
                                             f"• Status: Stoploss order cancelled by Client or Broker.\n"
                                             f"• Auto-Handling: *ACTIVE*\n"
-                                            f"• Protection: Algo transitioned to Platform monitoring (SL: ₹{pos.get('sl_price', 0):.2f}) & will auto-exit on trigger breach."
+                                            f"• Protection: Algo transitioned to Platform monitoring (SL: ₹{pos.get('sl_price', 0):.2f}) & will auto-exit on trigger breach.",
+                                            category="unexpected_cancellations"
                                         )
                                         self._save_state(force=True)
                         else:
@@ -17337,7 +17452,8 @@ class StraddleManager:
                                                 f"• Leg: `{pos.get('symbol')}`\n"
                                                 f"• Status: Stoploss order cancelled by Client or Broker.\n"
                                                 f"• Auto-Handling: *ACTIVE*\n"
-                                                f"• Protection: Algo transitioned to Platform monitoring (SL: ₹{pos.get('sl_price', 0):.2f}) & will auto-exit on trigger breach."
+                                                f"• Protection: Algo transitioned to Platform monitoring (SL: ₹{pos.get('sl_price', 0):.2f}) & will auto-exit on trigger breach.",
+                                                category="unexpected_cancellations"
                                             )
                                             self._save_state(force=True)
                             except Exception:
@@ -17347,7 +17463,7 @@ class StraddleManager:
                         # Cancel SL order on broker (One Cancels Other - handles multi-slice IDs and sweeps orderbook)
                         self._cancel_leg_broker_orders(pos, broker, cancel_sl=True, cancel_target=False)
                         exit_p_oco = float(pos.get("avg_exit_price") or pos.get("target_price") or ltp or 0.0)
-                        oco_pnl = round((exit_p_oco - entry_price) * qty if side == "BUY" else (entry_price - exit_p_oco) * qty, 2) if entry_price > 0 and exit_p_oco > 0 else float(pos.get("mtm") or 0.0)
+                        oco_pnl = round(((exit_p_oco - entry_price) if side == "BUY" else (entry_price - exit_p_oco)) * qty * pos_pnl_mult, 2) if entry_price > 0 and exit_p_oco > 0 else float(pos.get("mtm") or 0.0)
                         pos["status"] = "COMPLETE"
                         pos["_exit_in_progress"] = False
                         pos["avg_exit_price"] = exit_p_oco
@@ -17370,7 +17486,7 @@ class StraddleManager:
                         # Cancel Target order on broker (One Cancels Other - handles multi-slice IDs and sweeps orderbook)
                         self._cancel_leg_broker_orders(pos, broker, cancel_sl=False, cancel_target=True)
                         exit_p_oco = float(pos.get("avg_exit_price") or pos.get("sl_price") or ltp or 0.0)
-                        oco_pnl = round((exit_p_oco - entry_price) * qty if side == "BUY" else (entry_price - exit_p_oco) * qty, 2) if entry_price > 0 and exit_p_oco > 0 else float(pos.get("mtm") or 0.0)
+                        oco_pnl = round(((exit_p_oco - entry_price) if side == "BUY" else (entry_price - exit_p_oco)) * qty * pos_pnl_mult, 2) if entry_price > 0 and exit_p_oco > 0 else float(pos.get("mtm") or 0.0)
                         pos["status"] = "COMPLETE"
                         pos["_exit_in_progress"] = False
                         pos["avg_exit_price"] = exit_p_oco

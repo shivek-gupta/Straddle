@@ -122,6 +122,27 @@ def add_cache_headers(response):
 # KOTAK NEO AUTHENTICATION ROUTES
 # ==========================================================
 
+@app.route("/api/straddle/telegram_settings", methods=["GET", "POST"])
+def api_straddle_telegram_settings():
+    try:
+        mgr = get_straddle_manager()
+        if request.method == "POST":
+            data = request.get_json(silent=True) or {}
+            return jsonify(mgr.update_telegram_settings(data))
+        return jsonify({"success": True, "settings": mgr.get_telegram_settings()})
+    except Exception as e:
+        return jsonify({"success": False, "error": str(e)}), 500
+
+
+@app.route("/api/straddle/telegram_test", methods=["POST"])
+def api_straddle_telegram_test():
+    try:
+        mgr = get_straddle_manager()
+        return jsonify(mgr.test_telegram_alert())
+    except Exception as e:
+        return jsonify({"success": False, "error": str(e)}), 500
+
+
 @app.route("/api/kotak/status", methods=["GET"])
 def api_kotak_status():
     try:
