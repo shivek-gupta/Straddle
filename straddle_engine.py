@@ -13894,9 +13894,14 @@ class StraddleManager:
 
                 strike = float(o.get("strike", 0.0))
                 if strike <= 0 and opt_type != "FUT":
-                    stk_match = re.findall(r"\b(\d{2,6})\b", sym_upper)
-                    if stk_match:
-                        strike = float(stk_match[0])
+                    # Support both spaced ("NIFTY 25800 CE") and compact ("NIFTY26D0125800CE") symbols
+                    compact_m = re.search(r"(\d{4,6})(?=CE|PE)", sym_upper)
+                    if compact_m:
+                        strike = float(compact_m.group(1))
+                    else:
+                        stk_match = re.findall(r"\b(\d{2,6})\b", sym_upper)
+                        if stk_match:
+                            strike = float(stk_match[0])
 
                 if opt_type == "FUT":
                     u_fut_orders.append({"qty": qty, "lots": lots, "side": side, "price": prc})
@@ -14008,24 +14013,34 @@ class StraddleManager:
             else:
                 buy_prem_tot = sum(u_buy_premiums)
 
-                def _spread_margin_for_wing(wing_pts: float) -> float:
-                    if wing_pts <= 100.0:
-                        r_pct = 0.75
-                    elif wing_pts >= 1000.0:
-                        r_pct = max(0.05, 0.107 - min(0.05, (wing_pts - 1000.0) / 2000.0))
-                    else:
-                        r_pct = 0.75 - ((wing_pts - 100.0) / 900.0) * (0.75 - 0.107)
-                    return max(30000.0, round(base_naked_lot * (1.0 - r_pct), 2))
-
+                # Exact NSE/SEBI Hedged SPAN + Exposure Calculation:
+                # 1. Hedged SPAN per lot = min(base_span_lot, wing_pts * lot_size)
+                #    (max loss of a credit spread is strictly bounded by its wing width)
                 ce_wing_pts = (u_ce_wing_risk / max(1, u_ce_hedged_qty)) if u_ce_hedged_qty > 0 else 0.0
                 pe_wing_pts = (u_pe_wing_risk / max(1, u_pe_hedged_qty)) if u_pe_hedged_qty > 0 else 0.0
-                ce_spread_lot = _spread_margin_for_wing(ce_wing_pts) if u_hedged_ce_lots > 0 else 0.0
-                pe_spread_lot = _spread_margin_for_wing(pe_wing_pts) if u_hedged_pe_lots > 0 else 0.0
+                ce_span_lot = min(base_span_lot, round(ce_wing_pts * curr_lot_size, 2)) if u_hedged_ce_lots > 0 else 0.0
+                pe_span_lot = min(base_span_lot, round(pe_wing_pts * curr_lot_size, 2)) if u_hedged_pe_lots > 0 else 0.0
+
+                # 2. NSE Exposure Margin = 2% of contract notional per short leg (uses live spot if available)
+                try:
+                    live_sp = float(self._get_underlying_spot_price(u_und) or 0.0)
+                except Exception:
+                    live_sp = 0.0
+                if live_sp > 0:
+                    exp_per_short_lot = round(0.02 * live_sp * curr_lot_size, 2)
+                else:
+                    exp_per_short_lot = base_exp_lot
 
                 # A. Iron Condor / Iron Butterfly Component (both CE and PE wings hedged)
+                #    SPAN is max(CE_wing, PE_wing) since both sides cannot expire ITM simultaneously;
+                #    NSE charges 2% Exposure on each short leg (2 * exp_per_short_lot).
                 condor_lots = min(u_hedged_ce_lots, u_hedged_pe_lots)
                 excess_ce_spread_lots = u_hedged_ce_lots - condor_lots
                 excess_pe_spread_lots = u_hedged_pe_lots - condor_lots
+
+                condor_span = max(ce_span_lot, pe_span_lot) * condor_lots
+                excess_span = (ce_span_lot * excess_ce_spread_lots) + (pe_span_lot * excess_pe_spread_lots)
+                hedged_exposure = (u_hedged_ce_lots + u_hedged_pe_lots) * exp_per_short_lot
 
                 # B. Naked Straddle / Strangle (1x worst-case SPAN + 2x Exposure per paired CE+PE)
                 unhedged_straddle_lots = min(u_unhedged_ce_lots, u_unhedged_pe_lots)
@@ -14033,31 +14048,17 @@ class StraddleManager:
                 naked_single_pe_lots = u_unhedged_pe_lots - unhedged_straddle_lots
                 naked_rem_lots = naked_single_ce_lots + naked_single_pe_lots + u_total_fut_lots + u_total_other_short_lots
 
-                straddle_lot_margin = base_span_lot + (2.0 * base_exp_lot)
-                naked_lots_margin = (unhedged_straddle_lots * straddle_lot_margin) + (naked_rem_lots * base_naked_lot)
+                straddle_lot_margin = base_span_lot + (2.0 * exp_per_short_lot)
+                naked_lots_margin = (unhedged_straddle_lots * straddle_lot_margin) + (naked_rem_lots * (base_span_lot + exp_per_short_lot))
 
                 if condor_lots > 0 or excess_ce_spread_lots > 0 or excess_pe_spread_lots > 0:
                     has_hedge_benefit = True
 
-                # 1. Required Margin (Upfront capital required to enter without broker rejection)
-                dom_condor_lot = max(ce_spread_lot, pe_spread_lot)
-                u_req_margin = (
-                    (dom_condor_lot * condor_lots)
-                    + (ce_spread_lot * excess_ce_spread_lots)
-                    + (pe_spread_lot * excess_pe_spread_lots)
-                    + naked_lots_margin
-                    + buy_prem_tot
-                )
+                # Final Margin (post-execution hedged SPAN + Exposure; short premium offsets buy premium)
+                u_final_margin = condor_span + excess_span + hedged_exposure + naked_lots_margin
 
-                # 2. Final Margin (Post-execution hedged margin after exchange cross-margin netting)
-                condor_settled_lot = round(dom_condor_lot * 0.76, 2)
-                u_final_margin = (
-                    (condor_settled_lot * condor_lots)
-                    + (ce_spread_lot * excess_ce_spread_lots)
-                    + (pe_spread_lot * excess_pe_spread_lots)
-                    + naked_lots_margin
-                    + buy_prem_tot
-                )
+                # Required Margin (upfront capital needed for BUY-first execution before SELL credit arrives)
+                u_req_margin = u_final_margin + buy_prem_tot
 
             total_required_margin += max(0.0, u_req_margin)
             total_final_margin += max(0.0, u_final_margin)
