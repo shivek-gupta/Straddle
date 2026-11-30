@@ -43,6 +43,7 @@ function canonicalUnderlying(und) {
     if (clean === "MIDCPNIFTY" || clean === "MIDCAPNIFTY" || clean === "NIFTYMIDSELECT") return "MIDCPNIFTY";
     if (clean === "SENSEX" || clean === "BSESENSEX") return "SENSEX";
     if (clean === "BANKEX" || clean === "BSEBANKEX") return "BANKEX";
+    if (clean === "CRUDEOILNSE") return "CRUDEOIL_NSE";
     if (clean === "CRUDEOIL" || clean === "CRUDE") return "CRUDEOIL";
     if (clean === "CRUDEOILM") return "CRUDEOILM";
     if (clean === "NATURALGAS" || clean === "NATGAS") return "NATURALGAS";
@@ -5016,9 +5017,14 @@ function stepLiveStrikePrice(idx, direction) {
     else if (symText.includes("BANKEX")) posUnd = "BANKEX";
     else if (symText.includes("MIDCPNIFTY")) posUnd = "MIDCPNIFTY";
     else if (symText.includes("FINNIFTY")) posUnd = "FINNIFTY";
+    else if (symText.includes("CRUDEOIL_NSE") || symText.includes("NSE_COM")) posUnd = "CRUDEOIL_NSE";
+    else if (symText.includes("CRUDEOILM")) posUnd = "CRUDEOILM";
     else if (symText.includes("CRUDEOIL")) posUnd = "CRUDEOIL";
+    else if (symText.includes("NATGASMINI")) posUnd = "NATGASMINI";
     else if (symText.includes("NATURALGAS")) posUnd = "NATURALGAS";
+    else if (symText.includes("GOLDM")) posUnd = "GOLDM";
     else if (symText.includes("GOLD")) posUnd = "GOLD";
+    else if (symText.includes("SILVERM")) posUnd = "SILVERM";
     else if (symText.includes("SILVER")) posUnd = "SILVER";
     else if (symText.includes("COPPER")) posUnd = "COPPER";
 
@@ -11689,6 +11695,7 @@ const STRADDLE_STRIKE_STEPS = {
     "BANKEX": 100,
     "CRUDEOIL": 50,
     "CRUDEOILM": 50,
+    "CRUDEOIL_NSE": 50,
     "NATURALGAS": 5,
     "NATGASMINI": 5,
     "GOLD": 500,
@@ -11707,6 +11714,7 @@ const STRADDLE_LOT_SIZES = {
     "BANKEX": 15,
     "CRUDEOIL": 100,
     "CRUDEOILM": 10,
+    "CRUDEOIL_NSE": 1,
     "NATURALGAS": 1250,
     "NATGASMINI": 250,
     "GOLD": 1,
@@ -13113,22 +13121,27 @@ function openStraddleDirectOrderModal(symbol, instrumentKey, strike, optType, si
 
     const undFromState = window._straddleState.optionChainUnderlying || "NIFTY";
     const allCommodityCandidates = [
-        "NATGASMINI", "NATURALGAS", "CRUDEOILM", "CRUDEOIL",
+        "CRUDEOIL_NSE", "NATGASMINI", "NATURALGAS", "CRUDEOILM", "CRUDEOIL",
         "SILVERM", "SILVER", "GOLDM", "GOLD", "COPPER",
         "MIDCPNIFTY", "BANKNIFTY", "FINNIFTY", "BANKEX", "SENSEX", "NIFTY"
     ];
     let und = undFromState;
     const symUpper = (symbol || "").toUpperCase();
-    for (const c of allCommodityCandidates) {
-        if (symUpper.includes(c)) {
-            und = c;
-            break;
+    const ikUpper = (instrumentKey || "").toUpperCase();
+    if (ikUpper.includes("NSE_COM") || symUpper.includes("CRUDEOIL_NSE")) {
+        und = "CRUDEOIL_NSE";
+    } else {
+        for (const c of allCommodityCandidates) {
+            if (symUpper.includes(c)) {
+                und = c;
+                break;
+            }
         }
     }
 
     const COMMODITY_LOT_DEFAULTS = {
         "GOLD": 1, "GOLDM": 100, "SILVER": 30, "SILVERM": 5,
-        "CRUDEOIL": 100, "CRUDEOILM": 10, "NATURALGAS": 1250, "NATGASMINI": 250,
+        "CRUDEOIL": 100, "CRUDEOILM": 10, "CRUDEOIL_NSE": 1, "NATURALGAS": 1250, "NATGASMINI": 250,
         "COPPER": 2500, "NIFTY": 65, "BANKNIFTY": 15, "FINNIFTY": 65,
         "MIDCPNIFTY": 120, "SENSEX": 10, "BANKEX": 15
     };
@@ -13162,7 +13175,8 @@ function openStraddleDirectOrderModal(symbol, instrumentKey, strike, optType, si
 
     const subEl = document.getElementById("directOrderSubtitle");
     const seg = ["SENSEX", "BANKEX"].includes(und) ? "BFO" : 
-                (["CRUDEOIL", "CRUDEOILM", "NATURALGAS", "NATGASMINI", "GOLD", "GOLDM", "SILVER", "SILVERM", "COPPER"].includes(und) ? "MCX" : "NFO");
+                (und === "CRUDEOIL_NSE" ? "NSE_COM" :
+                (["CRUDEOIL", "CRUDEOILM", "NATURALGAS", "NATGASMINI", "GOLD", "GOLDM", "SILVER", "SILVERM", "COPPER"].includes(und) ? "MCX" : "NFO"));
     if (subEl) subEl.textContent = `${seg} • ${und} Strike ${strike} ${optType}`;
 
     // Update LTP & Change
@@ -13428,6 +13442,7 @@ function updateOrderMarginSummary() {
         "SILVERM": 104500.0,
         "CRUDEOIL": 210000.0,
         "CRUDEOILM": 21000.0,
+        "CRUDEOIL_NSE": 210000.0,
         "NATURALGAS": 140000.0,
         "NATGASMINI": 28000.0,
         "COPPER": 285000.0,
@@ -13439,10 +13454,12 @@ function updateOrderMarginSummary() {
         "BANKEX": 114000.0
     };
 
+    const PNL_MULT_MAP = { "GOLD": 100.0, "GOLDM": 0.1, "CRUDEOIL_NSE": 100.0 };
+    const pnlMult = PNL_MULT_MAP[und] || 1.0;
     const prodMult = prod === "I" ? 0.75 : 1.0;
 
     if (isBuy) {
-        const req = qty * Math.max(0.05, priceVal);
+        const req = qty * pnlMult * Math.max(0.05, priceVal);
         reqEl.textContent = req >= 100000
             ? `₹ ${(req / 100000).toFixed(2)} L (₹${req.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })})`
             : `₹ ${req.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
@@ -17258,6 +17275,7 @@ const COMMODITY_DISPLAY_NAMES = {
     "SENSEX": "SENSEX",
     "BANKEX": "BANKEX",
     "CRUDEOIL": "Crude Oil",
+    "CRUDEOIL_NSE": "Crude Oil (NSE)",
     "NATURALGAS": "Natural Gas",
     "GOLD": "Gold",
     "SILVER": "Silver",
@@ -17276,6 +17294,7 @@ const COMMODITY_COLOR_MAP = {
     "SENSEX": "#f43f5e",
     "BANKEX": "#fb7185",
     "CRUDEOIL": "#f43f5e",
+    "CRUDEOIL_NSE": "#06b6d4",
     "NATURALGAS": "#f59e0b",
     "GOLD": "#eab308",
     "SILVER": "#94a3b8",

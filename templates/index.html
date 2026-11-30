@@ -203,6 +203,14 @@
                             </div>
                             <span class="asset-exchange">MCX</span>
                         </div>
+                        <div class="asset-dropdown-item" data-und="CRUDEOIL_NSE"
+                            onclick="selectGlobalUnderlying('CRUDEOIL_NSE'); closeTopbarAssetMenu();">
+                            <div style="display:flex; align-items:center; gap:8px;">
+                                <span class="asset-dot" style="background:#06b6d4;"></span>
+                                <span class="asset-name">Crude Oil (NSE)</span>
+                            </div>
+                            <span class="asset-exchange">NSE</span>
+                        </div>
                         <div class="asset-dropdown-item" data-und="CRUDEOILM"
                             onclick="selectGlobalUnderlying('CRUDEOILM'); closeTopbarAssetMenu();">
                             <div style="display:flex; align-items:center; gap:8px;">
@@ -628,6 +636,7 @@
                         <option value="SILVER">Silver (MCX)</option>
                         <option value="SILVERM">Silver Mini (MCX)</option>
                         <option value="CRUDEOIL">Crude Oil (MCX)</option>
+                            <option value="CRUDEOIL_NSE">Crude Oil (NSE)</option>
                         <option value="CRUDEOILM">Crude Oil Mini (MCX)</option>
                         <option value="NATURALGAS">Natural Gas (MCX)</option>
                         <option value="NATGASMINI">Natural Gas Mini (MCX)</option>
@@ -1413,6 +1422,7 @@
                                         </optgroup>
                                         <optgroup label="MCX Commodities">
                                             <option value="CRUDEOIL">CRUDE OIL</option>
+                                            <option value="CRUDEOIL_NSE">CRUDE OIL (NSE)</option>
                                             <option value="CRUDEOILM">CRUDE OIL MINI</option>
                                             <option value="NATURALGAS">NATURAL GAS</option>
                                             <option value="NATGASMINI">NATGAS MINI</option>
@@ -3226,28 +3236,45 @@
                         <div id="sec_builder_autosizing" class="straddle-collapsible-body collapsed"
                             style="display:none;">
                             <!-- Multiplier Mode & Base Cushion Control Bar (Synced with Section 1) -->
-                            <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:14px; background:#050608; border:1px solid rgba(56,189,248,0.22); border-radius:8px; padding:10px 14px; margin-bottom:12px;">
+                            <div
+                                style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:14px; background:#050608; border:1px solid rgba(56,189,248,0.22); border-radius:8px; padding:10px 14px; margin-bottom:12px;">
                                 <div style="display:flex; align-items:center; gap:16px; flex-wrap:wrap;">
                                     <div style="display:flex; align-items:center; gap:8px;">
-                                        <span style="font-size:11.5px; font-weight:700; color:#cbd5e1;">Multiplier Mode:</span>
-                                        <div style="display:inline-flex; background:#0b1120; border:1px solid #252836; border-radius:6px; overflow:hidden;">
-                                            <button type="button" id="sec8BtnMultManual" onclick="setFormMultiplierMode('MANUAL')" style="background:#2563eb; color:#fff; border:none; padding:4px 12px; font-size:11px; font-weight:800; cursor:pointer;">Manual</button>
-                                            <button type="button" id="sec8BtnMultAuto" onclick="setFormMultiplierMode('AUTO')" style="background:#161822; color:#94a3b8; border:none; padding:4px 12px; font-size:11px; font-weight:800; cursor:pointer;">Auto</button>
+                                        <span style="font-size:11.5px; font-weight:700; color:#cbd5e1;">Multiplier
+                                            Mode:</span>
+                                        <div
+                                            style="display:inline-flex; background:#0b1120; border:1px solid #252836; border-radius:6px; overflow:hidden;">
+                                            <button type="button" id="sec8BtnMultManual"
+                                                onclick="setFormMultiplierMode('MANUAL')"
+                                                style="background:#2563eb; color:#fff; border:none; padding:4px 12px; font-size:11px; font-weight:800; cursor:pointer;">Manual</button>
+                                            <button type="button" id="sec8BtnMultAuto"
+                                                onclick="setFormMultiplierMode('AUTO')"
+                                                style="background:#161822; color:#94a3b8; border:none; padding:4px 12px; font-size:11px; font-weight:800; cursor:pointer;">Auto</button>
                                         </div>
                                     </div>
 
                                     <div id="sec8GrpManualMult" style="display:flex; align-items:center; gap:8px;">
-                                        <span style="font-size:11.5px; font-weight:700; color:#94a3b8;">Lots Multiplier:</span>
-                                        <input type="number" id="sec8MultiplierInput" class="straddle-input" style="width:72px; text-align:center; font-weight:800;" value="1" min="1" max="100" oninput="syncSec8ManualMult(this.value)">
+                                        <span style="font-size:11.5px; font-weight:700; color:#94a3b8;">Lots
+                                            Multiplier:</span>
+                                        <input type="number" id="sec8MultiplierInput" class="straddle-input"
+                                            style="width:72px; text-align:center; font-weight:800;" value="1" min="1"
+                                            max="100" oninput="syncSec8ManualMult(this.value)">
                                     </div>
 
-                                    <div id="sec8GrpAutoCushion" style="display:none; align-items:center; gap:8px; flex-wrap:wrap;">
-                                        <span style="font-size:11.5px; font-weight:700; color:#94a3b8;">Base Buffer / Cushion per Lot (₹):</span>
-                                        <input type="number" id="sec8CushionMarginInput" class="straddle-input" style="width:105px; text-align:center; font-weight:800;" value="15000" min="0" step="1000" oninput="syncSec8CushionMargin(this.value)">
-                                        <span id="sec8AutoMultBadge" style="font-size:11.5px; color:#38bdf8; font-weight:800; padding:4px 8px; background:rgba(56,189,248,0.1); border:1px solid rgba(56,189,248,0.25); border-radius:4px; white-space:nowrap;">⚡ Auto: -- Lots</span>
+                                    <div id="sec8GrpAutoCushion"
+                                        style="display:none; align-items:center; gap:8px; flex-wrap:wrap;">
+                                        <span style="font-size:11.5px; font-weight:700; color:#94a3b8;">Base Buffer /
+                                            Cushion per Lot (₹):</span>
+                                        <input type="number" id="sec8CushionMarginInput" class="straddle-input"
+                                            style="width:105px; text-align:center; font-weight:800;" value="15000"
+                                            min="0" step="1000" oninput="syncSec8CushionMargin(this.value)">
+                                        <span id="sec8AutoMultBadge"
+                                            style="font-size:11.5px; color:#38bdf8; font-weight:800; padding:4px 8px; background:rgba(56,189,248,0.1); border:1px solid rgba(56,189,248,0.25); border-radius:4px; white-space:nowrap;">⚡
+                                            Auto: -- Lots</span>
                                     </div>
                                 </div>
-                                <span style="font-size:10.5px; color:#64748b;">Synced with Positions / Legs Multiplier</span>
+                                <span style="font-size:10.5px; color:#64748b;">Synced with Positions / Legs
+                                    Multiplier</span>
                             </div>
 
                             <div class="straddle-grid-3col" style="gap:14px;">
@@ -3473,6 +3500,7 @@
                             <option value="BANKNIFTY">BANKNIFTY</option>
                             <option value="SENSEX">SENSEX</option>
                             <option value="CRUDEOIL">Crude Oil (MCX)</option>
+                            <option value="CRUDEOIL_NSE">Crude Oil (NSE)</option>
                             <option value="NATURALGAS">Natural Gas (MCX)</option>
                             <option value="GOLD">Gold (MCX)</option>
                             <option value="SILVER">Silver (MCX)</option>
@@ -3639,6 +3667,7 @@
                             </optgroup>
                             <optgroup label="MCX Commodities">
                                 <option value="CRUDEOIL">Crude Oil (MCX)</option>
+                            <option value="CRUDEOIL_NSE">Crude Oil (NSE)</option>
                                 <option value="CRUDEOILM">Crude Oil Mini (MCX)</option>
                                 <option value="NATURALGAS">Natural Gas (MCX)</option>
                                 <option value="NATGASMINI">Natural Gas Mini (MCX)</option>
@@ -4097,6 +4126,7 @@
                                     <option value="SENSEX">SENSEX</option>
                                     <option value="BANKEX">BANKEX</option>
                                     <option value="CRUDEOIL">Crude Oil (MCX)</option>
+                            <option value="CRUDEOIL_NSE">Crude Oil (NSE)</option>
                                     <option value="NATURALGAS">Natural Gas (MCX)</option>
                                     <option value="GOLD">Gold (MCX)</option>
                                     <option value="SILVER">Silver (MCX)</option>
@@ -4470,6 +4500,7 @@
                                 <option value="SENSEX">SENSEX</option>
                                 <option value="BANKEX">BANKEX</option>
                                 <option value="CRUDEOIL">CRUDEOIL</option>
+                                <option value="CRUDEOIL_NSE">CRUDEOIL (NSE)</option>
                                 <option value="NATURALGAS">NATURALGAS</option>
                                 <option value="GOLD">GOLD</option>
                                 <option value="SILVER">SILVER</option>
@@ -5174,6 +5205,7 @@
                             </optgroup>
                             <optgroup label="Commodity F&O (MCX)">
                                 <option value="CRUDEOIL">Crude Oil (MCX)</option>
+                            <option value="CRUDEOIL_NSE">Crude Oil (NSE)</option>
                                 <option value="CRUDEOILM">Crude Oil Mini (MCX)</option>
                                 <option value="SILVER">Silver (MCX)</option>
                                 <option value="SILVERM">Silver Mini (MCX)</option>
@@ -5616,6 +5648,7 @@
                             <option value="SENSEX">SENSEX</option>
                             <option value="BANKEX">BANKEX</option>
                             <option value="CRUDEOIL">Crude Oil (MCX)</option>
+                            <option value="CRUDEOIL_NSE">Crude Oil (NSE)</option>
                             <option value="NATURALGAS">Natural Gas (MCX)</option>
                             <option value="GOLD">Gold (MCX)</option>
                             <option value="SILVER">Silver (MCX)</option>
@@ -6648,114 +6681,4 @@
                 </div>
                 <div
                     style="background:#0c0d12; border:1px solid #161822; border-radius:8px; padding:8px 12px; text-align:center;">
-                    <span
-                        style="color:#64748b; font-size:10px; font-weight:700; text-transform:uppercase; display:block;">Fastest
-                        / Slowest</span>
-                    <strong id="bmkFastSlowLatency"
-                        style="color:#f8fafc; font-size:13px; font-family:var(--font-mono);">0 ms / 0 ms</strong>
-                </div>
-                <div
-                    style="background:#0c0d12; border:1px solid #161822; border-radius:8px; padding:8px 12px; text-align:center;">
-                    <span
-                        style="color:#64748b; font-size:10px; font-weight:700; text-transform:uppercase; display:block;">Total
-                        Slippage (pts)</span>
-                    <strong id="bmkTotalSlippagePts"
-                        style="color:#10b981; font-size:16px; font-family:var(--font-mono);">0.00 pts</strong>
-                </div>
-                <div
-                    style="background:#0c0d12; border:1px solid #161822; border-radius:8px; padding:8px 12px; text-align:center;">
-                    <span
-                        style="color:#64748b; font-size:10px; font-weight:700; text-transform:uppercase; display:block;">Total
-                        Slippage Impact (₹)</span>
-                    <strong id="bmkTotalSlippageInr"
-                        style="color:#10b981; font-size:16px; font-family:var(--font-mono);">₹0.00</strong>
-                </div>
-                <div
-                    style="background:#0c0d12; border:1px solid #161822; border-radius:8px; padding:8px 12px; text-align:center;">
-                    <span
-                        style="color:#64748b; font-size:10px; font-weight:700; text-transform:uppercase; display:block;">Execution
-                        Health</span>
-                    <strong id="bmkHealthGrade" style="color:#10b981; font-size:14px; font-weight:800;">⚡
-                        EXCELLENT</strong>
-                </div>
-            </div>
-
-            <!-- Table -->
-            <div style="max-height:480px; overflow-y:auto; padding:12px 20px;">
-                <table style="width:100%; border-collapse:collapse; font-size:11px; font-family:var(--font-mono);">
-                    <thead>
-                        <tr
-                            style="border-bottom:1px solid #252836; color:#94a3b8; text-transform:uppercase; font-size:9.5px; text-align:left;">
-                            <th style="padding:6px 4px;">Signal Sent</th>
-                            <th style="padding:6px 4px;">Broker Sent</th>
-                            <th style="padding:6px 4px;">Exchange Filled</th>
-                            <th style="padding:6px 4px;">Symbol</th>
-                            <th style="padding:6px 4px;">Side</th>
-                            <th style="padding:6px 4px;">Action</th>
-                            <th style="padding:6px 4px; text-align:right;">Paper Fill</th>
-                            <th style="padding:6px 4px; text-align:right;">Broker Fill</th>
-                            <th style="padding:6px 4px; text-align:right;">Latency (ms)</th>
-                            <th style="padding:6px 4px; text-align:right;">Slippage (pts)</th>
-                            <th style="padding:6px 4px; text-align:right;">Impact (₹)</th>
-                            <th style="padding:6px 4px; text-align:center;">Status</th>
-                        </tr>
-                    </thead>
-                    <tbody id="bmkOrdersTbody">
-                        <tr>
-                            <td colspan="12" style="text-align:center; padding:24px; color:#64748b;">No benchmark
-                                executions recorded yet. Start live trading to observe parallel benchmark comparison.
-                            </td>
-                        </tr>
-                    </tbody>
-                </table>
-            </div>
-        </div>
-    </div>
-
-    <!-- PWA Install Prompt Handler & Service Worker Registration -->
-    <script>
-        let deferredPwaInstallPrompt = null;
-        window.addEventListener('beforeinstallprompt', (e) => {
-            e.preventDefault();
-            deferredPwaInstallPrompt = e;
-            console.log('[PWA] beforeinstallprompt event captured');
-            const installBtn = document.getElementById('pwaInstallDropdownRow');
-            if (installBtn) {
-                installBtn.style.display = 'flex';
-            }
-        });
-
-        window.addEventListener('appinstalled', () => {
-            console.log('[PWA] App successfully installed!');
-            deferredPwaInstallPrompt = null;
-        });
-
-        function triggerPwaInstall() {
-            if (deferredPwaInstallPrompt) {
-                deferredPwaInstallPrompt.prompt();
-                deferredPwaInstallPrompt.userChoice.then((choiceResult) => {
-                    if (choiceResult.outcome === 'accepted') {
-                        console.log('[PWA] User accepted installation');
-                    }
-                    deferredPwaInstallPrompt = null;
-                });
-            } else {
-                alert('📱 To install Straddle Pro as an App on your phone:\n\n1. In Chrome/Edge: Tap the 3-dots menu (⋮) in the top-right corner.\n2. Tap "Install app" or "Add to Home screen".\n3. Tap "Install" to place the golden Straddle Pro icon on your home screen.');
-            }
-        }
-
-        if ('serviceWorker' in navigator) {
-            window.addEventListener('load', () => {
-                navigator.serviceWorker.register('/sw.js').then(reg => {
-                    console.log('[PWA] Straddle Pro ServiceWorker active:', reg.scope);
-                }).catch(err => {
-                    console.debug('[PWA] ServiceWorker registration notice:', err);
-                });
-            });
-        }
-    </script>
-    <script src="/static/js/auto_sizing_ui.js?v=1"></script>
-    <script src="/static/js/algo_tooltips.js?v=2"></script>
-</body>
-
-</html>
+                    <span ... [truncated for diff preview]

@@ -56,6 +56,7 @@ STRIKE_STEPS = {
     "BANKEX": 100,
     "CRUDEOIL": 50,
     "CRUDEOILM": 50,
+    "CRUDEOIL_NSE": 50,
     "NATURALGAS": 5,
     "NATGASMINI": 5,
     "GOLD": 500,
@@ -75,6 +76,7 @@ DEFAULT_LOT_SIZES = {
     "BANKEX": 15,
     "CRUDEOIL": 100,
     "CRUDEOILM": 10,
+    "CRUDEOIL_NSE": 1,
     "NATURALGAS": 1250,
     "NATGASMINI": 250,
     "GOLD": 1,
@@ -82,6 +84,14 @@ DEFAULT_LOT_SIZES = {
     "SILVER": 30,
     "SILVERM": 5,
     "COPPER": 2500,
+}
+
+# P&L / Contract Value Multiplier per unit of lot_size
+# Used when exchange lot_size unit differs from quote unit (e.g. GOLD 1kg lot quoted per 10g = 100x; GOLDM 100g lot quoted per 10g = 0.1x; CRUDEOIL_NSE 1 lot = 100 bbl)
+PNL_MULTIPLIERS = {
+    "GOLD": 100.0,
+    "GOLDM": 0.1,
+    "CRUDEOIL_NSE": 100.0,
 }
 
 # Exchange Freeze Limits in Lots
@@ -94,8 +104,9 @@ FREEZE_LIMIT_LOTS = {
     "BANKEX": 60,       # BSE BANKEX Freeze: 60 lots (900 qty @ 15 lot size)
     "CRUDEOIL": 100,    # MCX CRUDEOIL: 100 lots (10,000 qty @ 100)
     "CRUDEOILM": 1000,  # MCX CRUDEOILM: 1000 lots (10,000 qty @ 10)
-    "NATURALGAS": 40,   # MCX NATURALGAS: 40 lots (50,000 qty @ 1250)
-    "NATGASMINI": 200,  # MCX NATGASMINI: 200 lots (50,000 qty @ 250)
+    "CRUDEOIL_NSE": 100,# NSE_COM CRUDEOIL: 100 lots (100 qty @ 1 lot = 100 bbl)
+    "NATURALGAS": 48,   # MCX NATURALGAS: 48 lots (60,000 qty @ 1250)
+    "NATGASMINI": 240,  # MCX NATGASMINI: 240 lots (60,000 qty @ 250)
     "GOLD": 100,        # MCX GOLD: 100 lots (100 qty @ 1)
     "GOLDM": 100,       # MCX GOLDM: 100 lots (10,000 qty @ 100)
     "SILVER": 20,       # MCX SILVER: 20 lots (600 qty @ 30)
@@ -113,8 +124,9 @@ FREEZE_LIMITS = {
     "BANKEX": 900,       # 60 lots * 15
     "CRUDEOIL": 10000,   # 100 lots * 100
     "CRUDEOILM": 10000,  # 1000 lots * 10
-    "NATURALGAS": 50000, # 40 lots * 1250
-    "NATGASMINI": 50000, # 200 lots * 250
+    "CRUDEOIL_NSE": 100, # 100 lots * 1
+    "NATURALGAS": 60000, # 48 lots * 1250
+    "NATGASMINI": 60000, # 240 lots * 250
     "GOLD": 100,         # 100 lots * 1
     "GOLDM": 10000,      # 100 lots * 100
     "SILVER": 600,       # 20 lots * 30
@@ -132,6 +144,7 @@ TICK_SIZES = {
     "BANKEX": 0.05,
     "CRUDEOIL": 1.00,
     "CRUDEOILM": 1.00,
+    "CRUDEOIL_NSE": 1.00,
     "NATURALGAS": 0.10,
     "NATGASMINI": 0.10,
     "GOLD": 1.00,
@@ -151,6 +164,7 @@ DEFAULT_MARGIN_PER_LOT = {
     "BANKEX": 114000.0,
     "CRUDEOIL": 210000.0,
     "CRUDEOILM": 21000.0,
+    "CRUDEOIL_NSE": 210000.0,
     "NATURALGAS": 140000.0,
     "NATGASMINI": 28000.0,
     "GOLD": 1815574.25,
@@ -170,6 +184,7 @@ BASE_SPAN_PER_LOT = {
     "BANKEX": 95000.0,
     "CRUDEOIL": 165000.0,
     "CRUDEOILM": 16500.0,
+    "CRUDEOIL_NSE": 165000.0,
     "NATURALGAS": 110000.0,
     "NATGASMINI": 22000.0,
     "GOLD": 1450000.0,
@@ -189,6 +204,7 @@ BASE_EXP_PER_LOT = {
     "BANKEX": 38000.0,
     "CRUDEOIL": 90000.0,
     "CRUDEOILM": 9000.0,
+    "CRUDEOIL_NSE": 90000.0,
     "NATURALGAS": 60000.0,
     "NATGASMINI": 12000.0,
     "GOLD": 731148.50,
@@ -222,7 +238,7 @@ ALL_UNDERLYINGS_LIST = [
         "id": "CRUDEOIL",
         "symbol": "CRUDEOIL",
         "label": "Crude Oil",
-        "display_name": "Crude Oil",
+        "display_name": "Crude Oil (MCX)",
         "segment": "MCX_FO",
         "exchange": "MCX",
         "is_commodity": True,
@@ -233,6 +249,25 @@ ALL_UNDERLYINGS_LIST = [
         "strike_step": 50,
         "tick_size": 1.00,
         "freeze_limit": 10000,
+        "market_hours": "09:00 - 23:30",
+        "quote_unit": "₹/bbl"
+    },
+    {
+        "id": "CRUDEOIL_NSE",
+        "symbol": "CRUDEOIL_NSE",
+        "label": "Crude Oil (NSE)",
+        "display_name": "Crude Oil (NSE)",
+        "segment": "NSE_COM",
+        "exchange": "NSE",
+        "is_commodity": True,
+        "color": "#06b6d4",
+        "bg_color": "rgba(6, 182, 212, 0.15)",
+        "border_color": "#06b6d4",
+        "lot_size": 1,
+        "qty_multiplier": 100.0,
+        "strike_step": 50,
+        "tick_size": 1.00,
+        "freeze_limit": 100,
         "market_hours": "09:00 - 23:30",
         "quote_unit": "₹/bbl"
     },
@@ -394,6 +429,7 @@ UNDERLYING_SYMBOLS = {
     "SENSEX": "SENSEX",
     "CRUDEOIL": "CRUDEOIL",
     "CRUDEOILM": "CRUDEOILM",
+    "CRUDEOIL_NSE": "CRUDEOIL",
     "NATURALGAS": "NATURALGAS",
     "NATGASMINI": "NATGASMINI",
     "GOLD": "GOLD",

@@ -171,8 +171,11 @@ def sync_instruments_from_kotak(force: bool = False, target_file: Optional[Path]
                 if not dt:
                     continue
 
-                # Set expiry time to 15:30 IST (10:00 UTC)
-                dt = dt.replace(hour=10, minute=0, second=0, tzinfo=datetime.timezone.utc)
+                # Set expiry time to 23:30 IST (18:00 UTC) for MCX commodities, 15:30 IST (10:00 UTC) for NSE/BSE
+                if seg == "MCX_FO":
+                    dt = dt.replace(hour=18, minute=0, second=0, tzinfo=datetime.timezone.utc)
+                else:
+                    dt = dt.replace(hour=10, minute=0, second=0, tzinfo=datetime.timezone.utc)
                 exp_ms = int(dt.timestamp() * 1000)
 
                 strike_raw = float(r.get("dStrikePrice", 0.0) or 0.0)
@@ -183,6 +186,12 @@ def sync_instruments_from_kotak(force: bool = False, target_file: Optional[Path]
                 formatted_date = dt.strftime("%d %b %Y").upper()
 
                 human_sym = f"{name} {int(strike) if strike==int(strike) else strike} {itype} {formatted_date}" if itype in ("CE", "PE") else f"{name} FUT {formatted_date}"
+
+                try:
+                    import config as _cfg
+                    tick_sz = float(getattr(_cfg, "TICK_SIZES", {}).get(name, 0.05))
+                except Exception:
+                    tick_sz = 0.05
 
                 parsed_instruments.append({
                     "weekly": True,
@@ -198,7 +207,7 @@ def sync_instruments_from_kotak(force: bool = False, target_file: Optional[Path]
                     "freeze_quantity": freeze,
                     "exchange_token": tok,
                     "minimum_lot": lot,
-                    "tick_size": 0.05,
+                    "tick_size": tick_sz,
                     "asset_type": "INDEX" if "FO" in seg and seg != "MCX_FO" else "COMMODITY",
                     "underlying_type": "INDEX" if "FO" in seg and seg != "MCX_FO" else "COMMODITY",
                     "trading_symbol": human_sym,

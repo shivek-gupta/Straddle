@@ -128,7 +128,7 @@ def _init_kotak_symbol_maps():
                     data = json.load(f)
                     for r in data:
                         seg = r.get("segment")
-                        if seg in ("NSE_FO", "BSE_FO", "MCX_FO") and r.get("exchange_token"):
+                        if seg in ("NSE_FO", "BSE_FO", "MCX_FO", "NSE_COM") and r.get("exchange_token"):
                             tok = str(r["exchange_token"]).strip()
                             tsym = str(r.get("trading_symbol", "")).strip()
                             if r.get("kotak_trading_symbol"):
@@ -260,6 +260,8 @@ def _resolve_kotak_trading_symbol(symbol: str, instrument_key: str = "") -> str:
 
 def get_tick_size_for_symbol(symbol: str = "", instrument_key: str = "") -> float:
     s = f"{symbol} {instrument_key}".upper()
+    if "NSE_COM" in s or "CRUDEOIL_NSE" in s or "CRUDEOILNSE" in s:
+        return getattr(config, "TICK_SIZES", {}).get("CRUDEOIL_NSE", 1.00)
     for comm, ts in sorted(getattr(config, "TICK_SIZES", {}).items(), key=lambda x: len(x[0]), reverse=True):
         if comm in s:
             return ts
@@ -268,6 +270,8 @@ def get_tick_size_for_symbol(symbol: str = "", instrument_key: str = "") -> floa
 
 def get_lot_size_for_symbol(symbol: str = "", instrument_key: str = "") -> int:
     s = f"{symbol} {instrument_key}".upper()
+    if "NSE_COM" in s or "CRUDEOIL_NSE" in s or "CRUDEOILNSE" in s:
+        return getattr(config, "DEFAULT_LOT_SIZES", {}).get("CRUDEOIL_NSE", 1)
     for und, ls in sorted(getattr(config, "DEFAULT_LOT_SIZES", {}).items(), key=lambda x: len(x[0]), reverse=True):
         if und in s:
             return ls
@@ -276,6 +280,8 @@ def get_lot_size_for_symbol(symbol: str = "", instrument_key: str = "") -> int:
 
 def get_freeze_limit_lots_for_symbol(symbol: str = "", instrument_key: str = "") -> int:
     s = f"{symbol} {instrument_key}".upper()
+    if "NSE_COM" in s or "CRUDEOIL_NSE" in s or "CRUDEOILNSE" in s:
+        return getattr(config, "FREEZE_LIMIT_LOTS", {}).get("CRUDEOIL_NSE", 100)
     for und, fl_lots in sorted(getattr(config, "FREEZE_LIMIT_LOTS", {}).items(), key=lambda x: len(x[0]), reverse=True):
         if und in s:
             return fl_lots
@@ -290,6 +296,8 @@ def get_freeze_limit_for_symbol(symbol: str = "", instrument_key: str = "") -> i
 
 def get_exchange_segment_for_symbol(symbol: str = "", instrument_key: str = "") -> str:
     s = f"{symbol} {instrument_key}".upper()
+    if "NSE_COM" in s or "CRUDEOIL_NSE" in s or "CRUDEOILNSE" in s:
+        return "nse_com"
     if any(m in s for m in ("MCX", "CRUDEOIL", "NATURALGAS", "NATGAS", "GOLD", "SILVER", "COPPER")):
         return "mcx_fo"
     if any(b in s for b in ("BSE", "SENSEX", "BANKEX")):
@@ -868,6 +876,11 @@ class KotakNeoBrokerAdapter(BaseBrokerAdapter):
 
         canonical_symbol = _resolve_kotak_trading_symbol(symbol, instrument_key)
         segment = get_exchange_segment_for_symbol(canonical_symbol, instrument_key)
+        if segment == "nse_com":
+            return {
+                "success": False,
+                "error": "Kotak Neo live API does not currently support the NSE_COM (NSE Commodity) segment. Use Paper Trading mode for CRUDEOIL (NSE) or select CRUDEOIL (MCX) for live trading."
+            }
         tick_size = get_tick_size_for_symbol(canonical_symbol, instrument_key)
         freeze_limit_qty = get_freeze_limit_for_symbol(canonical_symbol, instrument_key)
         lot_size = get_lot_size_for_symbol(canonical_symbol, instrument_key)
@@ -1681,6 +1694,8 @@ class KotakNeoBrokerAdapter(BaseBrokerAdapter):
                     if not token_id.isdigit():
                         continue
                     seg = get_exchange_segment_for_symbol(raw_tok, raw_tok)
+                    if seg == "nse_com":
+                        continue
                     req_tokens.append({"instrument_token": token_id, "exchange_segment": seg})
                     tokens_to_fetch.append(raw_tok)
 
@@ -2365,17 +2380,33 @@ class PaperBrokerAdapter(BaseBrokerAdapter):
         price: float = 0.0,
         trigger_price: float = 0.0,
     ) -> Dict[str, Any]:
-        """Compute realistic simulated margin for paper trading."""
+        """Compute realistic simulated margin for paper trading across all NSE, BSE, and MCX underlyings."""
         tt = str(transaction_type).upper()
+        s = f"{symbol} {instrument_key}".upper()
+        und = "NIFTY"
+        if "NSE_COM" in s or "CRUDEOIL_NSE" in s or "CRUDEOILNSE" in s:
+            und = "CRUDEOIL_NSE"
+        else:
+            for cand in (
+                "NATGASMINI", "NATURALGAS", "CRUDEOILM", "CRUDEOIL",
+                "SILVERM", "SILVER", "GOLDM", "GOLD", "COPPER",
+                "MIDCPNIFTY", "BANKNIFTY", "FINNIFTY", "BANKEX", "SENSEX", "NIFTY"
+            ):
+                if cand in s:
+                    und = cand
+                    break
+
+        pnl_mult = float(getattr(config, "PNL_MULTIPLIERS", {}).get(und, 1.0))
         if tt.startswith("B"):
-            # Buy option margin is just premium: price * quantity
-            prem = float(price or 100.0) * int(quantity or 65)
+            # Buy option margin is just premium: price * quantity * pnl_multiplier
+            prem = float(price or 100.0) * int(quantity or 65) * pnl_mult
             return {"success": True, "margin_required": round(prem, 2)}
         else:
-            # Short option margin roughly ~1.25L per lot for NIFTY
             lot_size = get_lot_size_for_symbol(symbol, instrument_key) or 65
             lots = max(1, int(quantity or lot_size) // lot_size)
-            mrgn = lots * 125000.0
+            base_margin_per_lot = float(getattr(config, "DEFAULT_MARGIN_PER_LOT", {}).get(und, 125000.0))
+            prod_mult = 0.75 if str(product or "").upper() in ("MIS", "I", "INTRADAY") else 1.0
+            mrgn = lots * base_margin_per_lot * prod_mult
             return {"success": True, "margin_required": round(mrgn, 2)}
 
 

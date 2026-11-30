@@ -1858,6 +1858,7 @@ def api_straddle_commodities():
         margins = getattr(config, "DEFAULT_MARGIN_PER_LOT", {})
         span_margins = getattr(config, "BASE_SPAN_PER_LOT", {})
         exp_margins = getattr(config, "BASE_EXP_PER_LOT", {})
+        pnl_multipliers = getattr(config, "PNL_MULTIPLIERS", {})
         return jsonify({
             "success": True,
             "commodities": commodities,
@@ -1868,7 +1869,8 @@ def api_straddle_commodities():
             "tick_sizes": tick_sizes,
             "margins": margins,
             "span_margins": span_margins,
-            "exp_margins": exp_margins
+            "exp_margins": exp_margins,
+            "pnl_multipliers": pnl_multipliers
         })
     except Exception as e:
         logger.error(f"Error in api_straddle_commodities: {e}")

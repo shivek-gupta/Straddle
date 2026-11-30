@@ -112,8 +112,9 @@ FREEZE_LIMIT_LOTS = {
     "BANKEX": 60,       # BSE BANKEX Freeze: 60 lots (900 qty @ 15 lot size)
     "CRUDEOIL": 100,    # MCX CRUDEOIL Freeze: 100 lots
     "CRUDEOILM": 1000,  # MCX CRUDEOILM Freeze: 1000 lots
-    "NATURALGAS": 40,   # MCX NATURALGAS Freeze: 40 lots
-    "NATGASMINI": 200,  # MCX NATGASMINI Freeze: 200 lots
+    "CRUDEOIL_NSE": 100,# NSE_COM CRUDEOIL Freeze: 100 lots
+    "NATURALGAS": 48,   # MCX NATURALGAS Freeze: 48 lots (60,000 qty)
+    "NATGASMINI": 240,  # MCX NATGASMINI Freeze: 240 lots (60,000 qty)
     "GOLD": 100,        # MCX GOLD Freeze: 100 lots
     "GOLDM": 100,       # MCX GOLDM Freeze: 100 lots
     "SILVER": 20,       # MCX SILVER Freeze: 20 lots
@@ -327,6 +328,7 @@ UNDERLYING_KEYS = {
     "SENSEX": "BSE_INDEX|SENSEX",
     "CRUDEOIL": "MCX_FO|573422",
     "CRUDEOILM": "MCX_FO|573423",
+    "CRUDEOIL_NSE": "NSE_COM|11",
     "NATURALGAS": "MCX_FO|574319",
     "NATGASMINI": "MCX_FO|574320",
     "GOLD": "MCX_FO|495213",
@@ -345,6 +347,7 @@ DEFAULT_LOT_SIZES = getattr(config, "DEFAULT_LOT_SIZES", {
     "SENSEX": 10,
     "CRUDEOIL": 100,
     "CRUDEOILM": 10,
+    "CRUDEOIL_NSE": 1,
     "NATURALGAS": 1250,
     "NATGASMINI": 250,
     "GOLD": 1,
@@ -354,14 +357,21 @@ DEFAULT_LOT_SIZES = getattr(config, "DEFAULT_LOT_SIZES", {
     "COPPER": 2500,
 })
 
+PNL_MULTIPLIERS = getattr(config, "PNL_MULTIPLIERS", {
+    "GOLD": 100.0,
+    "GOLDM": 0.1,
+    "CRUDEOIL_NSE": 100.0,
+})
+
 COMMODITY_SYMBOLS = {
-    "CRUDEOIL", "CRUDEOILM", "NATURALGAS", "NATGASMINI",
+    "CRUDEOIL", "CRUDEOILM", "CRUDEOIL_NSE", "NATURALGAS", "NATGASMINI",
     "GOLD", "GOLDM", "SILVER", "SILVERM", "COPPER"
 }
 
 COMMODITY_FALLBACK_PRICES = {
-    "CRUDEOIL": 9670.0,
-    "CRUDEOILM": 9670.0,
+    "CRUDEOIL": 6000.0,
+    "CRUDEOILM": 6000.0,
+    "CRUDEOIL_NSE": 6000.0,
     "NATURALGAS": 294.0,
     "NATGASMINI": 294.0,
     "GOLD": 143850.0,
@@ -370,6 +380,41 @@ COMMODITY_FALLBACK_PRICES = {
     "SILVERM": 196880.0,
     "COPPER": 1398.0,
 }
+
+
+def normalize_underlying_code(underlying: str) -> str:
+    """Normalize display or alias underlying names while preserving CRUDEOIL_NSE vs CRUDEOIL (MCX)."""
+    raw = str(underlying or "NIFTY").upper().strip()
+    if "CRUDEOIL_NSE" in raw or "CRUDEOILNSE" in raw or ("CRUDE" in raw and "NSE" in raw):
+        return "CRUDEOIL_NSE"
+    clean = raw.replace(" ", "").replace("(MCX)", "").replace("(NSE)", "").replace("(BSE)", "").strip()
+    if clean in ("NIFTY50", "NIFTY_50"):
+        return "NIFTY"
+    if clean == "CRUDE":
+        return "CRUDEOIL"
+    if clean == "NATGAS":
+        return "NATURALGAS"
+    return clean or "NIFTY"
+
+
+def get_segment_for_underlying(underlying: str) -> str:
+    """Return canonical instrument segment (NSE_FO, BSE_FO, MCX_FO, NSE_COM) for an underlying."""
+    clean = normalize_underlying_code(underlying)
+    if clean == "CRUDEOIL_NSE":
+        return "NSE_COM"
+    if clean in COMMODITY_SYMBOLS or any(c in clean for c in ("CRUDE", "NATURAL", "NATGAS", "GOLD", "SILVER", "COPPER")):
+        return "MCX_FO"
+    if clean in ("SENSEX", "BANKEX"):
+        return "BSE_FO"
+    return "NSE_FO"
+
+
+def get_pnl_multiplier(underlying: str, instrument_key: str = "") -> float:
+    """Return contract P&L multiplier per unit of lot_size (1.0 for NIFTY and most contracts)."""
+    if "NSE_COM" in str(instrument_key).upper():
+        return float(PNL_MULTIPLIERS.get("CRUDEOIL_NSE", 100.0))
+    clean = normalize_underlying_code(underlying)
+    return float(PNL_MULTIPLIERS.get(clean, 1.0))
 
 
 # ==========================================================
@@ -605,11 +650,20 @@ def _fetch_live_index_spot_network(und: str) -> float:
 
 def _get_commodity_live_price(und: str) -> float:
     """Fetch real-time commodity futures / spot price in INR from broker quotes with fast in-memory caching."""
-    clean_und = und.upper().replace(" ", "")
+    clean_und = normalize_underlying_code(und)
     now_ts = time.time()
     with _SPOT_FETCH_LOCK:
         if clean_und in _SPOT_CACHE and (now_ts - _LAST_SPOT_FETCH_TS.get(clean_und, 0)) < 1.5:
             return _SPOT_CACHE[clean_und]
+
+    # CRUDEOIL_NSE tracks MCX CRUDEOIL INR parity when NSE_COM quote is unavailable
+    if clean_und == "CRUDEOIL_NSE":
+        mcx_p = _get_commodity_live_price("CRUDEOIL")
+        if mcx_p > 0:
+            with _SPOT_FETCH_LOCK:
+                _SPOT_CACHE[clean_und] = mcx_p
+                _LAST_SPOT_FETCH_TS[clean_und] = now_ts
+            return mcx_p
 
     # 1. Try Kotak Neo broker quote for active future contract
     try:
@@ -2103,6 +2157,8 @@ class StraddleManager:
                             target_und = root_cand
                         elif r_name in known_unds_set:
                             target_und = r_name
+                        if target_und == "CRUDEOIL" and str(seg).upper() == "NSE_COM":
+                            target_und = "CRUDEOIL_NSE"
                         if target_und:
                             k = (seg, target_und)
                             if k not in indexed:
@@ -2143,6 +2199,8 @@ class StraddleManager:
                                         r_tsym = str(r.get("trading_symbol", "")).upper()
                                         root_cand = r_tsym.split()[0] if r_tsym else r_name
                                         target_und = root_cand if root_cand in known_unds_set else (r_name if r_name in known_unds_set else None)
+                                        if target_und == "CRUDEOIL" and str(seg).upper() == "NSE_COM":
+                                            target_und = "CRUDEOIL_NSE"
                                         if target_und:
                                             k = (str(seg).upper(), target_und)
                                             if k not in indexed:
@@ -2197,7 +2255,7 @@ class StraddleManager:
 
     def get_expiries_for_underlying(self, underlying: str = "NIFTY") -> List[Dict[str, Any]]:
         """Return unique sorted expiry dates for an underlying index or commodity with memory caching."""
-        clean_und = underlying.upper().replace(" ", "")
+        clean_und = normalize_underlying_code(underlying)
         now_ts = time.time()
 
         # Check 60-second TTL cache for instant return
@@ -2209,14 +2267,15 @@ class StraddleManager:
         instruments = self._load_instruments_data()
         today_date = now_ist().date()
         is_comm = clean_und in COMMODITY_SYMBOLS or any(c in clean_und for c in ("CRUDE", "NATURAL", "NATGAS", "GOLD", "SILVER", "COPPER"))
-        target_seg = "MCX_FO" if is_comm else ("BSE_FO" if clean_und in ("SENSEX", "BANKEX") else "NSE_FO")
+        target_seg = get_segment_for_underlying(clean_und)
+        raw_name_match = "CRUDEOIL" if clean_und == "CRUDEOIL_NSE" else clean_und
 
         candidate_options = self._options_by_und.get((target_seg, clean_und))
         if candidate_options is None:
             candidate_options = [
                 r for r in instruments
                 if r.get("segment") == target_seg and r.get("instrument_type") in ("CE", "PE") and
-                (str(r.get("name", "")).upper().replace(" ", "") == clean_und or str(r.get("trading_symbol", "")).upper().startswith(clean_und + " "))
+                (str(r.get("name", "")).upper().replace(" ", "") == raw_name_match or str(r.get("trading_symbol", "")).upper().startswith(raw_name_match + " "))
             ]
 
         expiries_set = set()
@@ -2227,7 +2286,7 @@ class StraddleManager:
             if exp:
                 all_found_expiries.add(exp)
                 try:
-                    dt = datetime.fromtimestamp(exp / 1000, tz=timezone.utc)
+                    dt = datetime.fromtimestamp(exp / 1000, tz=IST)
                     if dt.date() >= today_date:
                         expiries_set.add(exp)
                 except Exception:
@@ -2834,7 +2893,7 @@ class StraddleManager:
 
     def get_option_chain_snapshot(self, underlying: str = "NIFTY", expiry_ms: Optional[int] = None, strike_range: int = 15) -> Dict[str, Any]:
         """Build real-time Option Chain for an underlying with spot, ATM strike, PCR, Max Pain, and Greeks at ultra-low latency."""
-        clean_und = underlying.upper().replace(" ", "")
+        clean_und = normalize_underlying_code(underlying)
         step = STRIKE_STEPS.get(clean_und, 50)
         und_key = UNDERLYING_KEYS.get(clean_und, f"NSE_INDEX|{clean_und}")
 
@@ -2873,15 +2932,15 @@ class StraddleManager:
             dte_days = max(0.1, (exp_sec - time.time()) / 86400.0)
 
         is_comm = clean_und in COMMODITY_SYMBOLS or any(c in clean_und for c in ("CRUDE", "NATURAL", "NATGAS", "GOLD", "SILVER", "COPPER"))
-        target_seg = "MCX_FO" if is_comm else ("BSE_FO" if clean_und in ("SENSEX", "BANKEX") else "NSE_FO")
+        target_seg = get_segment_for_underlying(clean_und)
+        raw_name_match = "CRUDEOIL" if clean_und == "CRUDEOIL_NSE" else clean_und
 
         candidate_options = self._options_by_und.get((target_seg, clean_und))
         if candidate_options is None:
-            r_clean_und = clean_und.replace(" ", "")
             candidate_options = [
                 r for r in instruments
                 if r.get("segment") == target_seg and r.get("instrument_type") in ("CE", "PE") and
-                (str(r.get("name", "")).upper().replace(" ", "") == r_clean_und or str(r.get("trading_symbol", "")).upper().startswith(r_clean_und + " "))
+                (str(r.get("name", "")).upper().replace(" ", "") == raw_name_match or str(r.get("trading_symbol", "")).upper().startswith(raw_name_match + " "))
             ]
 
         # Group contracts for selected expiry by strike
@@ -2921,6 +2980,12 @@ class StraddleManager:
 
         # Filter strikes around ATM based on strike_range BEFORE heavy BS calculations
         strikes_sorted = sorted(chain_by_strike.keys())
+        if strikes_sorted and (atm_strike < strikes_sorted[0] or atm_strike > strikes_sorted[-1]):
+            mid_strike = strikes_sorted[len(strikes_sorted) // 2]
+            if spot_price <= 0 or abs(atm_strike - mid_strike) > (step * 40):
+                atm_strike = mid_strike
+                if spot_price <= 0:
+                    spot_price = mid_strike
         filtered_strikes = strikes_sorted
         effective_range = strike_range if strike_range and strike_range > 0 else 15
         if strike_range != 0 and atm_strike > 0 and len(strikes_sorted) > (effective_range * 2):
@@ -2987,7 +3052,7 @@ class StraddleManager:
             from kotak_broker_adapter import get_broker_adapter
             adapter = get_broker_adapter()
             client = getattr(adapter, "_get_client", lambda: None)()
-            if client is not None:
+            if client is not None and target_seg != "NSE_COM":
                 exp_date_str = None
                 matching_exp = next((e for e in all_expiries if e.get("expiry_ms") == selected_expiry_ms), None)
                 if matching_exp and matching_exp.get("date_str"):
@@ -3133,16 +3198,17 @@ class StraddleManager:
                         q_obj = self._option_last_quotes[ikey]
 
                 if ltp_val is not None and ltp_val > 0:
+                    tick_sz = float(getattr(config, "TICK_SIZES", {}).get(clean_und, 0.05))
                     opt_item["ltp"] = round(ltp_val, 2)
                     if q_obj and q_obj.get("bid") and float(q_obj["bid"]) > 0:
                         opt_item["bid"] = round(float(q_obj["bid"]), 2)
                     else:
-                        opt_item["bid"] = round(max(0.05, ltp_val - 0.4), 2)
+                        opt_item["bid"] = round_to_tick(max(tick_sz, ltp_val - max(tick_sz, 0.4)), tick_sz)
 
                     if q_obj and q_obj.get("ask") and float(q_obj["ask"]) > 0:
                         opt_item["ask"] = round(float(q_obj["ask"]), 2)
                     else:
-                        opt_item["ask"] = round(ltp_val + 0.4, 2)
+                        opt_item["ask"] = round_to_tick(ltp_val + max(tick_sz, 0.4), tick_sz)
 
                 if q_obj:
                     if q_obj.get("net_change") is not None:
@@ -3298,9 +3364,7 @@ class StraddleManager:
 
     def _get_underlying_spot_price(self, underlying: str = "NIFTY") -> float:
         """Resolves live continuous spot index price with sub-second caching."""
-        clean_und = underlying.upper().replace(" ", "").replace("(MCX)", "").replace("(NSE)", "").replace("(BSE)", "").strip()
-        if clean_und in ("NIFTY50", "NIFTY_50"):
-            clean_und = "NIFTY"
+        clean_und = normalize_underlying_code(underlying)
         if clean_und in COMMODITY_SYMBOLS or any(c in clean_und for c in ("CRUDE", "NATURAL", "NATGAS", "GOLD", "SILVER", "COPPER")):
             return _get_commodity_live_price(clean_und)
 
@@ -3406,9 +3470,26 @@ class StraddleManager:
         clean_qty = max(1, int(quantity or 65))
         clean_price = float(price or 0.0)
 
+        und = normalize_underlying_code(underlying or "NIFTY")
+        all_candidates = [
+            "CRUDEOIL_NSE", "NATGASMINI", "NATURALGAS", "CRUDEOILM", "CRUDEOIL",
+            "SILVERM", "SILVER", "GOLDM", "GOLD", "COPPER",
+            "MIDCPNIFTY", "BANKNIFTY", "FINNIFTY", "BANKEX", "SENSEX", "NIFTY"
+        ]
+        sym_check = (symbol or "").upper()
+        if "NSE_COM" in str(instrument_key).upper() or "CRUDEOIL_NSE" in sym_check:
+            und = "CRUDEOIL_NSE"
+        elif und == "NIFTY":
+            for candidate in all_candidates:
+                if candidate in sym_check:
+                    und = candidate
+                    break
+
+        pnl_mult = get_pnl_multiplier(und, instrument_key)
+
         # 1. Option Buying (Long CE / Long PE)
         if clean_side == "BUY":
-            required = round(clean_qty * max(0.05, clean_price), 2)
+            required = round(clean_qty * pnl_mult * max(0.05, clean_price), 2)
             formatted = f"₹{required:,.2f}" if required < 100000 else f"₹ {required/100000:.2f} L"
             return {
                 "success": True,
@@ -3422,19 +3503,6 @@ class StraddleManager:
                     "exposure_margin": 0.0
                 }
             }
-
-        # 2. Option Selling (Short CE / Short PE) -> Exchange SPAN + Exposure Margin (Kotak Neo / Broker Specification)
-        und = underlying or "NIFTY"
-        all_candidates = [
-            "NATGASMINI", "NATURALGAS", "CRUDEOILM", "CRUDEOIL", 
-            "SILVERM", "SILVER", "GOLDM", "GOLD", "COPPER",
-            "MIDCPNIFTY", "BANKNIFTY", "FINNIFTY", "BANKEX", "SENSEX", "NIFTY"
-        ]
-        sym_check = (symbol or "").upper()
-        for candidate in all_candidates:
-            if candidate in sym_check:
-                und = candidate
-                break
 
         lot_size = int(DEFAULT_LOT_SIZES.get(und, 1 if ("GOLD" in und or "SILVER" in und) else 65))
         lots = max(1, clean_qty // lot_size) if clean_qty >= lot_size else 1
@@ -3529,13 +3597,7 @@ class StraddleManager:
         spot_override: Optional[float] = None,
     ) -> Optional[Dict[str, Any]]:
         """Resolves the exact option contract matching strike, 500/100 multiple, and expiry."""
-        clean_und = str(underlying or "NIFTY").upper().replace(" ", "").replace("(MCX)", "").replace("(NSE)", "").replace("(BSE)", "").strip()
-        if clean_und in ("NIFTY50", "NIFTY_50"):
-            clean_und = "NIFTY"
-        elif clean_und == "CRUDE":
-            clean_und = "CRUDEOIL"
-        elif clean_und == "NATGAS":
-            clean_und = "NATURALGAS"
+        clean_und = normalize_underlying_code(underlying)
 
         step = STRIKE_STEPS.get(clean_und, 50)
         spot_price = float(spot_override) if (spot_override is not None and float(spot_override) > 0) else self._get_underlying_spot_price(clean_und)
@@ -3648,7 +3710,8 @@ class StraddleManager:
                 target_expiry_ms = all_expiries[0]["expiry_ms"]
 
         is_comm = clean_und in COMMODITY_SYMBOLS or any(c in clean_und for c in ("CRUDE", "NATURAL", "NATGAS", "GOLD", "SILVER", "COPPER"))
-        target_seg = "MCX_FO" if is_comm else ("BSE_FO" if clean_und in ("SENSEX", "BANKEX") else "NSE_FO")
+        target_seg = get_segment_for_underlying(clean_und)
+        raw_name_match = "CRUDEOIL" if clean_und == "CRUDEOIL_NSE" else clean_und
 
         # Ultra-fast O(1) exact index lookup (sub-millisecond resolution)
         if target_expiry_ms:
@@ -3674,12 +3737,12 @@ class StraddleManager:
         und_pool = getattr(self, "_options_by_und", {}).get((target_seg, clean_und)) or getattr(self, "_options_by_und", {}).get((target_seg.upper(), clean_und))
         candidates_source = und_pool if und_pool else instruments
 
-        if target_seg == "MCX_FO":
+        if target_seg in ("MCX_FO", "NSE_COM"):
             candidates = [
                 r for r in candidates_source
-                if r.get("segment") == "MCX_FO"
+                if r.get("segment") == target_seg
                 and r.get("instrument_type") == option_type.upper()
-                and str(r.get("trading_symbol", "")).upper().startswith(clean_und + " ")
+                and (str(r.get("name", "")).upper().replace(" ", "") == raw_name_match or str(r.get("trading_symbol", "")).upper().startswith(raw_name_match + " "))
                 and (target_expiry_ms is None or _exp_match_chk(r.get("expiry"), target_expiry_ms))
             ]
         elif target_seg == "BSE_FO":
@@ -13827,7 +13890,10 @@ class StraddleManager:
         # Multi-underlying support: group orders by underlying to compute accurate margin per asset class
         orders_by_und: Dict[str, List[Dict[str, Any]]] = {}
         for o in orders:
-            u = str(o.get("underlying") or "NIFTY").upper()
+            raw_u = str(o.get("underlying") or "NIFTY")
+            if "NSE_COM" in str(o.get("token") or o.get("instrument_key") or "").upper():
+                raw_u = "CRUDEOIL_NSE"
+            u = normalize_underlying_code(raw_u)
             if u not in orders_by_und:
                 orders_by_und[u] = []
             orders_by_und[u].append(o)
@@ -13839,6 +13905,8 @@ class StraddleManager:
 
         for u_und, u_orders in orders_by_und.items():
             curr_lot_size = int(DEFAULT_LOT_SIZES.get(u_und, 65))
+            pnl_mult = get_pnl_multiplier(u_und)
+            eff_lot_units = curr_lot_size * pnl_mult
             base_span_lot = float(getattr(config, "BASE_SPAN_PER_LOT", {}).get(u_und, 145282.80))
             base_exp_lot = float(getattr(config, "BASE_EXP_PER_LOT", {}).get(u_und, 60174.14))
 
@@ -13894,12 +13962,13 @@ class StraddleManager:
 
                 strike = float(o.get("strike", 0.0))
                 if strike <= 0 and opt_type != "FUT":
-                    # Support both spaced ("NIFTY 25800 CE") and compact ("NIFTY26D0125800CE") symbols
-                    compact_m = re.search(r"(\d{4,6})(?=CE|PE)", sym_upper)
+                    # Support both spaced ("NATURALGAS 210 CE 20 NOV 2026") and compact ("NATURALGAS20NOV26210CE", "NIFTY26D0125800CE")
+                    stripped_sym = re.sub(r"\d{2}(?:JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)\d{2}", " ", sym_upper)
+                    compact_m = re.search(r"(\d{2,6}(?:\.\d+)?)(?=CE|PE)", stripped_sym)
                     if compact_m:
                         strike = float(compact_m.group(1))
                     else:
-                        stk_match = re.findall(r"\b(\d{2,6})\b", sym_upper)
+                        stk_match = re.findall(r"\b(\d{2,6})\b", stripped_sym)
                         if stk_match:
                             strike = float(stk_match[0])
 
@@ -13908,7 +13977,7 @@ class StraddleManager:
                     if first_short_sample is None:
                         first_short_sample = (o, lot_size, side, prc)
                 elif side.startswith("B"):
-                    u_buy_premiums.append(prc * qty)
+                    u_buy_premiums.append(prc * qty * pnl_mult)
                     if opt_type == "CE":
                         u_ce_longs.append({"strike": strike, "qty": qty, "lots": lots, "price": prc})
                     elif opt_type == "PE":
@@ -14014,20 +14083,20 @@ class StraddleManager:
                 buy_prem_tot = sum(u_buy_premiums)
 
                 # Exact NSE/SEBI Hedged SPAN + Exposure Calculation:
-                # 1. Hedged SPAN per lot = min(base_span_lot, wing_pts * lot_size)
+                # 1. Hedged SPAN per lot = min(base_span_lot, wing_pts * eff_lot_units)
                 #    (max loss of a credit spread is strictly bounded by its wing width)
                 ce_wing_pts = (u_ce_wing_risk / max(1, u_ce_hedged_qty)) if u_ce_hedged_qty > 0 else 0.0
                 pe_wing_pts = (u_pe_wing_risk / max(1, u_pe_hedged_qty)) if u_pe_hedged_qty > 0 else 0.0
-                ce_span_lot = min(base_span_lot, round(ce_wing_pts * curr_lot_size, 2)) if u_hedged_ce_lots > 0 else 0.0
-                pe_span_lot = min(base_span_lot, round(pe_wing_pts * curr_lot_size, 2)) if u_hedged_pe_lots > 0 else 0.0
+                ce_span_lot = min(base_span_lot, round(ce_wing_pts * eff_lot_units, 2)) if u_hedged_ce_lots > 0 else 0.0
+                pe_span_lot = min(base_span_lot, round(pe_wing_pts * eff_lot_units, 2)) if u_hedged_pe_lots > 0 else 0.0
 
-                # 2. NSE Exposure Margin = 2% of contract notional per short leg (uses live spot if available)
+                # 2. Exposure Margin = 2% of contract notional for NSE/BSE; calibrated ELM for MCX commodities
                 try:
                     live_sp = float(self._get_underlying_spot_price(u_und) or 0.0)
                 except Exception:
                     live_sp = 0.0
-                if live_sp > 0:
-                    exp_per_short_lot = round(0.02 * live_sp * curr_lot_size, 2)
+                if live_sp > 0 and u_und not in COMMODITY_SYMBOLS:
+                    exp_per_short_lot = round(0.02 * live_sp * eff_lot_units, 2)
                 else:
                     exp_per_short_lot = base_exp_lot
 
@@ -14073,15 +14142,21 @@ class StraddleManager:
         max_tradeable_lots = int(avail_margin // req_per_unit) if req_per_unit > 0 else 1
         max_tradeable_lots = max(0, max_tradeable_lots)
 
-        # Exact Exchange / Angel One / Kotak Neo F&O Charges Breakdown:
+        # Exact Exchange / Kotak Neo F&O Charges Breakdown:
         sell_turnover = 0.0
         buy_turnover = 0.0
+        comm_sell_turnover = 0.0
+        comm_tot_turnover = 0.0
         for o in orders:
-            u_name = str(o.get("underlying") or "NIFTY").upper()
+            raw_u = str(o.get("underlying") or "NIFTY")
+            if "NSE_COM" in str(o.get("token") or o.get("instrument_key") or "").upper():
+                raw_u = "CRUDEOIL_NSE"
+            u_name = normalize_underlying_code(raw_u)
             l_sz = int(o.get("lot_size") or DEFAULT_LOT_SIZES.get(u_name, 65))
+            o_pnl_mult = get_pnl_multiplier(u_name)
             r_lots = int(o.get("lots") or (int(o.get("quantity", l_sz)) // l_sz) or 1)
             r_lots = max(1, r_lots)
-            eff_qty = r_lots * mult * l_sz
+            eff_qty = r_lots * mult * l_sz * o_pnl_mult
             p = float(o.get("price", 0.0) or o.get("ltp", 0.0) or 0.0)
             if p <= 0:
                 sym_tok = str(o.get("token") or o.get("instrument_key") or o.get("symbol") or o.get("trading_symbol") or "")
@@ -14096,17 +14171,25 @@ class StraddleManager:
             if p <= 0:
                 p = 100.0  # sensible fallback so turnover is non-zero
             s = str(o.get("transaction_type") or o.get("side") or "BUY").upper()
+            turn_val = p * eff_qty
+            is_comm_ord = u_name in COMMODITY_SYMBOLS
             if s.startswith("S"):
-                sell_turnover += p * eff_qty
+                sell_turnover += turn_val
+                if is_comm_ord:
+                    comm_sell_turnover += turn_val
             else:
-                buy_turnover += p * eff_qty
+                buy_turnover += turn_val
+            if is_comm_ord:
+                comm_tot_turnover += turn_val
 
         tot_turnover = sell_turnover + buy_turnover
+        eq_tot_turnover = max(0.0, tot_turnover - comm_tot_turnover)
+        eq_sell_turnover = max(0.0, sell_turnover - comm_sell_turnover)
 
         # 1. Brokerage (₹20 per executed order)
         brokerage = round(len(orders) * 20.0, 2)
-        # 2. Exchange Transaction Charges (NSE Options: 0.03553% on turnover)
-        exchange_txn = round(tot_turnover * 0.0003553, 2)
+        # 2. Exchange Transaction Charges (NSE Options: 0.03553%, MCX Options: 0.0418%)
+        exchange_txn = round((eq_tot_turnover * 0.0003553) + (comm_tot_turnover * 0.000418), 2)
         # 3. Stamp Duty (0.003% on buy turnover only)
         stamp_duty = round(buy_turnover * 0.00003, 2)
         # 4. SEBI Turnover Fees (₹10 / crore = 0.000001 on turnover)
@@ -14116,8 +14199,8 @@ class StraddleManager:
         # Total External Charges
         external_charges = round(exchange_txn + stamp_duty + ipft_charges + sebi_fees, 2)
 
-        # 6. STT (Securities Transaction Tax: 0.15% on sell option turnover as per Oct 2024 SEBI rules)
-        stt = round(sell_turnover * 0.0015, 2)
+        # 6. STT (NSE: 0.15% on sell option turnover) + CTT (MCX: 0.05% on sell option turnover)
+        stt = round((eq_sell_turnover * 0.0015) + (comm_sell_turnover * 0.0005), 2)
         # 7. GST (18% on Brokerage + Exchange Txn + SEBI)
         gst = round(0.18 * (brokerage + exchange_txn + sebi_fees), 2)
         # Total Taxes
@@ -14186,8 +14269,18 @@ class StraddleManager:
             ikey = ord_spec.get("token") or ord_spec.get("instrument_key") or ord_spec.get("instrument_token") or ""
             side = str(ord_spec.get("transaction_type") or ord_spec.get("side") or "BUY").upper()
             clean_side = "BUY" if side.startswith("B") else "SELL"
-            und = ord_spec.get("underlying") or ("BANKNIFTY" if "BANKNIFTY" in sym else ("FINNIFTY" if "FINNIFTY" in sym else "NIFTY"))
-            lot_size = int(ord_spec.get("lot_size") or (15 if und == "BANKNIFTY" else (25 if und == "FINNIFTY" else 65)))
+            raw_und = ord_spec.get("underlying")
+            if not raw_und:
+                sym_u = sym.upper()
+                if "NSE_COM" in str(ikey).upper() or "CRUDEOIL_NSE" in sym_u:
+                    raw_und = "CRUDEOIL_NSE"
+                else:
+                    for cand in ("NATGASMINI", "NATURALGAS", "CRUDEOILM", "CRUDEOIL", "SILVERM", "SILVER", "GOLDM", "GOLD", "COPPER", "MIDCPNIFTY", "BANKNIFTY", "FINNIFTY", "BANKEX", "SENSEX", "NIFTY"):
+                        if cand in sym_u:
+                            raw_und = cand
+                            break
+            und = normalize_underlying_code(raw_und or "NIFTY")
+            lot_size = int(ord_spec.get("lot_size") or DEFAULT_LOT_SIZES.get(und, 65))
             
             raw_lots = int(ord_spec.get("lots") or (int(ord_spec.get("quantity", lot_size)) // lot_size))
             total_lots = max(1, raw_lots * mult)
@@ -14785,8 +14878,10 @@ class StraddleManager:
                             }
 
         # 3. If it is a commodity, dynamically pick the active near-month futures contract
-        is_comm = (clean_und in COMMODITY_SYMBOLS) or any(c in clean_und for c in ("CRUDE", "NATURAL", "NATGAS", "GOLD", "SILVER", "COPPER"))
+        norm_und = normalize_underlying_code(raw_und)
+        is_comm = (norm_und in COMMODITY_SYMBOLS) or any(c in clean_und for c in ("CRUDE", "NATURAL", "NATGAS", "GOLD", "SILVER", "COPPER"))
         if is_comm and instruments:
+            target_seg_chart = "NSE_COM" if norm_und == "CRUDEOIL_NSE" else "MCX_FO"
             target_comm_prefixes = {
                 "GOLD": "GOLD FUT ",
                 "GOLDM": "GOLDM FUT ",
@@ -14794,16 +14889,17 @@ class StraddleManager:
                 "SILVERM": "SILVERM FUT ",
                 "CRUDEOIL": "CRUDEOIL FUT ",
                 "CRUDEOILM": "CRUDEOILM FUT ",
+                "CRUDEOIL_NSE": "CRUDEOIL FUT ",
                 "NATURALGAS": "NATURALGAS FUT ",
                 "NATGASMINI": "NATGASMINI FUT ",
                 "COPPER": "COPPER FUT ",
             }
-            prefix = target_comm_prefixes.get(clean_und)
+            prefix = target_comm_prefixes.get(norm_und)
             candidates = []
             for r in instruments:
-                if r.get("segment") == "MCX_FO" and r.get("instrument_type") in ("FUT", "FUTCOM"):
+                if r.get("segment") == target_seg_chart and r.get("instrument_type") in ("FUT", "FUTCOM"):
                     tsym = str(r.get("trading_symbol", "")).upper()
-                    if (prefix and tsym.startswith(prefix)) or (not prefix and clean_und in tsym):
+                    if (prefix and tsym.startswith(prefix)) or (not prefix and norm_und in tsym):
                         exp = r.get("expiry") or 0
                         if exp >= today_ms - (86400000 * 2): # allow current expiry day
                             candidates.append(r)
@@ -14817,12 +14913,12 @@ class StraddleManager:
                 return {
                     "instrument_key": best.get("instrument_key"),
                     "trading_symbol": trading_sym,
-                    "display_symbol": f"{clean_und} {exp_str}",
+                    "display_symbol": f"{norm_und} {exp_str}",
                     "expiry_str": exp_str,
-                    "segment": "MCX_FO",
+                    "segment": target_seg_chart,
                     "is_commodity": True,
                     "is_option": False,
-                    "opt_root": clean_und,
+                    "opt_root": norm_und,
                     "opt_strike": 0.0,
                     "opt_type": "",
                 }
@@ -16008,7 +16104,8 @@ class StraddleManager:
 
                     # Compute MTM and pnl_pct strictly using THIS trade's authentic entry price
                     effective_ent = cur_ent if cur_ent > 0 else bp_day_avg
-                    leg_mtm = round((ltp - effective_ent) * abs(net_qty) if side == "BUY" else (effective_ent - ltp) * abs(net_qty), 2)
+                    pos_pnl_mult = get_pnl_multiplier(matched_strat.get("underlying", ""), matched_leg_pos.get("instrument_key", ""))
+                    leg_mtm = round(((ltp - effective_ent) if side == "BUY" else (effective_ent - ltp)) * abs(net_qty) * pos_pnl_mult, 2)
                     matched_leg_pos["mtm"] = leg_mtm
                     pnl_pct = round(((ltp - effective_ent) / effective_ent) * 100.0, 2) if side == "BUY" else round(((effective_ent - ltp) / effective_ent) * 100.0, 2)
                     matched_leg_pos["pnl_pct"] = pnl_pct if effective_ent > 0 else 0.0
@@ -16948,12 +17045,13 @@ class StraddleManager:
                     side = pos.get("side", "SELL")
                     entry_price = float(pos.get("avg_ent_price", 100.0))
                     qty = int(pos.get("quantity", 1))
+                    pos_pnl_mult = get_pnl_multiplier(strat.get("underlying", pos.get("underlying", "")), pos.get("instrument_key", ""))
 
                     if side == "SELL":
-                        leg_mtm = (entry_price - ltp) * qty
+                        leg_mtm = (entry_price - ltp) * qty * pos_pnl_mult
                         pnl_pct = round(((entry_price - ltp) / entry_price) * 100.0, 2) if entry_price > 0 else 0.0
                     else:
-                        leg_mtm = (ltp - entry_price) * qty
+                        leg_mtm = (ltp - entry_price) * qty * pos_pnl_mult
                         pnl_pct = round(((ltp - entry_price) / entry_price) * 100.0, 2) if entry_price > 0 else 0.0
                     pos["mtm"] = round(leg_mtm, 2)
                     pos["pnl_pct"] = pnl_pct
@@ -16988,7 +17086,7 @@ class StraddleManager:
                                     adv_sl_oid = pos.get("sl_broker_order_id")
                                     if adv_sl_oid and not str(adv_sl_oid).startswith("ORD_") and not str(adv_sl_oid).startswith("PAPER_"):
                                         try:
-                                            limit_sl = round_to_tick(new_sl * 1.01, 0.05)
+                                            limit_sl = round_to_tick(new_sl * 1.01, 0.05, pos.get("symbol", ""), pos.get("instrument_key", ""))
                                             broker.modify_order(order_id=str(adv_sl_oid), price=limit_sl, trigger_price=new_sl)
                                         except Exception as me:
                                             logger.warning(f"Failed to modify advance SL on broker for {pos.get('symbol')}: {me}")
@@ -17005,7 +17103,7 @@ class StraddleManager:
                                     adv_sl_oid = pos.get("sl_broker_order_id")
                                     if adv_sl_oid and not str(adv_sl_oid).startswith("ORD_") and not str(adv_sl_oid).startswith("PAPER_"):
                                         try:
-                                            limit_sl = round_to_tick(new_sl * 0.99, 0.05)
+                                            limit_sl = round_to_tick(new_sl * 0.99, 0.05, pos.get("symbol", ""), pos.get("instrument_key", ""))
                                             broker.modify_order(order_id=str(adv_sl_oid), price=limit_sl, trigger_price=new_sl)
                                         except Exception as me:
                                             logger.warning(f"Failed to modify advance SL on broker for {pos.get('symbol')}: {me}")
