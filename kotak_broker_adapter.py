@@ -346,7 +346,7 @@ class BaseBrokerAdapter:
     def get_order_status(self, order_id: str) -> Dict[str, Any]:
         return {"status": "UNKNOWN", "order_id": order_id}
 
-    def get_order_book(self) -> List[Dict[str, Any]]:
+    def get_order_book(self, force: bool = False) -> List[Dict[str, Any]]:
         return []
 
     def get_trades(self) -> List[Dict[str, Any]]:
@@ -514,17 +514,17 @@ class KotakNeoBrokerAdapter(BaseBrokerAdapter):
                 p_flt = _fast_ltp_lookup()
 
             if clean_tt == "B":
-                # Marketable Buy limit order: Scaled buffer so order executes immediately without rejection or LPP breach
+                # Marketable Buy limit order: Tighter scaled buffer so order executes immediately without sweeping thin wicks
                 if p_flt > 0:
-                    buf = 0.30 if p_flt < 5.0 else (0.50 if p_flt < 20.0 else max(1.0, min(5.0, p_flt * 0.03)))
+                    buf = 0.25 if p_flt < 5.0 else (0.40 if p_flt < 20.0 else max(0.50, min(3.0, p_flt * 0.015)))
                     mkt_price = p_flt + buf
                 else:
                     mkt_price = 5.0  # Safe non-zero fallback instead of 100.0
                 clean_price = str(round_to_tick(max(0.05, mkt_price), tick_size=tick_size))
             else:
-                # Marketable Sell limit order: Scaled buffer so order executes immediately without rejection or LPP breach
+                # Marketable Sell limit order: Tighter scaled buffer so order executes immediately without sweeping thin wicks
                 if p_flt > 0:
-                    buf = 0.30 if p_flt < 5.0 else (0.50 if p_flt < 20.0 else max(1.0, min(5.0, p_flt * 0.03)))
+                    buf = 0.25 if p_flt < 5.0 else (0.40 if p_flt < 20.0 else max(0.50, min(3.0, p_flt * 0.015)))
                     mkt_price = max(0.05, p_flt - buf)
                 else:
                     mkt_price = 0.05
@@ -1340,9 +1340,9 @@ class KotakNeoBrokerAdapter(BaseBrokerAdapter):
         logger.warning(f"[Kotak Neo] Order {oid_str} wait_for_order_fill timed out after {timeout_sec}s")
         return {"filled": False, "status": "TIMEOUT", "order_id": oid_str, "error": f"Timed out after {timeout_sec}s"}
 
-    def get_order_book(self) -> List[Dict[str, Any]]:
+    def get_order_book(self, force: bool = False) -> List[Dict[str, Any]]:
         now_ts = time.time()
-        if (now_ts - getattr(self, "_order_book_cache_ts", 0.0)) < 1.5:
+        if not force and (now_ts - getattr(self, "_order_book_cache_ts", 0.0)) < 1.5:
             return list(self._order_book_cache) if getattr(self, "_order_book_cache", None) else []
 
         client = self._get_client()
@@ -2204,7 +2204,7 @@ class PaperBrokerAdapter(BaseBrokerAdapter):
                     }
             return {"status": "UNKNOWN", "order_id": str(order_id)}
 
-    def get_order_book(self) -> List[Dict[str, Any]]:
+    def get_order_book(self, force: bool = False) -> List[Dict[str, Any]]:
         return self._read_json(self._orderbook_file)
 
     def get_positions(self, force: bool = False) -> List[Dict[str, Any]]:

@@ -6111,9 +6111,14 @@ function renderStraddlePositions(positions, groupMtm, totalMtm) {
             }
             const pnlPctEl = row.querySelector(".straddle-pnl-pct");
             if (pnlPctEl) {
-                let pnlPctVal = (pos.pnl_pct !== undefined && pos.pnl_pct !== null) ? Number(pos.pnl_pct) : null;
-                if (pnlPctVal === null && pos.avg_ent_price && Number(pos.avg_ent_price) > 0) {
-                    const entP = Number(pos.avg_ent_price);
+                let pnlPctVal = null;
+                const entP = Number(pos.avg_ent_price || 0);
+                const exitP = Number(pos.avg_exit_price || 0);
+                if (!isOpen && entP > 0 && exitP > 0) {
+                    pnlPctVal = (side === "SELL") ? ((entP - exitP) / entP) * 100 : ((exitP - entP) / entP) * 100;
+                } else if (pos.pnl_pct !== undefined && pos.pnl_pct !== null) {
+                    pnlPctVal = Number(pos.pnl_pct);
+                } else if (entP > 0) {
                     pnlPctVal = (side === "SELL") ? ((entP - ltp) / entP) * 100 : ((ltp - entP) / entP) * 100;
                 }
                 if (pnlPctVal !== null && !isNaN(pnlPctVal)) {

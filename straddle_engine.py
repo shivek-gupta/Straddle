@@ -5924,7 +5924,10 @@ class StraddleManager:
 
             if mode == "LIVE_BROKER" and broker:
                 try:
-                    ob = broker.get_order_book() or []
+                    try:
+                        ob = broker.get_order_book(force=True) or []
+                    except TypeError:
+                        ob = broker.get_order_book() or []
                     for o in ob:
                         ost = str(o.get("status") or "").upper()
                         oid = str(o.get("order_id") or "")
@@ -7205,7 +7208,7 @@ class StraddleManager:
                 )
 
             entry_delay_side = str(adv.get("entry_order_delay_side") or adv.get("entry_delay_side") or "Delay entry of Sell positions")
-            entry_delay_sec = int(adv.get("entry_order_delay_sec") or adv.get("entry_delay_sec") or 0)
+            entry_delay_sec = float(adv.get("entry_order_delay_sec") or adv.get("entry_delay_sec") or 0)
 
             # Pre-warm connection right before order transmission for sub-millisecond execution
             try:
@@ -8130,17 +8133,9 @@ class StraddleManager:
                 bm_pending = False
 
         elif ref_mode == "ENTRY_CANDLE_CLOSE":
+            # Deterministic: always lock the entry minute's 1-min candle close once it finishes
             ref_candle_time = ent_hm
             c_close = self.get_minute_candle_close(inst_k, ent_hm, contract_meta=contract, require_closed=True)
-            if (c_close is None or c_close <= 0) and is_re_entry:
-                try:
-                    prev_hm = (datetime.strptime(ent_hm, "%H:%M") - timedelta(minutes=1)).strftime("%H:%M")
-                except Exception:
-                    prev_hm = (now_ist() - timedelta(minutes=1)).strftime("%H:%M")
-                c_prev = self.get_minute_candle_close(inst_k, prev_hm, contract_meta=contract, require_closed=False)
-                if c_prev is not None and c_prev > 0:
-                    c_close = c_prev
-                    ref_candle_time = prev_hm
 
             if c_close is not None and c_close > 0:
                 ref_price = c_close
@@ -11191,17 +11186,21 @@ class StraddleManager:
                     if sub_o.strip():
                         just_cancelled_oids.add(sub_o.strip())
                 try:
-                    broker.cancel_order(str(adv_sl_oid))
-                    self._log_event(
-                        f"Cancelled broker SL order #{adv_sl_oid} for {pos.get('symbol')}",
-                        level="INFO",
-                        strategy=pos.get("strategy_name"),
-                        underlying=pos.get("underlying"),
-                        role="MAIN",
-                        side=pos.get("side"),
-                        option_type=pos.get("option_type"),
-                        trigger="STOPLOSS"
-                    )
+                    c_res = broker.cancel_order(str(adv_sl_oid))
+                    c_ok = c_res.get("success", True) if isinstance(c_res, dict) else bool(c_res is not False)
+                    if c_ok:
+                        self._log_event(
+                            f"Cancelled broker SL order #{adv_sl_oid} for {pos.get('symbol')}",
+                            level="INFO",
+                            strategy=pos.get("strategy_name"),
+                            underlying=pos.get("underlying"),
+                            role="MAIN",
+                            side=pos.get("side"),
+                            option_type=pos.get("option_type"),
+                            trigger="STOPLOSS"
+                        )
+                    else:
+                        logger.info(f"Broker SL order #{adv_sl_oid} for {pos.get('symbol')} was not cancelled (may already be filled/cancelled): {c_res}")
                 except Exception as e_sl:
                     logger.warning(f"Error cancelling broker SL order {adv_sl_oid}: {e_sl}")
                 finally:
@@ -11216,17 +11215,21 @@ class StraddleManager:
                     if sub_o.strip():
                         just_cancelled_oids.add(sub_o.strip())
                 try:
-                    broker.cancel_order(str(adv_tgt_oid))
-                    self._log_event(
-                        f"Cancelled broker Target order #{adv_tgt_oid} for {pos.get('symbol')}",
-                        level="INFO",
-                        strategy=pos.get("strategy_name"),
-                        underlying=pos.get("underlying"),
-                        role="MAIN",
-                        side=pos.get("side"),
-                        option_type=pos.get("option_type"),
-                        trigger="TARGET"
-                    )
+                    c_res = broker.cancel_order(str(adv_tgt_oid))
+                    c_ok = c_res.get("success", True) if isinstance(c_res, dict) else bool(c_res is not False)
+                    if c_ok:
+                        self._log_event(
+                            f"Cancelled broker Target order #{adv_tgt_oid} for {pos.get('symbol')}",
+                            level="INFO",
+                            strategy=pos.get("strategy_name"),
+                            underlying=pos.get("underlying"),
+                            role="MAIN",
+                            side=pos.get("side"),
+                            option_type=pos.get("option_type"),
+                            trigger="TARGET"
+                        )
+                    else:
+                        logger.info(f"Broker Target order #{adv_tgt_oid} for {pos.get('symbol')} was not cancelled (may already be filled/cancelled): {c_res}")
                 except Exception as e_tgt:
                     logger.warning(f"Error cancelling broker Target order {adv_tgt_oid}: {e_tgt}")
                 finally:
@@ -11285,7 +11288,10 @@ class StraddleManager:
             if not target_ids:
                 return 0.0
 
-            ob = broker.get_order_book() or []
+            try:
+                ob = broker.get_order_book(force=True) or []
+            except TypeError:
+                ob = broker.get_order_book() or []
             orders = ob.get("data", []) if isinstance(ob, dict) else (ob if isinstance(ob, list) else [])
             matched_orders = [
                 o for o in orders
@@ -11451,6 +11457,8 @@ class StraddleManager:
                         pos["exit_reason"] = real_reason
                         pos["mtm"] = pnl
                         pos["realised_pnl"] = pnl
+                        if ent_p > 0 and exit_p > 0:
+                            pos["pnl_pct"] = round(((exit_p - ent_p) / ent_p * 100.0) if side == "BUY" else ((ent_p - exit_p) / ent_p * 100.0), 2)
                         pos["_exit_in_progress"] = False
                         return {"success": True, "order_id": matched_exit_oid, "filled": True, "price": pos["avg_exit_price"], "pos": pos}
                     else:
@@ -15841,7 +15849,10 @@ class StraddleManager:
                         real_ent = bp_day_avg
                         real_oid = ""
                         try:
-                            ob = broker.get_order_book() or []
+                            try:
+                                ob = broker.get_order_book(force=True) or []
+                            except TypeError:
+                                ob = broker.get_order_book() or []
                             for o in ob:
                                 o_sym = o.get("trading_symbol") or o.get("symbol") or ""
                                 o_st = str(o.get("status", "")).upper()
@@ -16024,7 +16035,12 @@ class StraddleManager:
                 used_exit_oids = set()
                 for xp in list(s.get("closed_positions", [])) + list(s.get("positions", [])):
                     if xp.get("status") in ("COMPLETE", "CLOSED", "EXITED"):
-                        for k_x in (xp.get("exit_order_id"), xp.get("order_id")):
+                        for k_x in (
+                            xp.get("exit_order_id"),
+                            xp.get("order_id"),
+                            xp.get("last_sl_broker_order_id"),
+                            xp.get("last_target_broker_order_id"),
+                        ):
                             if k_x:
                                 for sub_x in str(k_x).split(","):
                                     if sub_x.strip():
@@ -16045,20 +16061,36 @@ class StraddleManager:
                                 matched_bp = bp
                                 break
 
-                        # Check orderbook for known SL/Target/Exit orders FIRST (and as fallback when positions() omits settled closed positions)
+                        # Check fresh orderbook (force=True) for known SL/Target/Exit orders FIRST
                         if ob_reconcile_cache is None and broker:
                             try:
-                                ob_reconcile_cache = broker.get_order_book() or []
+                                try:
+                                    ob_reconcile_cache = broker.get_order_book(force=True) or []
+                                except TypeError:
+                                    ob_reconcile_cache = broker.get_order_book() or []
                             except Exception as e_ob_chk:
                                 logger.debug(f"Order book check error in reconcile: {e_ob_chk}")
                                 ob_reconcile_cache = []
                         ob = ob_reconcile_cache or []
 
                         p_ent_oid = str(p.get("order_id") or "")
-                        p_sl_oids = {x.strip() for x in str(p.get("sl_broker_order_id") or "").split(",") if x.strip()}
-                        p_tgt_oids = {x.strip() for x in str(p.get("target_broker_order_id") or "").split(",") if x.strip()}
+                        p_sl_oids = {
+                            x.strip()
+                            for raw_k in (p.get("sl_broker_order_id"), p.get("last_sl_broker_order_id"))
+                            if raw_k
+                            for x in str(raw_k).split(",") if x.strip()
+                        }
+                        p_tgt_oids = {
+                            x.strip()
+                            for raw_k in (p.get("target_broker_order_id"), p.get("last_target_broker_order_id"))
+                            if raw_k
+                            for x in str(raw_k).split(",") if x.strip()
+                        }
                         p_exit_oids = {x.strip() for x in str(p.get("exit_order_id") or "").split(",") if x.strip()}
                         side_needed = "BUY" if (p.get("side") or "SELL").upper() == "SELL" else "SELL"
+
+                        ent_hms_m = re.search(r"(\d{2}:\d{2}:\d{2})", str(p.get("entry_time") or ""))
+                        p_ent_hms = ent_hms_m.group(1) if ent_hms_m else ""
 
                         oco_matched_trigger = None
                         oco_matched_oid = None
@@ -16076,12 +16108,12 @@ class StraddleManager:
                             f_p = float(o.get("average_price") or o.get("price") or 0.0)
                             if o_id in p_tgt_oids:
                                 oco_matched_trigger = "TARGET"
-                                oco_matched_oid = str(p.get("target_broker_order_id"))
+                                oco_matched_oid = str(p.get("target_broker_order_id") or o_id)
                                 oco_matched_price = f_p
                                 break
                             if o_id in p_sl_oids:
                                 oco_matched_trigger = "STOPLOSS"
-                                oco_matched_oid = str(p.get("sl_broker_order_id"))
+                                oco_matched_oid = str(p.get("sl_broker_order_id") or o_id)
                                 oco_matched_price = f_p
                                 break
                             if o_id in p_exit_oids:
@@ -16089,6 +16121,11 @@ class StraddleManager:
                                 fallback_ob_price = f_p
                                 break
                             if fallback_ob_oid is None and o_id not in used_exit_oids:
+                                # Never match an order placed before this position entered (prevents recycling earlier legs or pre-reset orders)
+                                if p_ent_hms:
+                                    o_ts_m = re.search(r"(\d{2}:\d{2}:\d{2})", str(o.get("order_timestamp") or ""))
+                                    if o_ts_m and o_ts_m.group(1) < p_ent_hms:
+                                        continue
                                 o_sym = o.get("trading_symbol") or o.get("symbol") or ""
                                 o_side = str(o.get("transaction_type", "")).upper()
                                 o_tok = o.get("instrument_token") or o.get("instrument_key")
@@ -16126,10 +16163,23 @@ class StraddleManager:
                                     real_exit = self._lookup_order_fill_price(broker, exit_oid)
                                     if real_exit > 0:
                                         exit_price = real_exit
+                                if exit_price <= 0 and p_tgt_oids:
+                                    tgt_fill = self._lookup_order_fill_price(broker, ",".join(sorted(p_tgt_oids)))
+                                    if tgt_fill > 0:
+                                        exit_price = tgt_fill
+                                        oco_matched_trigger = oco_matched_trigger or "TARGET"
+                                        exit_oid = exit_oid or ",".join(sorted(p_tgt_oids))
+                                if exit_price <= 0 and p_sl_oids:
+                                    sl_fill = self._lookup_order_fill_price(broker, ",".join(sorted(p_sl_oids)))
+                                    if sl_fill > 0:
+                                        exit_price = sl_fill
+                                        oco_matched_trigger = oco_matched_trigger or "STOPLOSS"
+                                        exit_oid = exit_oid or ",".join(sorted(p_sl_oids))
                                 if exit_price <= 0 and fallback_ob_price > 0:
                                     exit_price = fallback_ob_price
 
                                 if exit_price <= 0:
+                                    logger.warning(f"[Reconcile Fallback] Orderbook fill price unavailable for {p.get('symbol')} (sl={p_sl_oids}, tgt={p_tgt_oids}, exit={exit_oid}); falling back to positions day avg.")
                                     buy_avg = float(matched_bp.get("buy_avg") or matched_bp.get("day_buy_price") or matched_bp.get("buy_price") or 0.0)
                                     sell_avg = float(matched_bp.get("sell_avg") or matched_bp.get("day_sell_price") or matched_bp.get("sell_price") or 0.0)
                                     exit_price = sell_avg if side == "BUY" else buy_avg
@@ -16198,6 +16248,8 @@ class StraddleManager:
                                     p["exit_reason"] = reason
                                     p["mtm"] = pnl
                                     p["realised_pnl"] = pnl
+                                    if ent_price > 0 and exit_price > 0:
+                                        p["pnl_pct"] = round(((exit_price - ent_price) / ent_price * 100.0) if side == "BUY" else ((ent_price - exit_price) / ent_price * 100.0), 2)
                                     p["_exit_in_progress"] = False
                                     c_list = s.setdefault("closed_positions", [])
                                     if not any((cp.get("id") and cp.get("id") == p.get("id")) or (p.get("exit_order_id") and cp.get("exit_order_id") == p.get("exit_order_id")) for cp in c_list):
