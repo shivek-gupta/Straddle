@@ -27,6 +27,36 @@ import kotak_auth
 import concurrent.futures
 
 _ORDER_THREAD_POOL = concurrent.futures.ThreadPoolExecutor(max_workers=16, thread_name_prefix="KotakFastOrder")
+
+
+class _KotakOrderRateLimiter:
+    """Thread-safe pacing limiter for Kotak Neo order mutations (place/modify/cancel).
+    Prevents multi-slice bursts from triggering Kotak 429 / 100025 rate limits and HTTP/2 GOAWAY drops.
+    """
+    def __init__(self, min_interval_sec: float = 0.085):
+        self._lock = threading.Lock()
+        self._min_interval = min_interval_sec
+        self._next_allowed_ts = 0.0
+
+    def acquire(self) -> None:
+        while True:
+            with self._lock:
+                now = time.monotonic()
+                if now >= self._next_allowed_ts:
+                    self._next_allowed_ts = now + self._min_interval
+                    return
+                wait_s = self._next_allowed_ts - now
+            if wait_s > 0:
+                time.sleep(min(wait_s, 2.0))
+
+    def backoff(self, pause_sec: float = 0.6) -> None:
+        with self._lock:
+            target = time.monotonic() + max(0.2, float(pause_sec))
+            if target > self._next_allowed_ts:
+                self._next_allowed_ts = target
+
+
+_KOTAK_ORDER_LIMITER = _KotakOrderRateLimiter(min_interval_sec=0.085)
 _TAG_SEQ = 0
 _TAG_LOCK = threading.Lock()
 _IST_TZ = datetime.timezone(datetime.timedelta(hours=5, minutes=30)) if hasattr(datetime, "timezone") else None
@@ -564,7 +594,7 @@ class KotakNeoBrokerAdapter(BaseBrokerAdapter):
 
         t_order_call_start = time.perf_counter()
         try:
-            # Fire concurrently over HTTP/2 (httpx.Client is thread-safe); no artificial 200ms serialization lock!
+            _KOTAK_ORDER_LIMITER.acquire()
             res = client.place_order(
                 exchange_segment=segment,
                 product=clean_prod,
@@ -656,6 +686,36 @@ class KotakNeoBrokerAdapter(BaseBrokerAdapter):
                             symbol=symbol,
                             instrument_key=instrument_key
                         )
+
+                # 1b. Rate-Limit Protection (Kotak 100025 / 429 / "rate limit exceeded"):
+                is_rate_limit = (
+                    (st_code in (100025, 429))
+                    or any(k in err_msg.lower() for k in ("rate limit", "too many request", "100025", "429"))
+                )
+                if is_rate_limit and retry_depth < 3:
+                    backoff_s = 0.55 * (retry_depth + 1)
+                    logger.warning(
+                        f"[Kotak Neo] Rate limit hit on order slice ({clean_qty} qty): '{err_msg}'. "
+                        f"Pacing all threads for {backoff_s:.2f}s and retrying (attempt {retry_depth + 1}/3)..."
+                    )
+                    _KOTAK_ORDER_LIMITER.backoff(backoff_s)
+                    time.sleep(backoff_s)
+                    return self._place_single_order(
+                        client=client,
+                        canonical_symbol=canonical_symbol,
+                        transaction_type=transaction_type,
+                        quantity=quantity,
+                        product=product,
+                        order_type=order_type,
+                        price=price,
+                        trigger_price=trigger_price,
+                        tag=None,
+                        segment=segment,
+                        tick_size=tick_size,
+                        retry_depth=retry_depth + 1,
+                        symbol=symbol,
+                        instrument_key=instrument_key
+                    )
 
                 # 2. Specialized Transient Core / RMS Concurrency Lock Auto-Retry (keeps existing session intact):
                 is_transient_core = any(k in err_msg.lower() for k in (
@@ -810,11 +870,17 @@ class KotakNeoBrokerAdapter(BaseBrokerAdapter):
                         symbol=symbol,
                         instrument_key=instrument_key
                     )
-            elif any(k in err_str.lower() for k in ("error from core", "from core", "timeout", "connection reset", "broken pipe")) and retry_depth < 3:
-                backoff = 0.35 * (retry_depth + 1)
+            elif any(k in err_str.lower() for k in (
+                "error from core", "from core", "timeout", "timed out",
+                "connection reset", "broken pipe", "connectionterminated",
+                "goaway", "last_stream_id", "remoteprotocolerror", "rate limit", "429"
+            )) and retry_depth < 3:
+                is_conn_drop = any(k in err_str.lower() for k in ("connectionterminated", "goaway", "last_stream_id", "remoteprotocolerror", "connection reset", "broken pipe"))
+                backoff = 0.45 * (retry_depth + 1)
+                _KOTAK_ORDER_LIMITER.backoff(backoff)
                 time.sleep(backoff)
                 retry_cli = client
-                if retry_depth == 2:
+                if is_conn_drop or retry_depth == 2:
                     try:
                         fresh_client = kotak_auth.get_authenticated_client(force=True)
                         if fresh_client:
@@ -1063,6 +1129,7 @@ class KotakNeoBrokerAdapter(BaseBrokerAdapter):
 
             self._positions_cache = None
             self._positions_cache_ts = 0.0
+            _KOTAK_ORDER_LIMITER.acquire()
             res = client.modify_order(
                 order_id=str(order_id),
                 price=clean_price,
@@ -1118,6 +1185,7 @@ class KotakNeoBrokerAdapter(BaseBrokerAdapter):
             self._positions_cache_ts = 0.0
             self._order_book_cache = None
             self._order_book_cache_ts = 0.0
+            _KOTAK_ORDER_LIMITER.acquire()
             res = client.cancel_order(order_id=str(order_id))
             st = str(res.get("stat", "")).lower() if isinstance(res, dict) else ""
             if st in ("not_ok", "error", "failed"):
@@ -1244,7 +1312,8 @@ class KotakNeoBrokerAdapter(BaseBrokerAdapter):
                         first_err = res_c.get("error") or res_c.get("status")
             vwap = round(child_val / max(1, child_f_qty), 2) if child_f_qty > 0 else 0.0
             return {
-                "filled": all_filled or (child_f_qty > 0),
+                "filled": all_filled,
+                "partial_filled": (not all_filled and child_f_qty > 0),
                 "status": "COMPLETE" if all_filled else ("PARTIAL" if child_f_qty > 0 else "FAILED"),
                 "order_id": oid_str,
                 "price": vwap,

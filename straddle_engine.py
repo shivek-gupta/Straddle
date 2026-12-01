@@ -7434,8 +7434,10 @@ class StraddleManager:
                 # Check if any buy order failed to place
                 failed_buys = [p for p in buy_results if not p or p.get("status") == "ERROR"]
                 if failed_buys:
-                    err_msg = failed_buys[0].get("error_message") or failed_buys[0].get("error") or "Buy hedge placement failed"
-                    strat["entry_error"] = f"Hedge Buy Order Failed: {err_msg}"
+                    err_msg = failed_buys[0].get("error_message") or failed_buys[0].get("error") or (
+                        "Buy hedge placement failed" if sell_legs else "Main Buy leg placement failed"
+                    )
+                    strat["entry_error"] = (f"Hedge Buy Order Failed: {err_msg}" if sell_legs else f"Buy Order Failed: {err_msg}")
                     strat["status"] = "ENTRY_FAILED"
                     strat["enabled"] = False
                     # Preserve unplaced sell legs as ERROR so they appear in UI and can be retried cleanly!
@@ -7460,7 +7462,10 @@ class StraddleManager:
                                 "expiry": s_cfg.get("expiry", "Weekly"),
                             })
                     strat["positions"] = new_positions
-                    self._log_event(f"[{strat.get('name')}] Cancelled Sell entry: Buy hedge order failed ({err_msg})", level="ERROR")
+                    if sell_legs:
+                        self._log_event(f"[{strat.get('name')}] Cancelled Sell entry: Buy hedge order failed ({err_msg})", level="ERROR")
+                    else:
+                        self._log_event(f"[{strat.get('name')}] Main Buy leg entry failed ({err_msg})", level="ERROR")
                     self._save_strategies()
                     self._save_state()
                     return
@@ -7880,25 +7885,75 @@ class StraddleManager:
                 if "ack_ms" not in order_res and first_success and "ack_ms" in first_success:
                     order_res["ack_ms"] = first_success["ack_ms"]
             elif filled_lots > 0:
-                # PARTIAL FILL: Some slices filled on broker, remaining failed due to margin/limits
+                # PARTIAL FILL: Some slices filled on broker, remaining failed.
+                # If failure was transient (rate limit / HTTP/2 drop / timeout), auto-top-up remaining slices once!
                 err_slice = failed_slices[0]
                 p_err = err_slice.get("error") or "Margin shortfall on remaining order slices"
-                order_res = dict(first_success or {})
-                order_res["child_order_ids"] = child_order_ids
-                if len(child_order_ids) > 1:
-                    order_res["order_id"] = ",".join(child_order_ids)
-                order_res["success"] = True # Keep active so filled orders are tracked and protected by SL!
-                order_res["status"] = "PARTIAL"
-                order_res["quantity"] = filled_qty
-                order_res["lots"] = filled_lots
-                order_res["remaining_lots"] = failed_lots
-                order_res["failed_lots"] = failed_lots
-                order_res["partial_error"] = p_err
-                order_res["price"] = avg_slice_price
-                self._log_event(
-                    f"⚠️ [PARTIAL FILL] {contract['trading_symbol']}: {filled_lots} of {total_lots} lots filled ({filled_qty} qty @ ₹{avg_slice_price:.2f}) on broker (Order IDs: {child_order_ids}). {failed_lots} lots failed due to: {p_err}. Retrying will only punch the pending {failed_lots} lots.",
-                    level="WARNING"
-                )
+                is_transient_partial = any(k in str(p_err).lower() for k in (
+                    "rate limit", "too many request", "100025", "429",
+                    "connectionterminated", "goaway", "timeout", "timed out", "from core", "broken pipe"
+                ))
+                if is_transient_partial and failed_lots > 0:
+                    for topup_pass in range(1, 3):
+                        if failed_lots <= 0:
+                            break
+                        self._log_event(
+                            f"🔄 [Partial Fill Top-Up] {contract['trading_symbol']}: Retrying pending {failed_lots} lots (pass {topup_pass}/2) after transient error...",
+                            level="INFO"
+                        )
+                        time.sleep(0.75 * topup_pass)
+                        rem_slices = slice_lots_by_freeze(failed_lots, und_name)
+                        rem_futs = [_PERSISTENT_LEG_POOL.submit(_fire_leg_slice, len(sliced_lots) + i, l) for i, l in enumerate(rem_slices)]
+                        rem_results = [f.result() for f in rem_futs]
+                        newly_filled_lots = sum(rem_slices[i] for i, r in enumerate(rem_results) if r.get("success"))
+                        if newly_filled_lots > 0:
+                            for i, r in enumerate(rem_results):
+                                if r.get("success"):
+                                    if r.get("order_id"):
+                                        child_order_ids.append(str(r.get("order_id")))
+                                    weighted_prc_sum += float(r.get("price") or ltp) * (rem_slices[i] * lot_size)
+                            filled_lots += newly_filled_lots
+                            failed_lots = max(0, total_lots - filled_lots)
+                            filled_qty = filled_lots * lot_size
+                            total_filled_slice_qty = filled_qty
+                            avg_slice_price = round(weighted_prc_sum / max(1, total_filled_slice_qty), 2) if total_filled_slice_qty > 0 else ltp
+                        rem_failed = [r for r in rem_results if not r.get("success")]
+                        if rem_failed:
+                            p_err = rem_failed[0].get("error") or p_err
+                        else:
+                            break
+
+                if failed_lots == 0:
+                    order_res = dict(first_success or {})
+                    order_res["child_order_ids"] = child_order_ids
+                    if len(child_order_ids) > 1:
+                        order_res["order_id"] = ",".join(child_order_ids)
+                    order_res["success"] = True
+                    order_res["quantity"] = total_qty
+                    order_res["lots"] = total_lots
+                    order_res["remaining_lots"] = 0
+                    order_res["price"] = avg_slice_price
+                    self._log_event(
+                        f"✅ [Partial Fill Top-Up Complete] {contract['trading_symbol']}: All {total_lots} lots ({total_qty} qty) now filled on broker.",
+                        level="SUCCESS"
+                    )
+                else:
+                    order_res = dict(first_success or {})
+                    order_res["child_order_ids"] = child_order_ids
+                    if len(child_order_ids) > 1:
+                        order_res["order_id"] = ",".join(child_order_ids)
+                    order_res["success"] = True # Keep active so filled orders are tracked and protected by SL!
+                    order_res["status"] = "PARTIAL"
+                    order_res["quantity"] = filled_qty
+                    order_res["lots"] = filled_lots
+                    order_res["remaining_lots"] = failed_lots
+                    order_res["failed_lots"] = failed_lots
+                    order_res["partial_error"] = p_err
+                    order_res["price"] = avg_slice_price
+                    self._log_event(
+                        f"⚠️ [PARTIAL FILL] {contract['trading_symbol']}: {filled_lots} of {total_lots} lots filled ({filled_qty} qty @ Limit ₹{avg_slice_price:.2f}) on broker (Order IDs: {child_order_ids}). {failed_lots} lots failed due to: {p_err}. Retrying will only punch the pending {failed_lots} lots.",
+                        level="WARNING"
+                    )
             else:
                 # All slices failed
                 order_res = failed_slices[0]
@@ -8637,13 +8692,14 @@ class StraddleManager:
                 logger.warning(f"Error recording entry benchmark: {e_bmk}")
         threading.Thread(target=_bg_entry_benchmark, daemon=True).start()
 
+        logged_qty = int(pos_record.get("quantity") or total_qty)
         is_buy_hedge = is_hedge_leg or (side == "BUY" and any(l.get("side", "").upper() == "SELL" for l in (strategy.get("legs", []) if strategy else [])))
         if is_hedge_leg or is_buy_hedge:
-            log_msg = f"Entered HEDGE BUY {contract['trading_symbol']} @ ₹{entry_price:.2f} (Qty: {total_qty})"
+            log_msg = f"Entered HEDGE BUY {contract['trading_symbol']} @ ₹{entry_price:.2f} (Qty: {logged_qty})"
         elif is_re_entry:
-            log_msg = f"Entered RE-ENTRY {side} {contract['trading_symbol']} @ ₹{entry_price:.2f} (Qty: {total_qty}, TGT: ₹{target_price}, SL: ₹{sl_price})"
+            log_msg = f"Entered RE-ENTRY {side} {contract['trading_symbol']} @ ₹{entry_price:.2f} (Qty: {logged_qty}, TGT: ₹{target_price}, SL: ₹{sl_price})"
         else:
-            log_msg = f"Entered {side} {contract['trading_symbol']} @ ₹{entry_price:.2f} (Qty: {total_qty}, TGT: ₹{target_price}, SL: ₹{sl_price})"
+            log_msg = f"Entered {side} {contract['trading_symbol']} @ ₹{entry_price:.2f} (Qty: {logged_qty}, TGT: ₹{target_price}, SL: ₹{sl_price})"
 
         log_details = dict(order_res) if isinstance(order_res, dict) else {}
         log_details.update({
@@ -8651,7 +8707,7 @@ class StraddleManager:
             "strategy_name": strat_name,
             "underlying": und_name,
             "symbol": contract.get("trading_symbol", ""),
-            "qty": total_qty,
+            "qty": logged_qty,
             "price": entry_price,
             "role": "HEDGE" if (is_hedge_leg or is_buy_hedge) else "MAIN",
             "is_associated_hedge": bool(is_hedge_leg or is_buy_hedge),
@@ -8679,6 +8735,7 @@ class StraddleManager:
         leg_ids: Optional[List[str]] = None,
         leg_indices: Optional[List[int]] = None,
         updated_legs: Optional[Dict[str, Any]] = None,
+        is_auto_heal: bool = False,
     ) -> Dict[str, Any]:
         """Retry placing failed/error orders for specific legs or all error legs in a strategy."""
         with _ENGINE_LOCK:
@@ -8686,7 +8743,7 @@ class StraddleManager:
             strat = self.get_strategy(sid)
             if not strat:
                 return {"success": False, "error": "Strategy not found"}
-            if sid:
+            if sid and not is_auto_heal:
                 setattr(self, f"_heal_attempts_{sid}", 0)
 
             positions = strat.get("positions", [])
@@ -11736,13 +11793,24 @@ class StraddleManager:
                 child_results.append(fut.result())
 
             successful_slices = [cr for cr in child_results if cr["res"].get("success")]
+            failed_exit_slices = [cr for cr in child_results if not cr["res"].get("success")]
             if successful_slices:
                 total_filled_qty = sum(cr["slice_qty"] for cr in successful_slices)
-                order_ids = [str(cr["res"].get("order_id", "")) for cr in successful_slices if cr["res"].get("order_id")]
-                order_id = order_ids[0] if order_ids else ""
+                remaining_exit_qty = sum(cr["slice_qty"] for cr in failed_exit_slices)
+                order_ids = [str(cr["res"].get("order_id")) for cr in successful_slices if cr["res"].get("order_id")]
+                order_id = ",".join(order_ids) if len(order_ids) > 1 else (order_ids[0] if order_ids else "")
                 first_sent = next((cr["res"].get("broker_sent_time") for cr in successful_slices if cr["res"].get("broker_sent_time")), now_ist_ms_str())
                 fastest_ack = min((float(cr["res"].get("ack_ms")) for cr in successful_slices if cr["res"].get("ack_ms")), default=round((time.perf_counter() - t_exit_dispatch) * 1000.0, 1))
-                order_res = {"success": True, "order_id": order_id, "child_order_ids": order_ids, "sliced": True, "ack_ms": fastest_ack, "broker_sent_time": first_sent}
+                order_res = {
+                    "success": True,
+                    "all_slices_ok": len(failed_exit_slices) == 0,
+                    "remaining_qty": remaining_exit_qty,
+                    "order_id": order_id,
+                    "child_order_ids": order_ids,
+                    "sliced": True,
+                    "ack_ms": fastest_ack,
+                    "broker_sent_time": first_sent,
+                }
                 weighted_price_sum = sum(cr["slice_qty"] * float(cr["res"].get("price") or ltp) for cr in successful_slices)
                 order_res["price"] = round(weighted_price_sum / total_filled_qty, 2)
             else:
@@ -11856,7 +11924,49 @@ class StraddleManager:
                             pass
                     threading.Thread(target=_bg_reconcile_fill, args=(broker, order_id, pos, qty, pos.get("side", "SELL")), daemon=True).start()
                 else:
-                    fill_res = broker.wait_for_order_fill(order_id, timeout_sec=2.0, poll_interval_sec=0.05)
+                    fill_res = broker.wait_for_order_fill(order_id, timeout_sec=3.0, poll_interval_sec=0.05)
+                    # CRITICAL SAFETY: If a non-urgent (e.g. Target LIMIT) exit order did NOT fill (still OPEN/TIMEOUT),
+                    # cancel the resting LIMIT order and convert to MARKET immediately so we NEVER mark an open position COMPLETE!
+                    if mode == "LIVE_BROKER" and not fill_res.get("filled") and fill_res.get("status") in ("OPEN", "TIMEOUT", "PARTIAL"):
+                        self._log_event(
+                            f"⚠️ Exit order {order_id} for {pos.get('symbol')} did not fill within 3.0s (status: {fill_res.get('status')}). Converting to MARKET exit...",
+                            level="WARNING"
+                        )
+                        try:
+                            broker.cancel_order(order_id)
+                        except Exception:
+                            pass
+                        # Check remaining actual open qty on broker before firing MARKET fallback
+                        rem_mkt_qty = int(order_res.get("remaining_qty") or qty)
+                        try:
+                            b_pos_chk = broker.get_positions(force=True) or []
+                            for bp_c in b_pos_chk:
+                                if _is_same_instrument(pos.get("symbol"), pos.get("instrument_key"), bp_c.get("symbol") or bp_c.get("trading_symbol") or "", bp_c.get("instrument_key") or bp_c.get("token") or ""):
+                                    rem_mkt_qty = abs(int(bp_c.get("net_qty") or bp_c.get("quantity") or 0))
+                                    break
+                        except Exception:
+                            pass
+                        if rem_mkt_qty > 0:
+                            mkt_res = broker.place_order(
+                                symbol=pos.get("symbol", ""),
+                                instrument_key=pos.get("instrument_key", ""),
+                                transaction_type=exit_side,
+                                quantity=rem_mkt_qty,
+                                product=pos.get("product", "NRML"),
+                                order_type="MARKET",
+                                price=float(pos.get("ltp") or ltp or 0.0),
+                                tag=f"exm_{strat_tag}"
+                            )
+                            if mkt_res.get("success") and mkt_res.get("order_id"):
+                                order_id = str(mkt_res["order_id"])
+                                pos["exit_order_id"] = order_id
+                                fill_res = broker.wait_for_order_fill(order_id, timeout_sec=4.0, poll_interval_sec=0.05)
+                        else:
+                            # Position net_qty is already 0 on broker!
+                            fill_res = {"filled": True, "status": "COMPLETE", "price": float(fill_res.get("price") or ltp)}
+
+                    if fill_res and fill_res.get("filled"):
+                        pos["_broker_exit_verified"] = True
 
             if fill_res and fill_res.get("status") in ("REJECTED", "CANCELLED", "FAILED"):
                 pos["status"] = "ERROR"
@@ -11874,6 +11984,16 @@ class StraddleManager:
                         strat["_manual_reset"] = True
                         self._save_strategies()
                 return {"success": False, "error": pos["error"], "order_id": order_id}
+
+            if mode == "LIVE_BROKER" and not is_urgent_exit and order_id and not order_id.startswith("ORD_") and not order_id.startswith("PAPER_") and not fill_res.get("filled"):
+                # Do NOT mark COMPLETE or trigger re-entry if broker exit is still unconfirmed!
+                pos["status"] = "OPEN"
+                pos["_exit_in_progress"] = False
+                self._log_event(
+                    f"❌ Exit order {order_id} for {pos.get('symbol')} could not be confirmed FILLED (status: {fill_res.get('status', 'UNKNOWN')}). Keeping leg OPEN to prevent phantom exit.",
+                    level="ERROR"
+                )
+                return {"success": False, "error": f"Exit order {order_id} unconfirmed ({fill_res.get('status')})", "order_id": order_id}
 
             exit_price = float(fill_res.get("price") or order_res.get("price") or ltp)
             pos["status"] = "COMPLETE"
@@ -12207,27 +12327,22 @@ class StraddleManager:
                 # STRICT ORDER SEQUENCE & MARGIN SAFETY:
                 # Re-entry MUST ONLY execute after the previous leg's exit order is confirmed FILLED by the broker.
                 # Holding both positions concurrently causes severe margin issues and potential broker rejections.
-                if target_exit_order_id and not str(target_exit_order_id).startswith("PAPER_"):
-                    # Ultra-fast verification: check if exit order is already verified filled
-                    is_already_confirmed = (
-                        pos.get("status") in ("COMPLETE", "CLOSED")
-                        or str(pos.get("exit_reason", "")).startswith("TARGET HIT")
-                        or str(pos.get("exit_reason", "")).startswith("STOPLOSS HIT")
-                    )
-                    if is_already_confirmed:
+                if mode == "LIVE_BROKER" and target_exit_order_id and not str(target_exit_order_id).startswith("PAPER_") and not str(target_exit_order_id).startswith("ORD_"):
+                    if pos.get("_broker_exit_verified"):
                         self._log_event(
-                            f"[Re-Entry #{new_count}] Previous exit order {target_exit_order_id} ({pos.get('symbol')}) already confirmed FILLED. Zero-latency re-entry proceeding."
+                            f"[Re-Entry #{new_count}] Previous exit order {target_exit_order_id} ({pos.get('symbol')}) verified FILLED on broker. Zero-latency re-entry proceeding."
                         )
                     else:
-                        fill_res = broker.wait_for_order_fill(target_exit_order_id, timeout_sec=15.0, poll_interval_sec=0.005)
+                        fill_res = broker.wait_for_order_fill(target_exit_order_id, timeout_sec=12.0, poll_interval_sec=0.05)
                         if not fill_res.get("filled"):
                             err_st = fill_res.get("error") or fill_res.get("status") or "Timeout waiting for fill"
                             self._log_event(
-                                f"[Re-Entry #{new_count} ABORTED] Exit order {target_exit_order_id} is NOT filled ({err_st}). Re-entry cancelled to prevent margin breach.",
+                                f"[Re-Entry #{new_count} ABORTED] Exit order {target_exit_order_id} is NOT confirmed filled ({err_st}). Re-entry cancelled to prevent double exposure.",
                                 level="ERROR"
                             )
                             self._auto_square_off_associated_hedge(strat, pos, broker, reason=f"Re-entry aborted (Exit order {target_exit_order_id} unconfirmed)")
                             return
+                        pos["_broker_exit_verified"] = True
                         self._log_event(
                             f"[Re-Entry #{new_count}] Exit order {target_exit_order_id} verified FILLED @ ₹{fill_res.get('price', 0):.2f}. Placing Re-Entry immediately."
                         )
@@ -12675,7 +12790,10 @@ class StraddleManager:
                 # right before dispatching the new short order to release broker margin
                 # while keeping broker-side SL protection active during the pre-shift window.
                 # -----------------------------------------------------------------
-                auto_release_margin = bool(adv.get("auto_release_margin_reentry", True))
+                # Margin Auto-Release only applies when placing a SELL re-entry leg (where resting orders block SPAN/exposure margin).
+                # Never strip SL/Target protection from other legs when placing a BUY re-entry!
+                incoming_re_side = str(leg_cfg.get("side") or pos.get("side") or "SELL").upper()
+                auto_release_margin = bool(adv.get("auto_release_margin_reentry", True)) and (incoming_re_side == "SELL")
                 unblocked_items = []
 
                 if auto_release_margin and mode == "LIVE_BROKER" and self.is_broker_connected():
@@ -16738,10 +16856,10 @@ class StraddleManager:
                 if all(any(w in st for w in ("TRAD", "COMP")) for st in statuses):
                     prcs = [float(x.get("average_price") or x.get("price") or 0.0) for x in slices if float(x.get("average_price") or x.get("price") or 0.0) > 0]
                     ord_obj = {"status": "COMPLETE", "average_price": round(sum(prcs) / len(prcs), 2) if prcs else 0.0}
-                elif any(any(w in st for w in ("CANC", "REJ")) for st in statuses):
-                    ord_obj = {"status": "CANCELLED"}
                 elif any(any(w in st for w in ("TRIG", "TRIGGER", "OPEN", "PEND", "REQ", "SUBMIT")) for st in statuses):
                     ord_obj = {"status": "OPEN"}
+                elif all(any(w in st for w in ("CANC", "REJ")) for st in statuses):
+                    ord_obj = {"status": "CANCELLED"}
         if not ord_obj:
             try:
                 ord_obj = broker.get_order_status(s_oid)
@@ -16804,7 +16922,7 @@ class StraddleManager:
                         def _run_bg_heal(target_sid):
                             try:
                                 time.sleep(0.5)
-                                self.retry_failed_legs(strategy_id=target_sid)
+                                self.retry_failed_legs(strategy_id=target_sid, is_auto_heal=True)
                             except Exception as e_h:
                                 logger.error(f"[Auto-Heal] Error recovering strategy {target_sid}: {e_h}")
                         threading.Thread(target=_run_bg_heal, args=(sid,), daemon=True).start()
@@ -17334,23 +17452,7 @@ class StraddleManager:
                                 pass
 
                     if adv_sl_oid and not str(adv_sl_oid).startswith("ORD_") and (mode == "PAPER_TRADING" or not str(adv_sl_oid).startswith("PAPER_")):
-                        s_ord = ob_lookup.get(str(adv_sl_oid))
-                        if not s_ord and "," in str(adv_sl_oid):
-                            s_slices = [ob_lookup.get(x.strip()) for x in str(adv_sl_oid).split(",") if x.strip()]
-                            if all(s_slices):
-                                s_statuses = [str(x.get("status", "")).upper() for x in s_slices]
-                                if all(any(w in st for w in ("TRAD", "COMP")) for st in s_statuses):
-                                    s_prcs = [float(x.get("average_price") or x.get("price") or 0.0) for x in s_slices if float(x.get("average_price") or x.get("price") or 0.0) > 0]
-                                    s_ord = {"status": "COMPLETE", "average_price": round(sum(s_prcs) / len(s_prcs), 2) if s_prcs else 0.0}
-                                elif any(any(w in st for w in ("CANC", "REJ")) for st in s_statuses):
-                                    s_ord = {"status": "CANCELLED"}
-                                elif any(any(w in st for w in ("TRIG", "TRIGGER", "OPEN", "PEND", "REQ", "SUBMIT")) for st in s_statuses):
-                                    s_ord = {"status": "OPEN"}
-                        if not s_ord:
-                            try:
-                                s_ord = broker.get_order_status(str(adv_sl_oid))
-                            except Exception:
-                                s_ord = None
+                        s_ord = self._resolve_ob_order_status(ob_lookup, broker, adv_sl_oid)
 
                         if s_ord:
                             s_st = str(s_ord.get("status", "")).upper()
