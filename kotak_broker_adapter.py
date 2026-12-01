@@ -30,33 +30,46 @@ _ORDER_THREAD_POOL = concurrent.futures.ThreadPoolExecutor(max_workers=16, threa
 
 
 class _KotakOrderRateLimiter:
-    """Thread-safe pacing limiter for Kotak Neo order mutations (place/modify/cancel).
-    Prevents multi-slice bursts from triggering Kotak 429 / 100025 rate limits and HTTP/2 GOAWAY drops.
+    """Thread-safe token-bucket rate limiter for Kotak Neo order mutations (place/modify/cancel).
+    Allows a burst of up to 4 simultaneous legs (0ms wait for 2-leg/4-leg straddles)
+    while pacing sustained traffic at 10 req/s to prevent Kotak 429 / HTTP/2 GOAWAY drops.
     """
-    def __init__(self, min_interval_sec: float = 0.085):
+    def __init__(self, rate_per_sec: float = 10.0, burst_capacity: float = 4.0):
         self._lock = threading.Lock()
-        self._min_interval = min_interval_sec
-        self._next_allowed_ts = 0.0
+        self._rate = float(rate_per_sec)
+        self._capacity = float(burst_capacity)
+        self._tokens = float(burst_capacity)
+        self._last_refill = time.monotonic()
+        self._backoff_until = 0.0
 
     def acquire(self) -> None:
         while True:
+            wait_s = 0.0
             with self._lock:
                 now = time.monotonic()
-                if now >= self._next_allowed_ts:
-                    self._next_allowed_ts = now + self._min_interval
-                    return
-                wait_s = self._next_allowed_ts - now
+                if now < self._backoff_until:
+                    wait_s = self._backoff_until - now
+                else:
+                    elapsed = max(0.0, now - self._last_refill)
+                    if elapsed > 0:
+                        self._tokens = min(self._capacity, self._tokens + elapsed * self._rate)
+                        self._last_refill = now
+                    if self._tokens >= 1.0:
+                        self._tokens -= 1.0
+                        return
+                    wait_s = (1.0 - self._tokens) / self._rate
             if wait_s > 0:
                 time.sleep(min(wait_s, 2.0))
 
     def backoff(self, pause_sec: float = 0.6) -> None:
         with self._lock:
             target = time.monotonic() + max(0.2, float(pause_sec))
-            if target > self._next_allowed_ts:
-                self._next_allowed_ts = target
+            if target > self._backoff_until:
+                self._backoff_until = target
+            self._tokens = 0.0
 
 
-_KOTAK_ORDER_LIMITER = _KotakOrderRateLimiter(min_interval_sec=0.085)
+_KOTAK_ORDER_LIMITER = _KotakOrderRateLimiter(rate_per_sec=10.0, burst_capacity=4.0)
 _TAG_SEQ = 0
 _TAG_LOCK = threading.Lock()
 _IST_TZ = datetime.timezone(datetime.timedelta(hours=5, minutes=30)) if hasattr(datetime, "timezone") else None

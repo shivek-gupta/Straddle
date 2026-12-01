@@ -113,7 +113,53 @@ function showStraddleToast(message, type = 'info', duration = 2500) {
         toast.style.opacity = "0";
         setTimeout(() => toast.remove(), 250);
     }, duration);
+
+    // Mirror critical toasts to OS/Desktop Notification when tab is in background
+    if (document.hidden && (type === 'error' || type === 'warning' || type === 'success')) {
+        showStraddleDesktopNotification(`Straddle Pro ${type.toUpperCase()}`, String(message), `toast_${type}`);
+    }
 }
+
+function ensureDesktopNotificationPermission() {
+    if (typeof Notification === "undefined") return;
+    if (Notification.permission === "default") {
+        const req = () => {
+            Notification.requestPermission().catch(() => {});
+            ["click", "keydown", "pointerdown"].forEach(ev => window.removeEventListener(ev, req, true));
+        };
+        ["click", "keydown", "pointerdown"].forEach(ev => window.addEventListener(ev, req, { capture: true, once: true }));
+    }
+}
+
+function showStraddleDesktopNotification(title, body, tag = "straddle-alert", requireInteraction = false) {
+    if (typeof Notification === "undefined") return;
+    if (Notification.permission !== "granted") {
+        ensureDesktopNotificationPermission();
+        return;
+    }
+    const opts = {
+        body: String(body || ""),
+        tag: String(tag || "straddle-alert"),
+        renotify: true,
+        requireInteraction: !!requireInteraction,
+        silent: false
+    };
+    if (navigator.serviceWorker && navigator.serviceWorker.ready) {
+        navigator.serviceWorker.ready
+            .then(reg => {
+                if (reg && typeof reg.showNotification === "function") {
+                    return reg.showNotification(title, opts);
+                }
+                new Notification(title, opts);
+            })
+            .catch(() => {
+                try { new Notification(title, opts); } catch (_) {}
+            });
+    } else {
+        try { new Notification(title, opts); } catch (_) {}
+    }
+}
+window.showStraddleDesktopNotification = showStraddleDesktopNotification;
 window.showStraddleToast = showStraddleToast;
 
 function parseTradingSymbol(raw) {
@@ -322,11 +368,39 @@ async function initStraddlePlatform() {
         }
     }
 
-    // Initialize local storage & fast ticker pollers immediately without blocking
+    // Initialize local storage & fast unthrottled Web Worker ticker pollers (active even in background/minimized Chrome)
     loadActiveBasketFromStorage();
+    ensureDesktopNotificationPermission();
     fetchLiveSpotTick();
-    window._straddleState.spotTimer = setInterval(fetchLiveSpotTick, 250);
-    window._straddleState.pollTimer = setInterval(pollStraddleCycle, 250);
+
+    if (typeof Worker !== "undefined") {
+        try {
+            if (window._straddleBgWorker) {
+                window._straddleBgWorker.terminate();
+            }
+            const worker = new Worker("/static/js/bg_heartbeat_worker.js?v=1.0");
+            worker.onmessage = (e) => {
+                const t = e.data && e.data.type;
+                if (t === "spot") fetchLiveSpotTick();
+                else if (t === "poll") pollStraddleCycle();
+            };
+            worker.postMessage({ cmd: "start", spotMs: 250, pollMs: 250 });
+            window._straddleBgWorker = worker;
+        } catch (errWorker) {
+            console.warn("Web Worker fallback to setInterval:", errWorker);
+            window._straddleState.spotTimer = setInterval(fetchLiveSpotTick, 250);
+            window._straddleState.pollTimer = setInterval(pollStraddleCycle, 250);
+        }
+    } else {
+        window._straddleState.spotTimer = setInterval(fetchLiveSpotTick, 250);
+        window._straddleState.pollTimer = setInterval(pollStraddleCycle, 250);
+    }
+
+    // Hold a Web Lock so Chrome keeps this tab active and prevents background freezing/discarding
+    if (navigator.locks && typeof navigator.locks.request === "function" && !window._straddleKeepAliveLockHeld) {
+        window._straddleKeepAliveLockHeld = true;
+        navigator.locks.request("straddle-pro-active-tab", () => new Promise(() => {})).catch(() => {});
+    }
 
     // Fetch initial state asynchronously without blocking spot tickers
     try {
@@ -351,28 +425,9 @@ async function initStraddlePlatform() {
         console.warn("loadStraddleOpenPositions non-blocking note:", errPos);
     }
 
-    // Expert Recommendation 1: Page Visibility API
-    // Intelligently throttles background timers when tab is hidden/minimized to save Oracle Cloud bandwidth and CPU
+    // Keep background tab running at full speed; on focus restore, refresh option chain & trigger immediate sync
     document.addEventListener("visibilitychange", function () {
-        if (document.hidden) {
-            // Tab is in background: slow pollers to gentle maintenance heartbeat
-            if (window._straddleState.spotTimer) clearInterval(window._straddleState.spotTimer);
-            if (window._straddleState.pollTimer) clearInterval(window._straddleState.pollTimer);
-
-            window._straddleState.spotTimer = setInterval(fetchLiveSpotTick, 5000);
-            window._straddleState.pollTimer = setInterval(pollStraddleCycle, 10000);
-
-            if (typeof stopOptionChainTicker === "function") {
-                stopOptionChainTicker();
-            }
-        } else {
-            // Tab restored to focus: immediately restore lightning-fast polling and trigger fresh ticks
-            if (window._straddleState.spotTimer) clearInterval(window._straddleState.spotTimer);
-            if (window._straddleState.pollTimer) clearInterval(window._straddleState.pollTimer);
-
-            window._straddleState.spotTimer = setInterval(fetchLiveSpotTick, 250);
-            window._straddleState.pollTimer = setInterval(pollStraddleCycle, 250);
-
+        if (!document.hidden) {
             fetchLiveSpotTick();
             pollStraddleCycle();
 
@@ -706,20 +761,28 @@ async function fetchStraddleState() {
                     const logKey = `${l.date || ''}_${l.timestamp || ''}_${l.message || ''}`;
                     if (!window._soundSeenLogKeys.has(logKey)) {
                         window._soundSeenLogKeys.add(logKey);
-                        if (window._soundInitialStateLoadDone && window.StraddleSound) {
-                            const msgU = String(l.message || "").toUpperCase();
+                        if (window._soundInitialStateLoadDone) {
+                            const msgStr = String(l.message || "");
+                            const msgU = msgStr.toUpperCase();
+                            const stratTag = l.strategy_name ? `[${l.strategy_name}] ` : "";
                             if (msgU.includes("TARGET HIT") || msgU.includes("PROFIT TARGET")) {
-                                StraddleSound.play("target");
+                                if (window.StraddleSound) StraddleSound.play("target");
+                                showStraddleDesktopNotification(`🎯 Target Hit ${stratTag}`, msgStr, "straddle-target");
                             } else if (msgU.includes("STOPLOSS HIT") || msgU.includes("SL HIT") || msgU.includes("STOP LOSS") || msgU.includes("STOPLOSS ORDER")) {
-                                StraddleSound.play("stoploss");
+                                if (window.StraddleSound) StraddleSound.play("stoploss");
+                                showStraddleDesktopNotification(`🛑 Stoploss Hit ${stratTag}`, msgStr, "straddle-sl");
                             } else if (msgU.includes("ORDER REJECTED") || msgU.includes("FAILED") || l.level === "ERROR") {
-                                StraddleSound.play("error");
+                                if (window.StraddleSound) StraddleSound.play("error");
+                                showStraddleDesktopNotification(`❌ Algo Error ${stratTag}`, msgStr, "straddle-error", true);
                             } else if (msgU.includes("TRIGGERING RE EXECUTE") || msgU.includes("TRIGGERING RE-EXECUTE") || msgU.includes("ENTERED SELL") || msgU.includes("ENTERED HEDGE") || msgU.includes("RE-ENTRY")) {
-                                StraddleSound.play("order");
+                                if (window.StraddleSound) StraddleSound.play("order");
+                                showStraddleDesktopNotification(`⚡ Order Executed ${stratTag}`, msgStr, "straddle-order");
                             } else if (msgU.includes("HEDGE SHIFT") || msgU.includes("HEDGE AUTO SQUARE-OFF")) {
-                                StraddleSound.play("warning");
+                                if (window.StraddleSound) StraddleSound.play("warning");
+                                showStraddleDesktopNotification(`🛡️ Hedge Action ${stratTag}`, msgStr, "straddle-hedge");
                             } else if (msgU.includes("SQUARED OFF") || msgU.includes("EXITTED") || msgU.includes("EXIT")) {
-                                StraddleSound.play("exit");
+                                if (window.StraddleSound) StraddleSound.play("exit");
+                                showStraddleDesktopNotification(`⏹️ Position Exited ${stratTag}`, msgStr, "straddle-exit");
                             }
                         }
                     }
@@ -6171,11 +6234,11 @@ function renderStraddlePositions(positions, groupMtm, totalMtm) {
                 if (refBadge) {
                     const curRef = Number(pos.reference_price || pos.entry_candle_close || pos.avg_ent_price || 0);
                     const curAvg = Number(pos.avg_ent_price || 0);
-                    if (pos.benchmark_pending) {
+                    if (pos.benchmark_pending && isOpen) {
                         const pendT = (pos.benchmark_time || pos.reference_candle_time || '09:16').substring(0, 5);
                         refBadge.innerHTML = `<span style="font-size:9px; color:#f59e0b; background:rgba(245,158,11,0.15); border:1px solid rgba(245,158,11,0.35); border-radius:3px; padding:1px 4px; font-weight:800; display:inline-block;" title="Interim protection active. Will lock to exact ${pendT} 1-min candle close price when complete.">⏳ Ref @ ${pendT} Close</span>`;
                     } else if (curRef > 0) {
-                        let modeTag = pos.reference_candle_time ? `${pos.reference_candle_time} Close` : (pos.reference_price_mode === "ENTRY_CANDLE_CLOSE" ? "Entry Close" : (pos.reference_price_mode === "SPECIFIC_TIME" ? `${(pos.benchmark_time || '09:16').substring(0, 5)} Close` : (pos.reference_price_mode === "CURRENT_LTP" ? "LTP Ref" : (pos.reference_price_mode === "CUSTOM" ? "Custom Ref" : "Avg Fill"))));
+                        let modeTag = (pos.benchmark_pending && !isOpen) ? "Fill Ref" : (pos.reference_candle_time ? `${pos.reference_candle_time} Close` : (pos.reference_price_mode === "ENTRY_CANDLE_CLOSE" ? "Entry Close" : (pos.reference_price_mode === "SPECIFIC_TIME" ? `${(pos.benchmark_time || '09:16').substring(0, 5)} Close` : (pos.reference_price_mode === "CURRENT_LTP" ? "LTP Ref" : (pos.reference_price_mode === "CUSTOM" ? "Custom Ref" : "Avg Fill")))));
                         refBadge.innerHTML = `<span style="font-size:9.5px; color:#38bdf8; font-weight:800; background:rgba(56,189,248,0.15); border:1px solid rgba(56,189,248,0.35); border-radius:3px; padding:1px 4px; display:inline-block;" title="Target and Stoploss calculated from ${modeTag} Price ₹${curRef.toFixed(2)} (Entry fill was ₹${curAvg.toFixed(2)})">🎯 ${modeTag}: ₹${curRef.toFixed(2)}</span>`;
                     } else {
                         refBadge.innerHTML = '';
@@ -6361,7 +6424,7 @@ function renderStraddlePositions(positions, groupMtm, totalMtm) {
             const curRefPrice = Number(pos.reference_price || pos.entry_candle_close || pos.avg_ent_price || 0);
             const curAvgPrice = Number(pos.avg_ent_price || 0);
 
-            if (pos.benchmark_pending) {
+            if (pos.benchmark_pending && isOpen) {
                 const pendTime = (pos.benchmark_time || pos.reference_candle_time || '09:16').substring(0, 5);
                 refPriceBadgeHtml = `
                         <div id="live_ref_badge_${idx}" style="margin-top:2px;">
@@ -6369,7 +6432,7 @@ function renderStraddlePositions(positions, groupMtm, totalMtm) {
                         </div>
                     `;
             } else if (curRefPrice > 0) {
-                let modeTag = pos.reference_candle_time ? `${pos.reference_candle_time} Close` : (pos.reference_price_mode === "ENTRY_CANDLE_CLOSE" ? "Entry Close" : (pos.reference_price_mode === "SPECIFIC_TIME" ? `${(pos.benchmark_time || '09:16').substring(0, 5)} Close` : (pos.reference_price_mode === "CURRENT_LTP" ? "LTP Ref" : (pos.reference_price_mode === "CUSTOM" ? "Custom Ref" : "Avg Fill"))));
+                let modeTag = (pos.benchmark_pending && !isOpen) ? "Fill Ref" : (pos.reference_candle_time ? `${pos.reference_candle_time} Close` : (pos.reference_price_mode === "ENTRY_CANDLE_CLOSE" ? "Entry Close" : (pos.reference_price_mode === "SPECIFIC_TIME" ? `${(pos.benchmark_time || '09:16').substring(0, 5)} Close` : (pos.reference_price_mode === "CURRENT_LTP" ? "LTP Ref" : (pos.reference_price_mode === "CUSTOM" ? "Custom Ref" : "Avg Fill")))));
                 refPriceBadgeHtml = `
                         <div id="live_ref_badge_${idx}" style="margin-top:2px;">
                             <span style="font-size:9.5px; color:#38bdf8; font-weight:800; background:rgba(56,189,248,0.15); border:1px solid rgba(56,189,248,0.35); border-radius:3px; padding:1px 4px; display:inline-block;" title="Target and Stoploss calculated from ${modeTag} Price ₹${curRefPrice.toFixed(2)} (Entry fill was ₹${curAvgPrice.toFixed(2)})">🎯 ${modeTag}: ₹${curRefPrice.toFixed(2)}</span>

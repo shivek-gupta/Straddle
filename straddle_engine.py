@@ -1526,18 +1526,43 @@ class StraddleManager:
 
     def _load_logs(self):
         with _ENGINE_LOCK:
-            loaded_logs = []
-            if STRADDLE_LOGS_FILE.exists():
-                try:
-                    with open(STRADDLE_LOGS_FILE, "r", encoding="utf-8") as f:
-                        loaded_logs = json.load(f)
-                except Exception:
-                    loaded_logs = []
-            if not loaded_logs and isinstance(self._state.get("logs"), list):
-                loaded_logs = self._state.get("logs", [])
-            
-            if not loaded_logs:
-                loaded_logs = [
+            sources = []
+            persist_logs_file = Path("/home/ubuntu/straddle_data_persist/straddle_logs.json")
+            for fpath in (persist_logs_file, STRADDLE_LOGS_FILE):
+                if fpath.exists():
+                    try:
+                        with open(fpath, "r", encoding="utf-8") as f:
+                            data = json.load(f)
+                            if isinstance(data, list):
+                                sources.extend(data)
+                    except Exception:
+                        pass
+            if isinstance(self._state.get("logs"), list):
+                sources.extend(self._state.get("logs", []))
+
+            # Merge & deduplicate across all sources (newest first) so stale files never wipe newer logs
+            seen = set()
+            merged = []
+            for entry in sources:
+                if not isinstance(entry, dict):
+                    continue
+                key = (
+                    str(entry.get("date") or ""),
+                    str(entry.get("timestamp") or ""),
+                    str(entry.get("message") or ""),
+                )
+                if key in seen:
+                    continue
+                seen.add(key)
+                merged.append(entry)
+
+            merged.sort(
+                key=lambda x: (str(x.get("date") or ""), str(x.get("timestamp") or "")),
+                reverse=True,
+            )
+
+            if not merged:
+                merged = [
                     {
                         "timestamp": now_ist_str(),
                         "date": today_ist_str(),
@@ -1546,7 +1571,7 @@ class StraddleManager:
                         "details": {}
                     }
                 ]
-            self._state["logs"] = loaded_logs[:500]
+            self._state["logs"] = merged[:1000]
 
     def _load_pnl_history(self):
         with _ENGINE_LOCK:
@@ -1929,14 +1954,27 @@ class StraddleManager:
                 details=det
             )
 
-        # Non-blocking async background flush to disk
+        # Serialized non-blocking background flush to disk + Oracle persist dir
+        if not getattr(self, "_logs_persist_lock", None):
+            self._logs_persist_lock = threading.Lock()
+        self._logs_dirty = True
+
         def _persist_logs():
+            if not self._logs_persist_lock.acquire(blocking=False):
+                return
             try:
-                with _LOGS_LOCK:
-                    dump_copy = list(self._state.get("logs", []))
-                _safe_write_json(STRADDLE_LOGS_FILE, dump_copy)
+                while getattr(self, "_logs_dirty", False):
+                    self._logs_dirty = False
+                    with _LOGS_LOCK:
+                        dump_copy = list(self._state.get("logs", []))
+                    _safe_write_json(STRADDLE_LOGS_FILE, dump_copy)
+                    persist_dir = Path("/home/ubuntu/straddle_data_persist")
+                    if persist_dir.exists():
+                        _safe_write_json(persist_dir / "straddle_logs.json", dump_copy)
             except Exception:
                 pass
+            finally:
+                self._logs_persist_lock.release()
         threading.Thread(target=_persist_logs, daemon=True).start()
 
     def get_logs(self, limit: int = 1000) -> List[Dict[str, Any]]:
@@ -7392,24 +7430,21 @@ class StraddleManager:
             # Buy orders are ALWAYS filled first to secure exchange SPAN margin benefits and avoid RMS rejections.
             # If delay is 0s (or "None"), buffer time is 0: execute Sell legs immediately upon Buy fills!
             if buy_legs:
-                buy_results = []
-                for b_idx, b_item in enumerate(buy_legs):
-                    if b_idx > 0:
-                        time.sleep(0.20)
+                def _exec_buy_item(b_item):
                     try:
                         res_p = _place_single(b_item)
-                        # If buy hedge failed with a transient error (e.g. error from core), AUTO-RETRY it immediately!
                         if (not res_p or res_p.get("status") == "ERROR") and mode.upper() in ("LIVE", "LIVE_BROKER", "KOTAK"):
                             err_txt = (res_p.get("error_message") or res_p.get("error") or "").lower() if res_p else ""
                             if any(k in err_txt for k in ("core", "try again", "lock", "concurrency", "timeout", "timed out")):
                                 self._log_event(f"[{strat.get('name')}] Transient broker error on hedge ({err_txt}). Pausing 0.5s and auto-retrying hedge placement...", level="WARNING")
                                 time.sleep(0.5)
                                 res_p = _place_single(b_item)
+                        return res_p
                     except Exception as e_b:
                         logger.error(f"[{strat.get('name')}] Exception placing buy leg {b_item['contract'].get('trading_symbol')}: {e_b}", exc_info=True)
                         b_cfg = b_item["cfg"]
                         b_con = b_item["contract"]
-                        res_p = {
+                        return {
                             "id": b_cfg.get("id"),
                             "symbol": b_con.get("trading_symbol", ""),
                             "instrument_key": b_con.get("instrument_key", ""),
@@ -7427,7 +7462,10 @@ class StraddleManager:
                             "underlying": und,
                             "expiry": b_cfg.get("expiry", "Weekly"),
                         }
-                    buy_results.append(res_p)
+
+                b_futs = [_PERSISTENT_LEG_POOL.submit(_exec_buy_item, b_item) for b_item in buy_legs]
+                buy_results = [f.result() for f in b_futs]
+                for res_p in buy_results:
                     if res_p:
                         new_positions.append(res_p)
 
@@ -7530,10 +7568,7 @@ class StraddleManager:
                     except Exception as e_rf:
                         logger.debug(f"Fresh quote refresh before short sell legs notice: {e_rf}")
 
-                sell_results = []
-                for s_idx, s_item in enumerate(sell_legs):
-                    if s_idx > 0:
-                        time.sleep(0.06)
+                def _exec_sell_item(s_item):
                     try:
                         res_s = _place_single(s_item)
                         if (not res_s or res_s.get("status") == "ERROR") and mode.upper() in ("LIVE", "LIVE_BROKER", "KOTAK"):
@@ -7542,11 +7577,12 @@ class StraddleManager:
                                 self._log_event(f"[{strat.get('name')}] Transient broker error on sell leg ({err_txt}). Pausing 0.4s and auto-retrying...", level="WARNING")
                                 time.sleep(0.4)
                                 res_s = _place_single(s_item)
+                        return res_s
                     except Exception as e_s:
                         logger.error(f"[{strat.get('name')}] Exception placing sell leg {s_item['contract'].get('trading_symbol')}: {e_s}", exc_info=True)
                         s_cfg = s_item["cfg"]
                         s_con = s_item["contract"]
-                        res_s = {
+                        return {
                             "id": s_cfg.get("id"),
                             "symbol": s_con.get("trading_symbol", ""),
                             "instrument_key": s_con.get("instrument_key", ""),
@@ -7561,7 +7597,10 @@ class StraddleManager:
                             "underlying": und,
                             "expiry": s_cfg.get("expiry", "Weekly"),
                         }
-                    sell_results.append(res_s)
+
+                s_futs = [_PERSISTENT_LEG_POOL.submit(_exec_sell_item, s_item) for s_item in sell_legs]
+                sell_results = [f.result() for f in s_futs]
+                for res_s in sell_results:
                     if res_s:
                         new_positions.append(res_s)
 
@@ -11691,6 +11730,8 @@ class StraddleManager:
                         pos["realised_pnl"] = pnl
                         if ent_p > 0 and exit_p > 0:
                             pos["pnl_pct"] = round(((exit_p - ent_p) / ent_p * 100.0) if side == "BUY" else ((ent_p - exit_p) / ent_p * 100.0), 2)
+                        pos["benchmark_pending"] = False
+                        pos["interim_protection_active"] = False
                         pos["_exit_in_progress"] = False
                         return {"success": True, "order_id": matched_exit_oid, "filled": True, "price": pos["avg_exit_price"], "pos": pos}
                     else:
@@ -16578,11 +16619,46 @@ class StraddleManager:
                                     p["realised_pnl"] = pnl
                                     if ent_price > 0 and exit_price > 0:
                                         p["pnl_pct"] = round(((exit_price - ent_price) / ent_price * 100.0) if side == "BUY" else ((ent_price - exit_price) / ent_price * 100.0), 2)
+                                    p["benchmark_pending"] = False
+                                    p["interim_protection_active"] = False
                                     p["_exit_in_progress"] = False
                                     c_list = s.setdefault("closed_positions", [])
                                     if not any((cp.get("id") and cp.get("id") == p.get("id")) or (p.get("exit_order_id") and cp.get("exit_order_id") == p.get("exit_order_id")) for cp in c_list):
                                         c_list.append(p)
                                     changes_made = True
+
+                                # Record OCO / Broker Exit in Execution Benchmark asynchronously
+                                try:
+                                    exit_side_bmk = "BUY" if side == "SELL" else "SELL"
+                                    ref_bmk_p = float(p.get("target_price") if trigger == "TARGET" else (p.get("sl_price") if trigger == "STOPLOSS" else exit_price)) or exit_price
+                                    bmk_res = {
+                                        "success": True,
+                                        "order_id": str(exit_oid or ""),
+                                        "price": exit_price,
+                                        "paper_price": ref_bmk_p,
+                                        "broker_sent_time": p.get("exit_time") or now_ist_ms_str(),
+                                        "exchange_filled_time": p.get("exit_time") or now_ist_ms_str(),
+                                        "ack_ms": 0.0,
+                                        "broker_send_ms": 0.0,
+                                        "exchange_fill_ms": 0.0,
+                                    }
+                                    threading.Thread(
+                                        target=self._record_shadow_benchmark,
+                                        kwargs={
+                                            "strat": s,
+                                            "pos": p,
+                                            "symbol": p.get("symbol", ""),
+                                            "side": exit_side_bmk,
+                                            "quantity": qty_val,
+                                            "dispatch_perf_t": time.perf_counter(),
+                                            "dispatch_time_str": p.get("exit_time") or now_ist_ms_str(),
+                                            "broker_order_res": bmk_res,
+                                            "action_type": f"OCO_{trigger}" if trigger in ("TARGET", "STOPLOSS") else "EXIT",
+                                        },
+                                        daemon=True,
+                                    ).start()
+                                except Exception:
+                                    pass
 
                                 # Selective cancellation & exit order ID preservation:
                                 if trigger == "TARGET":
@@ -17706,6 +17782,7 @@ class StraddleManager:
                                             logger.warning(f"Error modifying broker SL order to cost: {e_m}")
 
                 strat["mtm"] = round(strat_mtm, 2)
+                strat["group_mtm"] = round(strat_mtm, 2)
                 strat["re_execution_counts"] = self.get_strategy_reexecution_counts(strat)
                 total_portfolio_mtm += strat["mtm"]
 

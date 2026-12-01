@@ -1,5 +1,5 @@
 // Straddle Pro — High-Speed Algorithmic Trading Progressive Web App (PWA) Service Worker
-const CACHE_NAME = 'straddle-pro-pwa-v1.1';
+const CACHE_NAME = 'straddle-pro-pwa-v1.2';
 
 self.addEventListener('install', (event) => {
   self.skipWaiting();
@@ -37,5 +37,21 @@ self.addEventListener('fetch', (event) => {
       .catch(() => {
         return caches.match(event.request);
       })
+  );
+});
+
+self.addEventListener('notificationclick', (event) => {
+  event.notification.close();
+  event.waitUntil(
+    self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((clientList) => {
+      for (const client of clientList) {
+        if ('focus' in client) {
+          return client.focus();
+        }
+      }
+      if (self.clients.openWindow) {
+        return self.clients.openWindow('/');
+      }
+    })
   );
 });
