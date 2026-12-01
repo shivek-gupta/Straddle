@@ -6964,4 +6964,67 @@
                 </div>
                 <div
                     style="background:#0c0d12; border:1px solid #161822; border-radius:8px; padding:8px 12px; text-align:center;">
-                    <span ... [truncated for diff preview]
+                    <span
+                        style="color:#64748b; font-size:10px; font-weight:700; text-transform:uppercase; display:block;">Fastest
+                        / Slowest</span>
+                    <strong id="bmkFastSlowLatency"
+                        style="color:#cbd5e1; font-size:15px; font-family:var(--font-mono);">0 ms / 0 ms</strong>
+                </div>
+                <div
+                    style="background:#0c0d12; border:1px solid #161822; border-radius:8px; padding:8px 12px; text-align:center;">
+                    <span
+                        style="color:#64748b; font-size:10px; font-weight:700; text-transform:uppercase; display:block;">Total
+                        Slippage (Pts)</span>
+                    <strong id="bmkTotalSlippagePts"
+                        style="color:#10b981; font-size:16px; font-family:var(--font-mono);">+0.00 pts</strong>
+                </div>
+                <div
+                    style="background:#0c0d12; border:1px solid #161822; border-radius:8px; padding:8px 12px; text-align:center;">
+                    <span
+                        style="color:#64748b; font-size:10px; font-weight:700; text-transform:uppercase; display:block;">Total
+                        Slippage (₹)</span>
+                    <strong id="bmkTotalSlippageInr"
+                        style="color:#10b981; font-size:16px; font-family:var(--font-mono);">₹+0.00</strong>
+                </div>
+                <div
+                    style="background:#0c0d12; border:1px solid #161822; border-radius:8px; padding:8px 12px; text-align:center;">
+                    <span
+                        style="color:#64748b; font-size:10px; font-weight:700; text-transform:uppercase; display:block;">Execution
+                        Health</span>
+                    <strong id="bmkHealthGrade"
+                        style="color:#10b981; font-size:13px; font-family:var(--font-mono);">GOOD</strong>
+                </div>
+            </div>
+
+            <!-- Orders Latency & Slippage Table -->
+            <div style="max-height:58vh; overflow-y:auto; overflow-x:auto; padding:12px 20px;">
+                <table style="width:100%; border-collapse:collapse; font-size:11.5px; font-family:var(--font-mono);">
+                    <thead>
+                        <tr style="border-bottom:1px solid #1e293b; color:#64748b; font-size:10px; text-transform:uppercase;">
+                            <th style="padding:8px 4px; text-align:left; white-space:nowrap;">Signal Sent</th>
+                            <th style="padding:8px 4px; text-align:left; white-space:nowrap;">Broker Sent</th>
+                            <th style="padding:8px 4px; text-align:left; white-space:nowrap;">Exchange Filled</th>
+                            <th style="padding:8px 4px; text-align:left;">Symbol</th>
+                            <th style="padding:8px 4px; text-align:left;">Side</th>
+                            <th style="padding:8px 4px; text-align:left;">Action</th>
+                            <th style="padding:8px 4px; text-align:right; white-space:nowrap;">Paper Fill</th>
+                            <th style="padding:8px 4px; text-align:right; white-space:nowrap;">Broker Fill</th>
+                            <th style="padding:8px 4px; text-align:right;">Latency</th>
+                            <th style="padding:8px 4px; text-align:right; white-space:nowrap;">Slip (Pts)</th>
+                            <th style="padding:8px 4px; text-align:right; white-space:nowrap;">Slip (₹)</th>
+                            <th style="padding:8px 4px; text-align:center;">Status</th>
+                        </tr>
+                    </thead>
+                    <tbody id="bmkOrdersTbody">
+                        <tr>
+                            <td colspan="12" style="text-align:center; padding:28px; color:#64748b;">Loading execution benchmark data...</td>
+                        </tr>
+                    </tbody>
+                </table>
+            </div>
+        </div>
+    </div>
+
+</body>
+
+</html>

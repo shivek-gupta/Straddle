@@ -19884,9 +19884,38 @@ function renderExecutionBenchmarkData(bmk) {
     tbody.innerHTML = html;
 }
 
-function downloadExecutionBenchmarkReport() {
+async function downloadExecutionBenchmarkReport() {
     const activeSid = window._straddleState?.activeStrategyId || window._straddleState?.activeStrategy?.strategy_id || "";
     const url = activeSid ? `/api/straddle/download_benchmark_report?strategy_id=${encodeURIComponent(activeSid)}` : "/api/straddle/download_benchmark_report";
-    window.location.href = url;
+    try {
+        const resp = await fetch(url);
+        if (!resp.ok) {
+            let errMsg = `HTTP ${resp.status}`;
+            try {
+                const errJson = await resp.json();
+                if (errJson?.error) errMsg = errJson.error;
+            } catch (_) {}
+            if (typeof safeStraddleToast === "function") safeStraddleToast(`Excel download failed: ${errMsg}`, "error");
+            else alert(`Excel download failed: ${errMsg}`);
+            return;
+        }
+        const blob = await resp.blob();
+        let filename = `straddle_benchmark_report_${new Date().toISOString().slice(0, 19).replace(/[-:T]/g, "")}.xlsx`;
+        const disp = resp.headers.get("Content-Disposition") || "";
+        const m = disp.match(/filename\*?=(?:UTF-8'')?"?([^";\n]+)"?/i);
+        if (m && m[1]) filename = m[1].trim();
+        const blobUrl = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = blobUrl;
+        a.download = filename;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(blobUrl), 5000);
+        if (typeof safeStraddleToast === "function") safeStraddleToast("Benchmark Excel report downloaded.", "success");
+    } catch (e) {
+        console.error("Benchmark Excel download error:", e);
+        window.location.href = url;
+    }
 }
 window.downloadExecutionBenchmarkReport = downloadExecutionBenchmarkReport;
