@@ -737,13 +737,46 @@ def api_straddle_download_benchmark_report():
     """Generates and downloads an executive-ready Excel report of execution latency & paper slippage."""
     try:
         import io
-        import openpyxl
-        from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
-
+        import csv
         mgr = get_straddle_manager()
         sid = request.args.get("strategy_id")
         summary = mgr.get_shadow_benchmark_summary(strategy_id=sid)
         orders = summary.get("orders", [])
+
+        try:
+            import openpyxl
+            from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
+        except Exception as e_xl:
+            logger.warning(f"openpyxl unavailable for benchmark report ({e_xl}). Falling back to UTF-8 BOM CSV.")
+            csv_buf = io.StringIO()
+            writer = csv.writer(csv_buf)
+            writer.writerow(["Signal Time", "Strategy", "Symbol", "Side", "Action", "Qty", "Broker Sent", "Exchange Filled", "Latency (ms)", "Paper Fill", "Broker Fill", "Slippage (pts)", "Slippage (INR)", "Status", "Order ID"])
+            for b in orders:
+                writer.writerow([
+                    b.get("signal_time") or b.get("dispatch_time") or "",
+                    b.get("strategy_name", ""),
+                    b.get("symbol", ""),
+                    b.get("side", ""),
+                    b.get("action", ""),
+                    b.get("quantity", 0),
+                    b.get("broker_sent_time", ""),
+                    b.get("exchange_filled_time", ""),
+                    b.get("broker_latency_ms", 0.0),
+                    b.get("paper_price", 0.0),
+                    b.get("broker_price", 0.0),
+                    b.get("slippage_pts", 0.0),
+                    b.get("slippage_inr", 0.0),
+                    b.get("status", ""),
+                    b.get("broker_order_id", ""),
+                ])
+            out_bytes = io.BytesIO(csv_buf.getvalue().encode("utf-8-sig"))
+            out_bytes.seek(0)
+            return send_file(
+                out_bytes,
+                mimetype="text/csv; charset=utf-8",
+                as_attachment=True,
+                download_name=f"straddle_benchmark_report_{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv"
+            )
 
         wb = openpyxl.Workbook()
         ws = wb.active

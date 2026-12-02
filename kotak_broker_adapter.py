@@ -706,7 +706,7 @@ class KotakNeoBrokerAdapter(BaseBrokerAdapter):
                     or any(k in err_msg.lower() for k in ("rate limit", "too many request", "100025", "429"))
                 )
                 if is_rate_limit and retry_depth < 3:
-                    backoff_s = 0.55 * (retry_depth + 1)
+                    backoff_s = 0.25 * (retry_depth + 1)
                     logger.warning(
                         f"[Kotak Neo] Rate limit hit on order slice ({clean_qty} qty): '{err_msg}'. "
                         f"Pacing all threads for {backoff_s:.2f}s and retrying (attempt {retry_depth + 1}/3)..."
@@ -736,7 +736,7 @@ class KotakNeoBrokerAdapter(BaseBrokerAdapter):
                     "gateway timeout", "internal server error", "503", "504"
                 ))
                 if is_transient_core and retry_depth < 3:
-                    backoff = 0.35 * (retry_depth + 1)
+                    backoff = 0.15 * (retry_depth + 1)
                     logger.warning(
                         f"[Kotak Neo] Transient broker core error: '{err_msg}'. "
                         f"Pausing {backoff:.2f}s and auto-retrying order slice with tag=None (attempt {retry_depth + 1}/3)..."
@@ -889,7 +889,7 @@ class KotakNeoBrokerAdapter(BaseBrokerAdapter):
                 "goaway", "last_stream_id", "remoteprotocolerror", "rate limit", "429"
             )) and retry_depth < 3:
                 is_conn_drop = any(k in err_str.lower() for k in ("connectionterminated", "goaway", "last_stream_id", "remoteprotocolerror", "connection reset", "broken pipe"))
-                backoff = 0.45 * (retry_depth + 1)
+                backoff = 0.20 * (retry_depth + 1)
                 _KOTAK_ORDER_LIMITER.backoff(backoff)
                 time.sleep(backoff)
                 retry_cli = client

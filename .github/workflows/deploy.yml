@@ -76,7 +76,11 @@ jobs:
             json.dump(safe_del, open(disk_del_f, 'w'), indent=2);" 2>/dev/null || true
 
             echo "Step 4: Installing requirements..."
-            python3 -m pip install -r requirements.txt --quiet || true
+            if [ -f /home/ubuntu/Straddle/venv/bin/python ]; then
+              /home/ubuntu/Straddle/venv/bin/python -m pip install -r requirements.txt --quiet || true
+            else
+              python3 -m pip install -r requirements.txt --quiet || true
+            fi
 
             echo "Step 5: Ensuring systemd service is active..."
             sudo cp -u straddle.service /etc/systemd/system/ 2>/dev/null || true

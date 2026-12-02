@@ -1261,6 +1261,7 @@ class StraddleManager:
                 "slippage_pts": slippage_pts,
                 "slippage_inr": slippage_inr,
                 "broker_order_id": str(broker_order_res.get("order_id") or ""),
+                "is_passive_oco": bool(broker_order_res.get("is_passive_oco", False)),
                 "status": "FILLED" if broker_success else "REJECTED",
                 "error": broker_order_res.get("error") or broker_order_res.get("error_message") or ""
             }
@@ -4361,9 +4362,14 @@ class StraddleManager:
 
     def _realign_hedge_for_position(self, strat: Dict[str, Any], parent_pos: Dict[str, Any], old_h_pos: Dict[str, Any], broker: BaseBrokerAdapter, reset_otm: int = 20):
         """Concurrent hedge realign when settings are updated or distance threshold is breached."""
+        if old_h_pos.get("_realign_in_progress") or old_h_pos.get("status") not in ("OPEN", "LIVE OPEN"):
+            return
+        old_h_pos["_realign_in_progress"] = True
         try:
             with _ADVANCE_ORDER_LOCK:
-                time.sleep(0.1)
+                time.sleep(0.05)
+                if old_h_pos.get("status") not in ("OPEN", "LIVE OPEN"):
+                    return
                 und = strat.get("underlying", parent_pos.get("underlying", "NIFTY"))
                 opt_type = (old_h_pos.get("option_type") or parent_pos.get("option_type") or ("CE" if "CE" in str(old_h_pos.get("symbol", "")).upper() else "PE")).upper()
                 parent_strike = float(parent_pos.get("strike_price") or 0.0)
@@ -4376,9 +4382,24 @@ class StraddleManager:
                     init_otm=reset_otm,
                     option_type=opt_type,
                     expiry_type=old_h_pos.get("expiry", "Weekly"),
+                    custom_expiry_ms=parent_pos.get("contract", {}).get("expiry_ms") or old_h_pos.get("contract", {}).get("expiry_ms"),
                 )
                 if not new_h_contract:
                     logger.warning(f"[_realign_hedge_for_position] Could not resolve new hedge contract for {und} OTM {reset_otm}")
+                    return
+
+                # INVIOLABLE SAME-STRIKE GUARD: Never buy a replacement hedge that is the exact same strike/symbol!
+                old_h_sym = str(old_h_pos.get("symbol") or "").strip()
+                old_h_key = str(old_h_pos.get("instrument_key") or "").strip()
+                old_h_strike = float(old_h_pos.get("strike_price") or old_h_pos.get("contract", {}).get("strike_price") or 0.0)
+                new_h_sym = str(new_h_contract.get("trading_symbol") or "").strip()
+                new_h_key = str(new_h_contract.get("instrument_key") or "").strip()
+                new_h_strike = float(new_h_contract.get("strike_price") or 0.0)
+                if _is_same_instrument(old_h_sym, old_h_key, new_h_sym, new_h_key) or (old_h_strike > 0 and new_h_strike > 0 and abs(new_h_strike - old_h_strike) < 1.0):
+                    self._log_event(
+                        f"[Dynamic Hedge Realignment] ⚡ Existing hedge '{old_h_sym}' already matches target OTM +{reset_otm} ({new_h_sym}). Skipping redundant realignment.",
+                        level="INFO"
+                    )
                     return
 
                 parent_id = parent_pos.get("id") or old_h_pos.get("parent_leg_id")
@@ -4432,6 +4453,8 @@ class StraddleManager:
                     self._log_event(f"[Dynamic Hedge Realignment] ⚠️ Could not buy new hedge ({err_msg}). Old hedge retained for safety.", level="WARNING")
         except Exception as e:
             logger.error(f"Error in _realign_hedge_for_position: {e}", exc_info=True)
+        finally:
+            old_h_pos["_realign_in_progress"] = False
 
     def save_strategy(self, strat_dict: Dict[str, Any]) -> Dict[str, Any]:
         with _ENGINE_LOCK:
@@ -4651,19 +4674,21 @@ class StraddleManager:
                         if h_cfg.get("enabled", True):
                             parent_id = pos.get("id") or matching_leg.get("id")
                             h_pos = next((hp for hp in running_positions if (hp.get("parent_leg_id") == parent_id or hp.get("id") == pos.get("associated_hedge_id")) and hp.get("status") in ("OPEN", "LIVE OPEN")), None)
-                            if h_pos:
+                            if h_pos and not h_pos.get("_realign_in_progress"):
                                 max_dist = int(h_cfg.get("max_distance_threshold") or 22)
                                 reset_otm = int(h_cfg.get("reset_otm") or 20)
-                                spot_p = self._state.get("underlying_spot", 0.0)
+                                ref_strike = float(pos.get("strike_price") or 0.0)
+                                if ref_strike <= 0:
+                                    ref_strike = float(self._state.get("underlying_spot", 0.0) or 0.0)
                                 und_name = strat_dict.get("underlying") or "NIFTY"
-                                step_pts = 50.0 if und_name == "NIFTY" else 100.0
+                                step_pts = float(STRIKE_STEPS.get(und_name.upper(), 50))
                                 h_stk = float(h_pos.get("strike_price") or 0.0)
-                                if spot_p > 0 and h_stk > 0:
-                                    cur_dist = abs(spot_p - h_stk) / step_pts
+                                if ref_strike > 0 and h_stk > 0:
+                                    cur_dist = abs(ref_strike - h_stk) / step_pts
                                     if cur_dist > max_dist:
                                         self._log_event(
                                             f"[{strat_dict.get('name')}] ⚡ Hedge Realignment Triggered by Settings Update: "
-                                            f"Current hedge '{h_pos.get('symbol')}' is {cur_dist:.1f} strikes away (threshold: {max_dist}). "
+                                            f"Current hedge '{h_pos.get('symbol')}' is {cur_dist:.1f} strikes away from parent {ref_strike:.0f} (threshold: {max_dist}). "
                                             f"Realigning to OTM {reset_otm}...",
                                             level="INFO"
                                         )
@@ -7409,14 +7434,17 @@ class StraddleManager:
             # Buy orders are ALWAYS filled first to secure exchange SPAN margin benefits and avoid RMS rejections.
             # If delay is 0s (or "None"), buffer time is 0: execute Sell legs immediately upon Buy fills!
             if buy_legs:
-                def _exec_buy_item(b_item):
+                def _exec_buy_item(b_idx, b_item):
                     try:
+                        # Micro-stagger simultaneous hedge buys (40ms) to avoid Kotak Neo per-session RMS concurrency locks at 09:15:01
+                        if b_idx > 0 and mode.upper() in ("LIVE", "LIVE_BROKER", "KOTAK"):
+                            time.sleep(min(0.12, b_idx * 0.04))
                         res_p = _place_single(b_item)
                         if (not res_p or res_p.get("status") == "ERROR") and mode.upper() in ("LIVE", "LIVE_BROKER", "KOTAK"):
                             err_txt = (res_p.get("error_message") or res_p.get("error") or "").lower() if res_p else ""
                             if any(k in err_txt for k in ("core", "try again", "lock", "concurrency", "timeout", "timed out")):
-                                self._log_event(f"[{strat.get('name')}] Transient broker error on hedge ({err_txt}). Pausing 0.5s and auto-retrying hedge placement...", level="WARNING")
-                                time.sleep(0.5)
+                                self._log_event(f"[{strat.get('name')}] Transient broker error on hedge ({err_txt}). Pausing 0.15s and auto-retrying hedge placement...", level="WARNING")
+                                time.sleep(0.15)
                                 res_p = _place_single(b_item)
                         return res_p
                     except Exception as e_b:
@@ -7442,7 +7470,7 @@ class StraddleManager:
                             "expiry": b_cfg.get("expiry", "Weekly"),
                         }
 
-                b_futs = [_PERSISTENT_LEG_POOL.submit(_exec_buy_item, b_item) for b_item in buy_legs]
+                b_futs = [_PERSISTENT_LEG_POOL.submit(_exec_buy_item, b_idx, b_item) for b_idx, b_item in enumerate(buy_legs)]
                 buy_results = [f.result() for f in b_futs]
                 for res_p in buy_results:
                     if res_p:
@@ -7553,8 +7581,8 @@ class StraddleManager:
                         if (not res_s or res_s.get("status") == "ERROR") and mode.upper() in ("LIVE", "LIVE_BROKER", "KOTAK"):
                             err_txt = (res_s.get("error_message") or res_s.get("error") or "").lower() if res_s else ""
                             if any(k in err_txt for k in ("core", "try again", "lock", "concurrency", "timeout", "timed out")):
-                                self._log_event(f"[{strat.get('name')}] Transient broker error on sell leg ({err_txt}). Pausing 0.4s and auto-retrying...", level="WARNING")
-                                time.sleep(0.4)
+                                self._log_event(f"[{strat.get('name')}] Transient broker error on sell leg ({err_txt}). Pausing 0.15s and auto-retrying...", level="WARNING")
+                                time.sleep(0.15)
                                 res_s = _place_single(s_item)
                         return res_s
                     except Exception as e_s:
@@ -8975,7 +9003,11 @@ class StraddleManager:
                         self._log_event(f"[{strat.get('name')}] Hedge order successfully placed: {new_h_pos.get('symbol')}", level="SUCCESS")
 
                         # INVIOLABLE STRATEGY COMPLETION:
-                        # Prerequisite hedge is now active. Immediately check and place the parent short leg!
+                        # Confirm retried hedge fill on broker first, then dispatch waiting short legs in parallel!
+                        if new_h_pos.get("order_id") and not str(new_h_pos["order_id"]).startswith(("ORD_", "PAPER_")) and hasattr(broker, "wait_for_order_fill"):
+                            broker.wait_for_order_fill(str(new_h_pos["order_id"]), 6.0, 0.025)
+
+                        pending_short_tasks = []
                         if parent_cfg:
                             p_pos_idx = next(
                                 (i for i, p in enumerate(positions) 
@@ -8988,23 +9020,8 @@ class StraddleManager:
                                     f"[{strat.get('name')}] Hedge secured! Placing parent short leg '{p_contract['trading_symbol']}'...",
                                     level="INFO"
                                 )
-                                time.sleep(0.20)
-                                parent_leg_pos = self._place_leg_entry_order(
-                                    parent_cfg, p_contract, mult, broker, adv,
-                                    strategy=strat, entry_reason="Parent Short Entry (Hedge Secured)"
-                                )
-                                if parent_leg_pos:
-                                    if p_pos_idx is not None:
-                                        positions[p_pos_idx] = parent_leg_pos
-                                    else:
-                                        positions.append(parent_leg_pos)
-                                    if parent_leg_pos.get("status") == "OPEN":
-                                        retried_success.append(f"{parent_leg_pos.get('symbol')} (Short)")
-                                        self._log_event(f"[{strat.get('name')}] Parent short leg placed successfully: {parent_leg_pos.get('symbol')}", level="SUCCESS")
-                                    else:
-                                        retried_failed.append((parent_leg_pos.get("symbol", "Short Leg"), parent_leg_pos.get("error", "Short entry failed")))
+                                pending_short_tasks.append((p_pos_idx, parent_cfg, p_contract, "Parent Short Entry (Hedge Secured)"))
 
-                        # INVIOLABLE MULTI-LEG COMPLETION:
                         # Also check if any OTHER sell legs in this strategy were waiting on prerequisite hedges
                         for other_idx, other_pos in enumerate(positions):
                             if other_pos.get("status") == "ERROR" and "prerequisite hedge" in str(other_pos.get("error_message", "")).lower():
@@ -9037,18 +9054,30 @@ class StraddleManager:
                                         )
                                         if o_contract:
                                             self._log_event(f"[{strat.get('name')}] Prerequisite hedge active for {other_pos.get('symbol')}! Placing short sell leg...", level="INFO")
-                                            time.sleep(0.20)
-                                            o_pos = self._place_leg_entry_order(
-                                                other_cfg, o_contract, mult, broker, adv,
-                                                strategy=strat, entry_reason="Short Entry (Prerequisite Hedge Secured)"
-                                            )
-                                            if o_pos:
-                                                positions[other_idx] = o_pos
-                                                if o_pos.get("status") == "OPEN":
-                                                    retried_success.append(f"{o_pos.get('symbol')} (Short)")
-                                                    self._log_event(f"[{strat.get('name')}] Short leg placed successfully: {o_pos.get('symbol')}", level="SUCCESS")
-                                                else:
-                                                    retried_failed.append((o_pos.get("symbol", "Short Leg"), o_pos.get("error", "Short entry failed")))
+                                            pending_short_tasks.append((other_idx, other_cfg, o_contract, "Short Entry (Prerequisite Hedge Secured)"))
+
+                        if pending_short_tasks:
+                            def _place_waiting_short(task_item):
+                                t_idx, t_cfg, t_con, t_reason = task_item
+                                t_pos = self._place_leg_entry_order(
+                                    t_cfg, t_con, mult, broker, adv,
+                                    strategy=strat, entry_reason=t_reason
+                                )
+                                return t_idx, t_pos
+
+                            s_futs = [_PERSISTENT_LEG_POOL.submit(_place_waiting_short, ti) for ti in pending_short_tasks]
+                            for sf in s_futs:
+                                t_idx, t_pos = sf.result()
+                                if t_pos:
+                                    if t_idx is not None and 0 <= t_idx < len(positions):
+                                        positions[t_idx] = t_pos
+                                    else:
+                                        positions.append(t_pos)
+                                    if t_pos.get("status") == "OPEN":
+                                        retried_success.append(f"{t_pos.get('symbol')} (Short)")
+                                        self._log_event(f"[{strat.get('name')}] Short leg placed successfully: {t_pos.get('symbol')}", level="SUCCESS")
+                                    else:
+                                        retried_failed.append((t_pos.get("symbol", "Short Leg"), t_pos.get("error", "Short entry failed")))
                     else:
                         err_text = new_h_pos.get("error") if new_h_pos else "Order placement failed"
                         if new_h_pos:
@@ -11714,10 +11743,11 @@ class StraddleManager:
                         pos["_exit_in_progress"] = False
                         return {"success": True, "order_id": matched_exit_oid, "filled": True, "price": pos["avg_exit_price"], "pos": pos}
                     else:
-                        # Ensure exit quantity strictly matches broker actual open net quantity
+                        # Cap exit quantity to broker actual open net quantity if smaller,
+                        # NEVER scale UP beyond this position's own quantity (prevents closing other lots/hedges)
                         actual_open = abs(b_net_qty)
-                        if actual_open > 0 and actual_open != qty:
-                            logger.info(f"[Square-off Sync] Adjusting exit quantity for {sym_to_match} from {qty} to broker actual open net quantity {actual_open}")
+                        if actual_open > 0 and actual_open < qty:
+                            logger.info(f"[Square-off Sync] Capping exit quantity for {sym_to_match} from {qty} to broker actual open net quantity {actual_open}")
                             qty = actual_open
                             pos["quantity"] = actual_open
                 else:
@@ -11872,7 +11902,10 @@ class StraddleManager:
                         if fill_p > 0:
                             order_res_snap["price"] = fill_p
                         order_res_snap["exchange_filled_time"] = f_res.get("exchange_filled_time") or now_ist_ms_str()
-                        order_res_snap["exchange_fill_ms"] = round((time.perf_counter() - t_fill_start) * 1000.0, 1)
+                        order_res_snap["exchange_fill_ms"] = max(1.0, round((time.perf_counter() - t_fill_start) * 1000.0, 1))
+                    else:
+                        order_res_snap["exchange_filled_time"] = now_ist_ms_str()
+                        order_res_snap["exchange_fill_ms"] = max(1.0, round((time.perf_counter() - t_fill_start) * 1000.0, 1))
                 self._record_shadow_benchmark(
                     strat=strat,
                     pos=pos,
@@ -12812,6 +12845,8 @@ class StraddleManager:
                 # -----------------------------------------------------------------
                 # Margin Auto-Release only applies when placing a SELL re-entry leg (where resting orders block SPAN/exposure margin).
                 # Never strip SL/Target protection from other legs when placing a BUY re-entry!
+                # Pre-fetch live quote BEFORE cancelling resting SL/Target orders to minimize unprotected window
+                re_p, re_q = self._fetch_live_quotes([contract["instrument_key"]])
                 incoming_re_side = str(leg_cfg.get("side") or pos.get("side") or "SELL").upper()
                 auto_release_margin = bool(adv.get("auto_release_margin_reentry", True)) and (incoming_re_side == "SELL")
                 unblocked_items = []
@@ -12874,7 +12909,6 @@ class StraddleManager:
                 clean_trig = str(trigger or "STOPLOSS").upper()
                 re_reason_str = f"{clean_opt} Re-Execute #{new_count} ({clean_trig}) [Triggered by {pos.get('symbol')} {clean_trig} Hit @ ₹{pos.get('avg_exit_price', 0.0):.2f}]"
                 try:
-                    re_p, re_q = self._fetch_live_quotes([contract["instrument_key"]])
                     new_pos = self._place_leg_entry_order(
                         leg_cfg,
                         contract,
@@ -12903,14 +12937,20 @@ class StraddleManager:
                 finally:
                     if unblocked_items:
                         def _restore_unblocked_orders():
-                            # Generous buffer for broker RMS to credit margin from re-entry short fill
-                            time.sleep(0.8)
+                            # Wait for new short order fill (up to 1.5s) or brief 0.20s RMS settle before restoring SL/Target
+                            new_oid = str((new_pos or {}).get("order_id") or "")
+                            if new_oid and not new_oid.startswith(("ORD_", "PAPER_")) and hasattr(broker, "wait_for_order_fill"):
+                                try:
+                                    broker.wait_for_order_fill(new_oid, 1.5, 0.025)
+                                except Exception:
+                                    pass
+                            time.sleep(0.15)
                             self._log_event(
                                 f"[Margin Auto-Release] Re-entry dispatched. Re-placing advance SL & Target orders on broker for all legs and all slices ({len(unblocked_items)} position(s))...",
                                 level="INFO"
                             )
                             # Retry up to 5 times with progressive backoff to ensure 100% placement with broker across all slices
-                            backoffs = [0.8, 1.2, 1.8, 2.5, 3.5]
+                            backoffs = [0.4, 0.8, 1.2, 2.0, 3.0]
                             for attempt, wait_s in enumerate(backoffs, 1):
                                 all_placed = True
                                 for item in unblocked_items:
@@ -16620,6 +16660,7 @@ class StraddleManager:
                                         "ack_ms": 0.0,
                                         "broker_send_ms": 0.0,
                                         "exchange_fill_ms": 0.0,
+                                        "is_passive_oco": True,
                                     }
                                     threading.Thread(
                                         target=self._record_shadow_benchmark,
