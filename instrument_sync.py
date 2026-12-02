@@ -11,6 +11,7 @@ import gzip
 import json
 import time
 import logging
+import threading
 import urllib.request
 import datetime
 from pathlib import Path
@@ -19,6 +20,7 @@ from typing import Dict, List, Any, Optional
 import pandas as pd
 
 logger = logging.getLogger("instrument_sync")
+_SYNC_LOCK = threading.Lock()
 
 TARGET_UNDERLYINGS = {
     "NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "SENSEX", "BANKEX",
@@ -43,9 +45,9 @@ def _get_kotak_scripmaster_urls() -> List[tuple]:
     urls = []
     # 1. Try Kotak API client if configured
     try:
-        from kotak_broker_adapter import get_kotak_adapter
-        adapter = get_kotak_adapter()
-        client = adapter.client if adapter else None
+        from kotak_broker_adapter import get_broker_adapter
+        adapter = get_broker_adapter()
+        client = getattr(adapter, "_get_client", lambda: None)() if adapter else None
         if client and hasattr(client, "scrip_master"):
             report = client.scrip_master()
             if isinstance(report, dict) and "filesPaths" in report:
@@ -115,6 +117,14 @@ def sync_instruments_from_kotak(force: bool = False, target_file: Optional[Path]
     Downloads the live scrip master from Kotak Neo, parses all active F&O contracts for target
     underlyings, and merges them into data/instruments.json.gz.
     """
+    if target_file is None:
+        target_file = Path("data/instruments.json.gz")
+
+    with _SYNC_LOCK:
+        return _sync_instruments_from_kotak_locked(force=force, target_file=target_file)
+
+
+def _sync_instruments_from_kotak_locked(force: bool = False, target_file: Optional[Path] = None) -> Dict[str, Any]:
     if target_file is None:
         target_file = Path("data/instruments.json.gz")
 
@@ -247,14 +257,18 @@ def sync_instruments_from_kotak(force: bool = False, target_file: Optional[Path]
     merged_instruments.extend(parsed_instruments)
 
     # Save atomically to target_file
-    tmp_path = target_file.with_suffix(".tmp.gz")
+    tmp_path = target_file.with_name(f"{target_file.name}.{os.getpid()}.tmp")
     target_file.parent.mkdir(parents=True, exist_ok=True)
-    with gzip.open(tmp_path, "wt", encoding="utf-8") as f:
-        json.dump(merged_instruments, f)
-
-    if target_file.exists():
-        target_file.unlink()
-    tmp_path.rename(target_file)
+    try:
+        with gzip.open(tmp_path, "wt", encoding="utf-8") as f:
+            json.dump(merged_instruments, f)
+        os.replace(tmp_path, target_file)
+    finally:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except Exception:
+                pass
 
     logger.info(f"[InstrumentSync] Successfully wrote {len(merged_instruments)} instruments to {target_file}.")
     return {

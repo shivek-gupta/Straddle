@@ -12013,7 +12013,6 @@ async function openStraddleOptionChainModal(undParam, forceBasketMode = false) {
     if (undSel) undSel.value = targetUnd;
 
     await onChangeOptChainUnderlying(targetUnd);
-    startOptionChainTicker();
 }
 
 function closeStraddleOptionChainModal() {
@@ -12023,6 +12022,23 @@ function closeStraddleOptionChainModal() {
         modal.style.setProperty("display", "none", "important");
     }
     stopOptionChainTicker();
+}
+
+async function fetchStraddleJsonWithTimeout(url, options = {}, timeoutMs = 8000) {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => {
+        try { ctrl.abort(); } catch (_) { }
+    }, timeoutMs);
+    const mergedOpts = Object.assign({}, options, { signal: ctrl.signal });
+    try {
+        const resp = await fetch(url, mergedOpts);
+        if (!resp.ok) {
+            throw new Error(`HTTP ${resp.status}`);
+        }
+        return await resp.json();
+    } finally {
+        clearTimeout(timer);
+    }
 }
 
 async function onChangeOptChainUnderlying(und, skipGlobalSync = false) {
@@ -12058,10 +12074,9 @@ async function onChangeOptChainUnderlying(und, skipGlobalSync = false) {
     }
 
     try {
-        const resp = await fetch(`/api/straddle/expiries?underlying=${encodeURIComponent(cleanUnd)}`);
-        const data = await resp.json();
+        const data = await fetchStraddleJsonWithTimeout(`/api/straddle/expiries?underlying=${encodeURIComponent(cleanUnd)}`, {}, 6000);
         let targetExpMs = null;
-        if (data.success && data.expiries && data.expiries.length > 0) {
+        if (data && data.success && data.expiries && data.expiries.length > 0) {
             const sel = document.getElementById("optChainExpirySelect");
             if (sel) {
                 sel.innerHTML = "";
@@ -12411,6 +12426,7 @@ async function loadStraddleOptionChain(expiryMs, isBackgroundUpdate = false) {
         tbody.innerHTML = `<tr><td colspan="9" style="text-align:center; padding:30px; color:#94a3b8;"><span style="font-size:16px;">⏳</span> Loading Real-Time Option Depth & Greeks...</td></tr>`;
     }
 
+    let _optChainTimeoutId = null;
     try {
         let url = `/api/straddle/option_chain?underlying=${und}&strike_range=${strikeRange}`;
         if (exp) url += `&expiry_ms=${exp}`;
@@ -12425,10 +12441,29 @@ async function loadStraddleOptionChain(expiryMs, isBackgroundUpdate = false) {
             window._optChainAbortController = new AbortController();
         }
 
-        const resp = await fetch(url, { signal: window._optChainAbortController?.signal });
+        const activeCtrl = window._optChainAbortController;
+        _optChainTimeoutId = setTimeout(() => {
+            try { activeCtrl.abort(); } catch (_) { }
+        }, 10000);
+
+        const resp = await fetch(url, { signal: activeCtrl?.signal });
+        if (!resp.ok) {
+            throw new Error(`HTTP ${resp.status} while loading option chain`);
+        }
         const data = await resp.json();
         if (data.success && data.data) {
             const chain = data.data;
+
+            // Populate expiry dropdown from chain.expiries if it is currently empty
+            if (expSel && expSel.options.length === 0 && Array.isArray(chain.expiries) && chain.expiries.length > 0) {
+                expSel.innerHTML = "";
+                chain.expiries.forEach(e => {
+                    const opt = document.createElement("option");
+                    opt.value = e.expiry_ms;
+                    opt.textContent = (e.formatted_label || e.date_str || "") + (e.tag ? ` (${e.tag})` : "");
+                    expSel.appendChild(opt);
+                });
+            }
 
             // Sync expiry dropdown if backend resolved a valid expiry for this underlying
             if (expSel && chain.selected_expiry_ms && expSel.value != chain.selected_expiry_ms) {
@@ -12923,13 +12958,22 @@ async function loadStraddleOptionChain(expiryMs, isBackgroundUpdate = false) {
                     }
                 }, 100);
             }
+        } else if (!isBackgroundUpdate) {
+            const errText = (data && data.error) ? data.error : "Option chain data unavailable.";
+            tbody.innerHTML = `<tr><td colspan="9" style="text-align:center; color:#f43f5e; padding:30px;">⚠️ ${errText} <button type="button" onclick="loadStraddleOptionChain(null, false)" style="margin-left:10px; padding:4px 10px; background:#1e293b; color:#38bdf8; border:1px solid #38bdf8; border-radius:4px; cursor:pointer; font-weight:700;">↻ Retry</button></td></tr>`;
         }
     } catch (e) {
-        if (e.name === 'AbortError') return;
+        if (e.name === 'AbortError') {
+            if (!isBackgroundUpdate && (!tbody.children.length || tbody.querySelector("td[colspan]"))) {
+                tbody.innerHTML = `<tr><td colspan="9" style="text-align:center; color:#f59e0b; padding:30px;">⏳ Option chain request timed out. <button type="button" onclick="loadStraddleOptionChain(null, false)" style="margin-left:10px; padding:4px 10px; background:#1e293b; color:#38bdf8; border:1px solid #38bdf8; border-radius:4px; cursor:pointer; font-weight:700;">↻ Retry</button></td></tr>`;
+            }
+            return;
+        }
         if (!isBackgroundUpdate) {
-            tbody.innerHTML = `<tr><td colspan="9" style="text-align:center; color:#f43f5e; padding:30px;">Error loading Option Matrix: ${e.message}</td></tr>`;
+            tbody.innerHTML = `<tr><td colspan="9" style="text-align:center; color:#f43f5e; padding:30px;">Error loading Option Matrix: ${e.message} <button type="button" onclick="loadStraddleOptionChain(null, false)" style="margin-left:10px; padding:4px 10px; background:#1e293b; color:#38bdf8; border:1px solid #38bdf8; border-radius:4px; cursor:pointer; font-weight:700;">↻ Retry</button></td></tr>`;
         }
     } finally {
+        if (_optChainTimeoutId) clearTimeout(_optChainTimeoutId);
         _isLoadingOptionChain = false;
     }
 }
@@ -15883,6 +15927,18 @@ async function updateBasketMarginCalculation() {
             if (autoLotsEl) autoLotsEl.textContent = "1";
             if (shortfallEl) shortfallEl.style.display = "none";
             populateBasketChargesBreakdown(null);
+            if (availEl && (!availEl.textContent || availEl.textContent.trim() === "--")) {
+                try {
+                    const mData = await fetchStraddleJsonWithTimeout("/api/straddle/basket/margin", {
+                        method: "POST",
+                        headers: { "Content-Type": "application/json" },
+                        body: JSON.stringify({ orders: [], multiplier: 1 })
+                    }, 5000);
+                    if (mData && mData.success && mData.available_margin !== undefined) {
+                        availEl.textContent = Number(mData.available_margin || 0).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+                    }
+                } catch (_) { }
+            }
             return;
         }
 
@@ -17037,27 +17093,36 @@ async function applyBasketPreset(presetId) {
     showStraddleToast(`Resolving live ATM strike for ${und}...`, "info", 1500);
 
     try {
-        const spotResp = await fetch(`/api/straddle/spot?underlying=${encodeURIComponent(und)}`);
-        const spotData = await spotResp.json();
-        let atm = spotData.atm || 0;
-        let spot = spotData.spot || 0;
+        const [spotRes, expRes] = await Promise.allSettled([
+            fetchStraddleJsonWithTimeout(`/api/straddle/spot?underlying=${encodeURIComponent(und)}`, {}, 4000),
+            fetchStraddleJsonWithTimeout(`/api/straddle/expiries?underlying=${encodeURIComponent(und)}`, {}, 4000)
+        ]);
+
+        let atm = 0;
+        let spot = 0;
+        if (spotRes.status === "fulfilled" && spotRes.value) {
+            atm = spotRes.value.atm || 0;
+            spot = spotRes.value.spot || spotRes.value.spot_price || 0;
+        }
+        if (spot <= 0 && window._lastOptionChainSpotMap && window._lastOptionChainSpotMap[und] > 0) {
+            spot = window._lastOptionChainSpotMap[und];
+        }
+        if (spot <= 0 && window._straddleState && String(window._straddleState.activeUnderlying || "").toUpperCase() === und && Number(window._straddleState.underlyingSpot) > 0) {
+            spot = Number(window._straddleState.underlyingSpot);
+        }
 
         if (atm <= 0 && spot > 0) {
             atm = Math.round(spot / step) * step;
         }
         if (atm <= 0) {
-            atm = (und === "NIFTY" ? 22600 : (und === "BANKNIFTY" ? 48500 : (und === "CRUDEOIL" ? 6100 : (und === "SILVER" ? 85000 : 25000))));
+            atm = (und === "NIFTY" ? 25900 : (und === "BANKNIFTY" ? 54900 : (und === "CRUDEOIL" ? 6100 : (und === "SILVER" ? 85000 : 25000))));
         }
 
         // Fetch near expiry
         let nearExpiry = "Weekly";
-        try {
-            const expResp = await fetch(`/api/straddle/expiries?underlying=${encodeURIComponent(und)}`);
-            const expData = await expResp.json();
-            if (expData.success && expData.expiries && expData.expiries.length > 0) {
-                nearExpiry = expData.expiries[0].formatted_label || expData.expiries[0].tag || "Weekly";
-            }
-        } catch (e) { }
+        if (expRes.status === "fulfilled" && expRes.value && expRes.value.success && expRes.value.expiries && expRes.value.expiries.length > 0) {
+            nearExpiry = expRes.value.expiries[0].formatted_label || expRes.value.expiries[0].tag || "Weekly";
+        }
 
         // For commodities in iron condor, adjust offset
         let legsConfig = JSON.parse(JSON.stringify(preset.legs));
@@ -17185,21 +17250,27 @@ async function applyCustomBasketPreset(presetId) {
     showStraddleToast(`Loading custom preset "${preset.name}" for ${und}...`, "info", 1500);
 
     try {
-        const spotResp = await fetch(`/api/straddle/spot?underlying=${encodeURIComponent(und)}`);
-        const spotData = await spotResp.json();
-        let atm = spotData.atm || 0;
-        let spot = spotData.spot || 0;
+        const [spotRes, expRes] = await Promise.allSettled([
+            fetchStraddleJsonWithTimeout(`/api/straddle/spot?underlying=${encodeURIComponent(und)}`, {}, 4000),
+            fetchStraddleJsonWithTimeout(`/api/straddle/expiries?underlying=${encodeURIComponent(und)}`, {}, 4000)
+        ]);
+
+        let atm = 0;
+        let spot = 0;
+        if (spotRes.status === "fulfilled" && spotRes.value) {
+            atm = spotRes.value.atm || 0;
+            spot = spotRes.value.spot || spotRes.value.spot_price || 0;
+        }
+        if (spot <= 0 && window._lastOptionChainSpotMap && window._lastOptionChainSpotMap[und] > 0) {
+            spot = window._lastOptionChainSpotMap[und];
+        }
         if (atm <= 0 && spot > 0) atm = Math.round(spot / step) * step;
-        if (atm <= 0) atm = (und === "NIFTY" ? 22600 : 25000);
+        if (atm <= 0) atm = (und === "NIFTY" ? 25900 : (und === "BANKNIFTY" ? 54900 : 25000));
 
         let nearExpiry = "Weekly";
-        try {
-            const expResp = await fetch(`/api/straddle/expiries?underlying=${encodeURIComponent(und)}`);
-            const expData = await expResp.json();
-            if (expData.success && expData.expiries && expData.expiries.length > 0) {
-                nearExpiry = expData.expiries[0].formatted_label || expData.expiries[0].tag || "Weekly";
-            }
-        } catch (e) { }
+        if (expRes.status === "fulfilled" && expRes.value && expRes.value.success && expRes.value.expiries && expRes.value.expiries.length > 0) {
+            nearExpiry = expRes.value.expiries[0].formatted_label || expRes.value.expiries[0].tag || "Weekly";
+        }
 
         const newOrders = [];
         preset.legs.forEach(legDef => {

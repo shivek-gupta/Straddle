@@ -2327,40 +2327,18 @@ class StraddleManager:
                         max_ce = max([float(r.get("strike_price", 0.0)) for r in nifty_cands if str(r.get("instrument_type", "")).upper() == "CE"], default=0.0)
                         spot_est = float(self._state.get("underlying_spot") or 25030.35)
                         if max_ce > 0 and max_ce < (spot_est + 200):
-                            logger.warning(f"Detected truncated instruments data (max NIFTY CE strike={max_ce} < spot={spot_est}). Re-syncing live Kotak master...")
-                            try:
-                                from instrument_sync import sync_instruments_from_kotak
-                                res = sync_instruments_from_kotak(force=True, target_file=instrument_path)
-                                if res.get("success"):
-                                    with gzip.open(instrument_path, "rt", encoding="utf-8") as f_fresh:
-                                        fresh_data = json.load(f_fresh)
-                                    indexed.clear()
-                                    exact_idx.clear()
-                                    for r in fresh_data:
-                                        itype = r.get("instrument_type")
-                                        if itype not in ("CE", "PE"):
-                                            continue
-                                        seg = r.get("segment")
-                                        r_name = str(r.get("name", "")).upper().replace(" ", "")
-                                        r_tsym = str(r.get("trading_symbol", "")).upper()
-                                        root_cand = r_tsym.split()[0] if r_tsym else r_name
-                                        target_und = root_cand if root_cand in known_unds_set else (r_name if r_name in known_unds_set else None)
-                                        if target_und == "CRUDEOIL" and str(seg).upper() == "NSE_COM":
-                                            target_und = "CRUDEOIL_NSE"
-                                        if target_und:
-                                            k = (str(seg).upper(), target_und)
-                                            if k not in indexed:
-                                                indexed[k] = []
-                                            indexed[k].append(r)
-                                            exp_ms = r.get("expiry")
-                                            sp = float(r.get("strike_price") or 0.0)
-                                            if exp_ms and sp > 0:
-                                                exact_idx[(str(seg).upper(), target_und, int(exp_ms), itype, sp)] = r
-                                    self._instruments_cache = fresh_data
-                                    self._instruments_mtime = instrument_path.stat().st_mtime
-                                    logger.info(f"Re-synced and loaded {len(fresh_data)} fresh instruments successfully.")
-                            except Exception as e_resync:
-                                logger.warning(f"On-demand instrument resync warning: {e_resync}")
+                            logger.warning(f"Detected truncated instruments data (max NIFTY CE strike={max_ce} < spot={spot_est}). Triggering background Kotak master re-sync...")
+                            if not getattr(self, "_is_syncing_instruments", False):
+                                self._is_syncing_instruments = True
+                                def _bg_resync_truncated():
+                                    try:
+                                        from instrument_sync import sync_instruments_from_kotak
+                                        sync_instruments_from_kotak(force=True, target_file=instrument_path)
+                                    except Exception as e_resync:
+                                        logger.warning(f"Background instrument resync warning: {e_resync}")
+                                    finally:
+                                        self._is_syncing_instruments = False
+                                threading.Thread(target=_bg_resync_truncated, daemon=True).start()
 
                     # Dynamic auto-discovery of active near-month MCX futures
                     today_ms = int(time.time() * 1000)
@@ -2416,7 +2394,7 @@ class StraddleManager:
         target_seg = get_segment_for_underlying(clean_und)
         raw_name_match = "CRUDEOIL" if clean_und == "CRUDEOIL_NSE" else clean_und
 
-        candidate_options = self._options_by_und.get((target_seg, clean_und))
+        candidate_options = self._options_by_und.get((target_seg, clean_und)) or self._options_by_und.get((str(target_seg).upper(), clean_und))
         if candidate_options is None:
             candidate_options = [
                 r for r in instruments
@@ -2477,7 +2455,8 @@ class StraddleManager:
                 "is_current": i == 0,
                 "is_monthly": is_month_end,
             })
-        self._expiries_cache[clean_und] = (now_ts, result)
+        if result:
+            self._expiries_cache[clean_und] = (now_ts, result)
         return result
 
     def search_contracts(
@@ -3081,7 +3060,7 @@ class StraddleManager:
         target_seg = get_segment_for_underlying(clean_und)
         raw_name_match = "CRUDEOIL" if clean_und == "CRUDEOIL_NSE" else clean_und
 
-        candidate_options = self._options_by_und.get((target_seg, clean_und))
+        candidate_options = self._options_by_und.get((target_seg, clean_und)) or self._options_by_und.get((str(target_seg).upper(), clean_und))
         if candidate_options is None:
             candidate_options = [
                 r for r in instruments
