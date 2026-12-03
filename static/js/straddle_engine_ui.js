@@ -197,12 +197,32 @@ function parseTradingSymbol(raw) {
 }
 window.parseTradingSymbol = parseTradingSymbol;
 
+function getUnderlyingSemanticColors(und) {
+    const u = String(und || "NIFTY").toUpperCase();
+    if (u.includes("BANKNIFTY")) return { fg: "#818cf8", bg: "rgba(99,102,241,0.14)", bd: "rgba(99,102,241,0.34)" };
+    if (u.includes("FINNIFTY"))  return { fg: "#2dd4bf", bg: "rgba(45,212,191,0.14)", bd: "rgba(45,212,191,0.34)" };
+    if (u.includes("MIDCP"))     return { fg: "#c084fc", bg: "rgba(192,132,252,0.14)", bd: "rgba(192,132,252,0.34)" };
+    if (u.includes("SENSEX") || u.includes("BANKEX")) return { fg: "#fbbf24", bg: "rgba(245,158,11,0.14)", bd: "rgba(245,158,11,0.34)" };
+    if (["CRUDE", "NATURAL", "NATGAS", "GOLD", "SILVER", "COPPER"].some(c => u.includes(c))) {
+        return { fg: "#fb923c", bg: "rgba(249,115,22,0.14)", bd: "rgba(249,115,22,0.34)" };
+    }
+    return { fg: "#38bdf8", bg: "rgba(56,189,248,0.14)", bd: "rgba(56,189,248,0.34)" };
+}
+window.getUnderlyingSemanticColors = getUnderlyingSemanticColors;
+
+function getSemanticPillHtml(type, label, extraClass = "") {
+    const t = String(type || "system").toLowerCase().replace(/[^a-z0-9_-]/g, "");
+    const safeLabel = label !== undefined && label !== null ? label : "-";
+    return `<span class="sem-pill sem-${t} ${extraClass}">${safeLabel}</span>`;
+}
+window.getSemanticPillHtml = getSemanticPillHtml;
+
 function formatSymbolColorCoded(symStr) {
     if (!symStr || typeof symStr !== "string") return symStr || "";
     const parsed = parseTradingSymbol(symStr);
     return parsed
-        .replace(/\b(CE|CALL)\b/g, '<span style="color:#10b981; font-weight:900; background:rgba(16,185,129,0.18); border:1px solid rgba(16,185,129,0.45); border-radius:3px; padding:1px 5px; display:inline-block; font-size:0.92em; letter-spacing:0.5px;">$1</span>')
-        .replace(/\b(PE|PUT)\b/g, '<span style="color:#f87171; font-weight:900; background:rgba(239,68,68,0.18); border:1px solid rgba(239,68,68,0.45); border-radius:3px; padding:1px 5px; display:inline-block; font-size:0.92em; letter-spacing:0.5px;">$1</span>');
+        .replace(/\b(CE|CALL)\b/g, '<span class="sem-pill sem-pill-sm sem-ce" style="font-size:0.88em; letter-spacing:0.5px;">$1</span>')
+        .replace(/\b(PE|PUT)\b/g, '<span class="sem-pill sem-pill-sm sem-pe" style="font-size:0.88em; letter-spacing:0.5px;">$1</span>');
 }
 window.formatSymbolColorCoded = formatSymbolColorCoded;
 
@@ -1651,7 +1671,11 @@ function renderStraddleOpenPositionsTable() {
                     </div>
                 </td>
                 <td>
-                    <span style="background:#1e293b; color:#94a3b8; font-size:10.5px; padding:2px 6px; border-radius:4px; font-weight:700;">${p.product || 'NRML'}</span>
+                    ${(() => {
+                        const prod = String(p.product || 'NRML').toUpperCase();
+                        const pCls = prod === 'MIS' ? 'sem-reentry' : 'sem-main';
+                        return `<span class="sem-pill sem-pill-sm ${pCls}">${prod}</span>`;
+                    })()}
                 </td>
                 <td style="text-align:right; font-family:var(--font-mono); font-weight:800; color:#f8fafc;">
                     ${isOpen ? `${absQty} (${netQty > 0 ? '+' + netQty : netQty})` : '0 (Squared)'}
@@ -1672,7 +1696,10 @@ function renderStraddleOpenPositionsTable() {
                     <span class="straddle-mtm ${mtmClass}">${mtmFormatted}</span>
                 </td>
                 <td>
-                    <div style="font-size:11.5px; font-weight:700; color:#93c5fd;">${src}</div>
+                    ${(() => {
+                        const isManual = String(src).toLowerCase().includes('manual') || String(src).toLowerCase().includes('direct');
+                        return `<span class="sem-pill sem-pill-sm ${isManual ? 'sem-system' : 'sem-info'}" style="text-transform:none;">${src}</span>`;
+                    })()}
                 </td>
                 <td style="text-align:center;">${actionBtn}</td>
             </tr>
@@ -2213,8 +2240,14 @@ function renderStraddleAlgosTable(forceRebuild = false) {
 
                     const mtmCell = document.getElementById(`algo_mtm_${sid}`);
                     if (mtmCell) {
-                        mtmCell.textContent = mtmFormatted;
-                        mtmCell.style.color = mtm >= 0 ? "#10b981" : "#f43f5e";
+                        const mtmSpan = mtmCell.querySelector(".sem-mtm-pill");
+                        const mCls = Math.abs(mtm) < 0.005 ? "sem-mtm-zero" : (mtm >= 0 ? "sem-mtm-pos" : "sem-mtm-neg");
+                        if (mtmSpan) {
+                            mtmSpan.textContent = mtmFormatted;
+                            mtmSpan.className = `sem-mtm-pill ${mCls}`;
+                        } else {
+                            mtmCell.innerHTML = `<span class="sem-mtm-pill ${mCls}">${mtmFormatted}</span>`;
+                        }
                     }
 
                     const statusPill = document.getElementById(`algo_status_pill_${sid}`);
@@ -2327,16 +2360,20 @@ function renderStraddleAlgosTable(forceRebuild = false) {
             let daysHtml = `<div style="display:inline-flex; gap:3px; flex-wrap:wrap;">`;
             dayLabels.forEach(d => {
                 const isDayActive = schedDays.includes(d.key);
-                const badgeBg = isDayActive ? "#2563eb" : "#1e293b";
-                const badgeColor = isDayActive ? "#ffffff" : "#64748b";
-                const border = isDayActive ? "1px solid #3b82f6" : "1px solid rgba(255,255,255,0.06)";
+                const badgeBg = isDayActive ? "rgba(56, 189, 248, 0.15)" : "rgba(148, 163, 184, 0.08)";
+                const badgeColor = isDayActive ? "#38bdf8" : "#64748b";
+                const border = isDayActive ? "1px solid rgba(56, 189, 248, 0.36)" : "1px solid rgba(255,255,255,0.06)";
                 daysHtml += `
-                <button type="button" onclick="toggleAlgoDay('${safeJsSid}', '${d.key}')" style="background:${badgeBg}; color:${badgeColor}; border:${border}; border-radius:4px; padding:1px 5px; font-size:10px; font-weight:700; cursor:pointer;" title="Click to Toggle ${d.key}">
+                <button type="button" onclick="toggleAlgoDay('${safeJsSid}', '${d.key}')" style="background:${badgeBg}; color:${badgeColor}; border:${border}; border-radius:4px; padding:1px 5px; font-size:10px; font-weight:800; cursor:pointer; transition:all 0.15s ease;" title="Click to Toggle ${d.key}">
                     ${d.short}
                 </button>
             `;
             });
             daysHtml += `</div>`;
+
+            const undCan = canonicalUnderlying(s.underlying || 'NIFTY');
+            const undSem = getUnderlyingSemanticColors(undCan);
+            const mtmPillClass = Math.abs(mtm) < 0.005 ? "sem-mtm-zero" : (mtm >= 0 ? "sem-mtm-pos" : "sem-mtm-neg");
 
             rowsHtml += `
             <tr data-strategy-id="${s.strategy_id}" style="${isSelected ? 'background:rgba(59,130,246,0.08);' : ''}">
@@ -2361,8 +2398,8 @@ function renderStraddleAlgosTable(forceRebuild = false) {
                 <td class="algo-col-days">
                     ${daysHtml}
                 </td>
-                <td class="algo-col-mtm" id="algo_mtm_${s.strategy_id}" style="text-align:right; font-family:var(--font-mono); font-weight:800; ${mtmClass}">
-                    ${mtmFormatted}
+                <td class="algo-col-mtm" id="algo_mtm_${s.strategy_id}" style="text-align:right; font-family:var(--font-mono); font-weight:800;">
+                    <span class="sem-mtm-pill ${mtmPillClass}">${mtmFormatted}</span>
                 </td>
                 <td class="algo-col-name">
                     <div style="display:flex; align-items:center; gap:6px;">
@@ -2370,9 +2407,9 @@ function renderStraddleAlgosTable(forceRebuild = false) {
                             <span style="font-size:12px;">⚠️</span><span class="algo-error-counter">${errCount}</span>
                         </span>
                         <span id="algo_dot_${s.strategy_id}" style="color:${dotColor}; font-size:8px;">●</span>
-                        <span id="algo_und_pill_${s.strategy_id}" class="algo-underlying-pill" style="font-size:10px; font-weight:800; padding:1px 6px; border-radius:4px; text-transform:uppercase; letter-spacing:0.3px; background:rgba(56,189,248,0.15); color:#38bdf8; border:1px solid rgba(56,189,248,0.35);">${canonicalUnderlying(s.underlying || 'NIFTY')}</span>
+                        <span id="algo_und_pill_${s.strategy_id}" class="algo-underlying-pill" style="font-size:10px; font-weight:800; padding:1.5px 6px; border-radius:4px; text-transform:uppercase; letter-spacing:0.3px; background:${undSem.bg}; color:${undSem.fg}; border:1px solid ${undSem.bd};">${undCan}</span>
                         <a href="javascript:void(0)" onclick="openStrategyInTerminal('${safeJsSid}')" style="color:#60a5fa; font-weight:700; font-size:13px; text-decoration:none; cursor:pointer;" title="Click to open Builder & Live Legs" onmouseover="this.style.textDecoration='underline'" onmouseout="this.style.textDecoration='none'">${safeDispName}</a>
-                        ${s.mtm_calc_mode === 'Per Lot' ? `<span style="font-size:9px; background:rgba(56,189,248,0.12); color:#38bdf8; border:1px solid rgba(56,189,248,0.3); border-radius:3px; padding:1px 4px; font-weight:800;" title="MTM Per Lot Mode Active">Per Lot</span>` : ''}
+                        ${s.mtm_calc_mode === 'Per Lot' ? `<span class="sem-pill sem-pill-sm sem-info" title="MTM Per Lot Mode Active">Per Lot</span>` : ''}
                         <div class="straddle-dropdown" style="display:inline-block; margin-left:4px;">
                             <button type="button" class="algo-btn-menu" title="Strategy Options" onclick="toggleDropdownMenu('dd_${s.strategy_id}', event)" style="padding:1px 6px; font-size:13px; line-height:1; height:20px; border-radius:4px; background:rgba(255,255,255,0.06); border:1px solid rgba(255,255,255,0.12); color:#cbd5e1; cursor:pointer;">⋮</button>
                             <div id="dd_${s.strategy_id}" class="straddle-dropdown-menu">
@@ -3337,16 +3374,14 @@ function renderPnlEntitiesList() {
         const isOverall = it.is_overall;
         let badgeHtml = "";
         if (isOverall) {
-            badgeHtml = `<span style="background:rgba(59,130,246,0.25); color:#60a5fa; font-size:9.5px; padding:1px 6px; border-radius:4px; font-weight:800;">PORTFOLIO</span>`;
+            badgeHtml = `<span class="sem-pill sem-pill-sm sem-info">PORTFOLIO</span>`;
         } else {
             const isAct = (it.status === "TRADE_ACTIVE" || it.status === "Trade Active" || it.enabled);
-            const bg = isAct ? "rgba(16,185,129,0.2)" : "rgba(244,63,94,0.15)";
-            const col = isAct ? "#10b981" : "#94a3b8";
-            badgeHtml = `<span style="background:${bg}; color:${col}; font-size:9px; padding:1px 5px; border-radius:4px; font-weight:700;">${isAct ? '● ACTIVE' : 'STOPPED'}</span>`;
+            badgeHtml = `<span class="sem-pill sem-pill-sm ${isAct ? 'sem-live' : 'sem-system'}">${isAct ? '● ACTIVE' : 'STOPPED'}</span>`;
         }
 
         const mtmVal = it.mtm || 0.0;
-        const mtmColor = mtmVal >= 0 ? "#10b981" : "#f43f5e";
+        const mtmPillCls = Math.abs(mtmVal) < 0.05 ? "sem-mtm-zero" : (mtmVal >= 0 ? "sem-mtm-pos" : "sem-mtm-neg");
         const mtmFormatted = (mtmVal >= 0 ? "+₹" : "-₹") + Math.abs(mtmVal).toLocaleString("en-IN", { minimumFractionDigits: 1, maximumFractionDigits: 1 });
 
         html += `
@@ -3356,7 +3391,7 @@ function renderPnlEntitiesList() {
                     <span style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" title="${it.name}">${it.name}</span>
                 </div>
                 <div style="display:flex; align-items:center; gap:6px;">
-                    <span style="font-family:var(--font-mono); font-size:11px; font-weight:800; color:${mtmColor};">${mtmFormatted}</span>
+                    <span class="${mtmPillCls}" style="font-size:11px; padding:1.5px 6px;">${mtmFormatted}</span>
                     ${badgeHtml}
                 </div>
             </div>
@@ -4550,13 +4585,13 @@ function renderStraddleOrderbookTable() {
             stDisplay = "Cancelled";
         }
 
-        // Format symbol with CE in Green / PE in Red
+        // Format symbol with CE in Sky Blue / PE in Purple (unified soft-tint)
         const symStr = o.symbol || "-";
         let symFormatted = symStr;
         if (symStr.includes("CE")) {
-            symFormatted = symStr.replace("CE", `<span style="color:#10b981; font-weight:800;">CE</span>`);
+            symFormatted = symStr.replace("CE", `<span class="sem-pill sem-pill-sm sem-ce">CE</span>`);
         } else if (symStr.includes("PE")) {
-            symFormatted = symStr.replace("PE", `<span style="color:#ef4444; font-weight:800;">PE</span>`);
+            symFormatted = symStr.replace("PE", `<span class="sem-pill sem-pill-sm sem-pe">PE</span>`);
         }
 
         const priceDisplay = o.price > 0 ? `₹${parseFloat(o.price).toFixed(2)}` : '0.00';
@@ -4590,20 +4625,33 @@ function renderStraddleOrderbookTable() {
         const orderIdRaw = String(o.order_id || "-");
         const orderIdFormatted = orderIdRaw.replace(/,\s*/g, ', ');
 
+        let catSemClass = "sem-entry";
+        const catU = String(categoryDisplay).toUpperCase();
+        if (catU.includes("RE-ENTRY") || catU.includes("REENTRY") || catU.includes("RE-EXEC")) catSemClass = "sem-reentry";
+        else if (catU.includes("TARGET") || catU.includes("TGT")) catSemClass = "sem-target";
+        else if (catU.includes("STOPLOSS") || catU.includes("SL")) catSemClass = "sem-stoploss";
+        else if (catU.includes("HEDGE")) catSemClass = "sem-hedge";
+        else if (catU.includes("EXIT") || catU.includes("SQUARE")) catSemClass = "sem-exit";
+
+        let otSemClass = "sem-limit";
+        const otU = String(orderTypeDisplay).toUpperCase();
+        if (otU.includes("SL")) otSemClass = "sem-sll";
+        else if (otU.includes("MARKET") || otU.includes("(M)")) otSemClass = "sem-market";
+
         rowsHtml += `
             <tr class="${rowRejectedClass}" style="transition:background 0.15s ease;">
                 <td class="col-orderbook-algo">
                     <a href="javascript:void(0)" onclick="openStrategyFromOrderbook('${o.strategy_id || ''}')" class="orderbook-algo-link" title="Open Algo ${algoNameDisplay}">${algoNameDisplay}</a>
                 </td>
                 <td class="col-orderbook-orderid" style="font-weight:600; color:#94a3b8; letter-spacing:0.3px;">${orderIdFormatted}</td>
-                <td style="font-size:12px; color:#f1f5f9; font-weight:500;">${categoryDisplay}</td>
+                <td><span class="sem-pill sem-pill-sm ${catSemClass}">${categoryDisplay}</span></td>
                 <td style="font-weight:700; color:#f8fafc; font-size:12px; letter-spacing:0.3px;">${symFormatted}</td>
                 <td><span class="orderbook-side-pill ${sideClass}">${sideText}</span></td>
                 <td><span class="orderbook-status-pill ${stClass}">${stDisplay}</span></td>
                 <td style="font-size:11.5px; ${messageColor} max-width:260px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;" title="${o.message || (isRejected ? 'Order Rejected' : 'Complete')}">${o.message || (isRejected ? 'Order Rejected' : 'Complete')}</td>
                 <td style="font-family:var(--font-mono); font-size:11px; color:#cbd5e1;">${o.time || '-'}</td>
                 <td style="text-align:right; font-family:var(--font-mono); font-weight:700; font-size:12.5px; color:#f8fafc;">${o.quantity || 65}</td>
-                <td style="font-size:11.5px; color:#cbd5e1;">${orderTypeDisplay}</td>
+                <td><span class="sem-pill sem-pill-sm ${otSemClass}">${orderTypeDisplay}</span></td>
                 <td style="text-align:right; font-family:var(--font-mono); font-size:12px; color:#94a3b8;">${priceDisplay}</td>
                 <td style="text-align:right; font-family:var(--font-mono); font-size:12px; color:#94a3b8;">${trigPriceDisplay}</td>
             </tr>
@@ -6380,11 +6428,11 @@ function renderStraddlePositions(positions, groupMtm, totalMtm) {
             let hedgeTagHtml = "";
             if (pos.is_associated_hedge) {
                 const pType = pos.hedge_parent_type || "MAIN";
-                hedgeTagHtml = `<div style="margin-top:3px;"><span style="display:inline-block; font-size:9.5px; font-weight:800; color:#10b981; background:rgba(16,185,129,0.15); border:1px solid #10b981; border-radius:4px; padding:1px 5px;">🛡️ HEDGE (${formatSymbolColorCoded(pType)})</span></div>`;
+                hedgeTagHtml = `<div style="margin-top:3px;"><span class="sem-pill sem-pill-sm sem-hedge">🛡️ HEDGE (${formatSymbolColorCoded(pType)})</span></div>`;
             } else if (pos.has_associated_hedge || pos.associated_hedge_id || side === "SELL" || pos.is_re_entry) {
-                hedgeTagHtml = `<div style="margin-top:3px;"><span style="display:inline-block; font-size:9.5px; font-weight:900; color:#ef4444; background:rgba(239,68,68,0.15); border:1px solid rgba(239,68,68,0.45); border-radius:4px; padding:1px 5px;" title="Main Trading Leg">🎯 MAIN</span></div>`;
+                hedgeTagHtml = `<div style="margin-top:3px;"><span class="sem-pill sem-pill-sm sem-main" title="Main Trading Leg">⚡ MAIN</span></div>`;
             } else if (isAdopted) {
-                hedgeTagHtml = `<div style="margin-top:3px;"><span style="display:inline-block; font-size:9px; font-weight:800; color:#c084fc; background:rgba(168,85,247,0.15); border:1px solid rgba(168,85,247,0.4); border-radius:4px; padding:1px 5px;" title="Adopted broker position">💼 ADOPTED</span></div>`;
+                hedgeTagHtml = `<div style="margin-top:3px;"><span class="sem-pill sem-pill-sm sem-adopted" title="Adopted broker position">💼 ADOPTED</span></div>`;
             }
 
             if (canAdjustStrikeAndLots) {
@@ -14048,22 +14096,25 @@ function _parseAuditLogBadges(l) {
     let lvlBorder = "rgba(255, 255, 255, 0.08)";
 
     if (lvl === "SUCCESS" || msgU.includes("✅") || msgU.includes("SUCCESSFULLY")) {
-        levelBadge = `<span style="background:rgba(16,185,129,0.2); border:1px solid rgba(16,185,129,0.5); color:#10b981; font-size:10px; font-weight:800; padding:1px 6px; border-radius:4px;">SUCCESS</span>`;
-        lvlColor = "#10b981";
-        lvlBg = "rgba(6, 78, 59, 0.15)";
-        lvlBorder = "rgba(16, 185, 129, 0.4)";
+        levelBadge = `<span class="sem-pill sem-pill-sm sem-success">SUCCESS</span>`;
+        lvlColor = "#34d399";
+        lvlBg = "rgba(16, 185, 129, 0.08)";
+        lvlBorder = "rgba(16, 185, 129, 0.28)";
     } else if (lvl === "ERROR" || msgU.includes("FAILED") || msgU.includes("REJECTED") || msgU.includes("ERROR")) {
-        levelBadge = `<span style="background:rgba(239,68,68,0.22); border:1px solid rgba(239,68,68,0.55); color:#f87171; font-size:10px; font-weight:800; padding:1px 6px; border-radius:4px;">ERROR</span>`;
-        lvlColor = "#f87171";
-        lvlBg = "rgba(127, 29, 29, 0.2)";
-        lvlBorder = "rgba(239, 68, 68, 0.45)";
+        levelBadge = `<span class="sem-pill sem-pill-sm sem-error">ERROR</span>`;
+        lvlColor = "#fb7185";
+        lvlBg = "rgba(244, 63, 94, 0.10)";
+        lvlBorder = "rgba(244, 63, 94, 0.32)";
     } else if (lvl === "WARNING" || lvl === "WARN" || msgU.includes("⚠️") || msgU.includes("MARGIN GUARD") || msgU.includes("BLOCKED")) {
-        levelBadge = `<span style="background:rgba(245,158,11,0.2); border:1px solid rgba(245,158,11,0.55); color:#fbbf24; font-size:10px; font-weight:800; padding:1px 6px; border-radius:4px;">WARNING</span>`;
+        levelBadge = `<span class="sem-pill sem-pill-sm sem-warning">WARNING</span>`;
         lvlColor = "#fbbf24";
-        lvlBg = "rgba(120, 53, 15, 0.18)";
-        lvlBorder = "rgba(245, 158, 11, 0.4)";
+        lvlBg = "rgba(245, 158, 11, 0.09)";
+        lvlBorder = "rgba(245, 158, 11, 0.30)";
     } else {
-        levelBadge = `<span style="background:rgba(56,189,248,0.18); border:1px solid rgba(56,189,248,0.45); color:#38bdf8; font-size:10px; font-weight:800; padding:1px 6px; border-radius:4px;">INFO</span>`;
+        levelBadge = `<span class="sem-pill sem-pill-sm sem-info">INFO</span>`;
+        lvlColor = "#38bdf8";
+        lvlBg = "rgba(56, 189, 248, 0.06)";
+        lvlBorder = "rgba(56, 189, 248, 0.22)";
     }
 
     // 2. Mode Badge (Live vs Paper vs System)
@@ -14079,9 +14130,11 @@ function _parseAuditLogBadges(l) {
     }
     let modeBadge = "";
     if (tt === "LIVE") {
-        modeBadge = `<span style="background:rgba(16,185,129,0.18); border:1px solid rgba(16,185,129,0.5); color:#34d399; font-size:10px; font-weight:800; padding:1px 6px; border-radius:4px;">🟢 LIVE</span>`;
+        modeBadge = `<span class="sem-pill sem-pill-sm sem-live">LIVE</span>`;
     } else if (tt === "PAPER") {
-        modeBadge = `<span style="background:rgba(168,85,247,0.18); border:1px solid rgba(168,85,247,0.5); color:#c084fc; font-size:10px; font-weight:800; padding:1px 6px; border-radius:4px;">🟣 PAPER</span>`;
+        modeBadge = `<span class="sem-pill sem-pill-sm sem-paper">PAPER</span>`;
+    } else {
+        modeBadge = `<span class="sem-pill sem-pill-sm sem-system">SYSTEM</span>`;
     }
 
     // 3. Strategy Name Badge
@@ -14109,7 +14162,7 @@ function _parseAuditLogBadges(l) {
     }
     let stratBadge = "";
     if (stratName && stratName !== "-") {
-        stratBadge = `<span style="background:rgba(147,197,253,0.15); border:1px solid rgba(147,197,253,0.35); color:#93c5fd; font-size:10px; font-weight:800; padding:1px 6px; border-radius:4px;">⚡ ${stratName}</span>`;
+        stratBadge = `<span class="sem-pill sem-pill-sm sem-info" style="text-transform:none;">⚡ ${stratName}</span>`;
     }
 
     // 4. Underlying Asset Badge
@@ -14125,7 +14178,9 @@ function _parseAuditLogBadges(l) {
     }
     let undBadge = "";
     if (und && und !== "-") {
-        undBadge = `<span style="background:rgba(56,189,248,0.12); border:1px solid rgba(56,189,248,0.3); color:#38bdf8; font-size:10px; font-weight:800; padding:1px 5px; border-radius:4px;">${canonicalUnderlying(und)}</span>`;
+        const undCanLog = canonicalUnderlying(und);
+        const undSemLog = getUnderlyingSemanticColors(undCanLog);
+        undBadge = `<span class="sem-pill sem-pill-sm" style="color:${undSemLog.fg}; background:${undSemLog.bg}; border:1px solid ${undSemLog.bd};">${undCanLog}</span>`;
     }
 
     // 5. Leg Role: Main vs Hedge
@@ -14154,9 +14209,9 @@ function _parseAuditLogBadges(l) {
     }
     let roleBadge = "";
     if (role === "HEDGE") {
-        roleBadge = `<span style="background:rgba(245,158,11,0.18); border:1px solid rgba(245,158,11,0.5); color:#fbbf24; font-size:10px; font-weight:800; padding:1px 6px; border-radius:4px;">🛡️ HEDGE</span>`;
+        roleBadge = `<span class="sem-pill sem-pill-sm sem-hedge">HEDGE</span>`;
     } else if (role === "MAIN") {
-        roleBadge = `<span style="background:rgba(139,92,246,0.18); border:1px solid rgba(139,92,246,0.5); color:#a78bfa; font-size:10px; font-weight:800; padding:1px 6px; border-radius:4px;">⚡ MAIN</span>`;
+        roleBadge = `<span class="sem-pill sem-pill-sm sem-main">MAIN</span>`;
     }
 
     // 6. Transaction Side: BUY vs SELL
@@ -14178,9 +14233,9 @@ function _parseAuditLogBadges(l) {
     }
     let sideBadge = "";
     if (side === "BUY") {
-        sideBadge = `<span style="background:rgba(34,197,94,0.18); border:1px solid rgba(34,197,94,0.5); color:#4ade80; font-size:10px; font-weight:900; padding:1px 6px; border-radius:4px;">BUY</span>`;
+        sideBadge = `<span class="sem-pill sem-pill-sm sem-buy">BUY</span>`;
     } else if (side === "SELL") {
-        sideBadge = `<span style="background:rgba(249,115,22,0.18); border:1px solid rgba(249,115,22,0.5); color:#fb923c; font-size:10px; font-weight:900; padding:1px 6px; border-radius:4px;">SELL</span>`;
+        sideBadge = `<span class="sem-pill sem-pill-sm sem-sell">SELL</span>`;
     }
 
     // 7. Option Type: CE vs PE
@@ -14196,9 +14251,9 @@ function _parseAuditLogBadges(l) {
     }
     let optBadge = "";
     if (opt === "CE") {
-        optBadge = `<span style="background:rgba(2,132,199,0.18); border:1px solid rgba(2,132,199,0.5); color:#38bdf8; font-size:10px; font-weight:900; padding:1px 6px; border-radius:4px;">📈 CE</span>`;
+        optBadge = `<span class="sem-pill sem-pill-sm sem-ce">CE</span>`;
     } else if (opt === "PE") {
-        optBadge = `<span style="background:rgba(168,85,247,0.18); border:1px solid rgba(168,85,247,0.5); color:#c084fc; font-size:10px; font-weight:900; padding:1px 6px; border-radius:4px;">📉 PE</span>`;
+        optBadge = `<span class="sem-pill sem-pill-sm sem-pe">PE</span>`;
     }
 
     // 8. Trigger / Action: ENTRY vs REENTRY vs TARGET vs STOPLOSS vs EXIT
@@ -14220,15 +14275,15 @@ function _parseAuditLogBadges(l) {
 
     let trigBadge = "";
     if (trig === "ENTRY") {
-        trigBadge = `<span style="background:rgba(14,165,233,0.18); border:1px solid rgba(14,165,233,0.5); color:#38bdf8; font-size:10px; font-weight:900; padding:1px 6px; border-radius:4px;">📥 ENTRY</span>`;
+        trigBadge = `<span class="sem-pill sem-pill-sm sem-entry">ENTRY</span>`;
     } else if (trig === "REENTRY") {
-        trigBadge = `<span style="background:rgba(6,182,212,0.22); border:1px solid rgba(6,182,212,0.55); color:#06b6d4; font-size:10px; font-weight:900; padding:1px 6px; border-radius:4px;">🔄 RE-ENTRY</span>`;
+        trigBadge = `<span class="sem-pill sem-pill-sm sem-reentry">REENTRY</span>`;
     } else if (trig === "TARGET") {
-        trigBadge = `<span style="background:rgba(16,185,129,0.22); border:1px solid rgba(16,185,129,0.55); color:#10b981; font-size:10px; font-weight:900; padding:1px 6px; border-radius:4px;">🎯 TARGET</span>`;
+        trigBadge = `<span class="sem-pill sem-pill-sm sem-target">TARGET</span>`;
     } else if (trig === "STOPLOSS") {
-        trigBadge = `<span style="background:rgba(244,63,94,0.22); border:1px solid rgba(244,63,94,0.55); color:#f43f5e; font-size:10px; font-weight:900; padding:1px 6px; border-radius:4px;">🛑 STOPLOSS</span>`;
+        trigBadge = `<span class="sem-pill sem-pill-sm sem-stoploss">STOPLOSS</span>`;
     } else if (trig === "EXIT") {
-        trigBadge = `<span style="background:rgba(244,63,94,0.18); border:1px solid rgba(244,63,94,0.45); color:#fb7185; font-size:10px; font-weight:900; padding:1px 6px; border-radius:4px;">⏹️ EXIT</span>`;
+        trigBadge = `<span class="sem-pill sem-pill-sm sem-exit">EXIT</span>`;
     }
 
     return {
@@ -14363,17 +14418,17 @@ function _buildAuditLogsHtml(logsList) {
             let detailsHtml = "";
             if (hasDet) {
                 const chips = [];
-                if (det.order_id) chips.push(`<span style="color:#94a3b8;">Order: <b style="color:#f8fafc;">${det.order_id}</b></span>`);
-                if (det.price) chips.push(`<span style="color:#94a3b8;">Price: <b style="color:#38bdf8;">₹${det.price}</b></span>`);
-                if (det.qty) chips.push(`<span style="color:#94a3b8;">Qty: <b style="color:#f8fafc;">${det.qty}</b></span>`);
-                if (det.symbol) chips.push(`<span style="color:#cbd5e1;">Symbol: <b style="color:#cbd5e1;">${det.symbol}</b></span>`);
-                if (det.error_code) chips.push(`<span style="color:#f87171;">Error: <b>${det.error_code}</b></span>`);
-                if (det.reason) chips.push(`<span style="color:#fbbf24;">Reason: <b>${det.reason}</b></span>`);
+                if (det.order_id) chips.push(`<span class="sem-pill sem-pill-sm sem-system" style="text-transform:none;">Order: <b style="color:#f8fafc;">${det.order_id}</b></span>`);
+                if (det.price) chips.push(`<span class="sem-pill sem-pill-sm sem-info" style="text-transform:none;">Price: <b>₹${det.price}</b></span>`);
+                if (det.qty) chips.push(`<span class="sem-pill sem-pill-sm sem-main" style="text-transform:none;">Qty: <b>${det.qty}</b></span>`);
+                if (det.symbol) chips.push(`<span class="sem-pill sem-pill-sm sem-system" style="text-transform:none;">${formatSymbolColorCoded(String(det.symbol))}</span>`);
+                if (det.error_code) chips.push(`<span class="sem-pill sem-pill-sm sem-error" style="text-transform:none;">Error: <b>${det.error_code}</b></span>`);
+                if (det.reason) chips.push(`<span class="sem-pill sem-pill-sm sem-warning" style="text-transform:none;">Reason: <b>${det.reason}</b></span>`);
 
                 if (chips.length > 0) {
                     detailsHtml = `
-                        <div style="margin-top:4px; padding:3px 8px; background:rgba(0,0,0,0.3); border-radius:4px; display:flex; flex-wrap:wrap; gap:8px; font-size:10.5px; border-left:2px solid ${parsed.color};">
-                            ${chips.join("<span style='color:rgba(255,255,255,0.15);'>|</span>")}
+                        <div style="margin-top:4px; padding:4px 8px; background:rgba(0,0,0,0.28); border-radius:5px; display:flex; flex-wrap:wrap; gap:6px; font-size:10.5px; border-left:2.5px solid ${parsed.color};">
+                            ${chips.join("")}
                         </div>
                     `;
                 }
@@ -15515,12 +15570,12 @@ function renderBasketOrdersTable() {
         const rowBg = isBuy ? "background:rgba(16,185,129,0.035);" : "background:rgba(239,68,68,0.035);";
 
         const actionStyle = isBuy
-            ? "background:linear-gradient(135deg, #059669, #10b981) !important; color:#ffffff !important; border:1px solid #34d399 !important; box-shadow:0 0 10px rgba(16,185,129,0.5) !important;"
-            : "background:linear-gradient(135deg, #dc2626, #ef4444) !important; color:#ffffff !important; border:1px solid #f87171 !important; box-shadow:0 0 10px rgba(239,68,68,0.5) !important;";
+            ? "background:rgba(34, 197, 94, 0.16) !important; color:#4ade80 !important; border:1px solid rgba(34, 197, 94, 0.42) !important; box-shadow:none !important;"
+            : "background:rgba(244, 63, 94, 0.16) !important; color:#fb7185 !important; border:1px solid rgba(244, 63, 94, 0.42) !important; box-shadow:none !important;";
 
         const typeStyle = isCe
-            ? "background:rgba(16,185,129,0.2) !important; color:#34d399 !important; border:1px solid #10b981 !important; box-shadow:0 0 8px rgba(16,185,129,0.3) !important;"
-            : "background:rgba(244,63,94,0.2) !important; color:#fb7185 !important; border:1px solid #f43f5e !important; box-shadow:0 0 8px rgba(244,63,94,0.3) !important;";
+            ? "background:rgba(56, 189, 248, 0.16) !important; color:#38bdf8 !important; border:1px solid rgba(56, 189, 248, 0.42) !important; box-shadow:none !important;"
+            : "background:rgba(192, 132, 252, 0.16) !important; color:#c084fc !important; border:1px solid rgba(192, 132, 252, 0.42) !important; box-shadow:none !important;";
 
         rowsHtml += `
             <tr data-order-id="${o.id}" data-idx="${idx}" style="border-bottom:1px solid rgba(255,255,255,0.06); ${rowBorderLeft} ${rowBg}">
@@ -19982,10 +20037,12 @@ function renderExecutionBenchmarkData(bmk) {
     orders.slice().reverse().forEach(o => {
         const sPts = Number(o.slippage_pts || 0);
         const sInr = Number(o.slippage_inr || 0);
-        const sColor = sPts >= 0 ? '#10b981' : '#f43f5e';
+        const sColor = sPts >= 0 ? '#34d399' : '#fb7185';
         const isFilled = o.status === "FILLED";
-        const stColor = isFilled ? '#10b981' : '#f43f5e';
-        const sideColor = String(o.side).toUpperCase() === 'BUY' ? '#38bdf8' : '#fb923c';
+        const stSem = isFilled ? 'sem-success' : 'sem-error';
+        const sideSem = String(o.side).toUpperCase() === 'BUY' ? 'sem-buy' : 'sem-sell';
+        const actU = String(o.action || 'ENTRY').toUpperCase();
+        const actSem = actU.includes('RE') ? 'sem-reentry' : (actU.includes('TARGET') ? 'sem-target' : (actU.includes('SL') || actU.includes('STOP') ? 'sem-stoploss' : (actU.includes('EXIT') ? 'sem-exit' : 'sem-entry')));
 
         const sigTime = o.signal_time || o.dispatch_time || '-';
         const bSentTime = o.broker_sent_time || o.dispatch_time || '-';
@@ -20004,14 +20061,14 @@ function renderExecutionBenchmarkData(bmk) {
                 <td style="padding:6px 4px; color:#cbd5e1; white-space:nowrap;">${bSentTime} <span style="color:${_msColor(bSendMsVal)}; font-weight:700;">(${bSendMsVal.toFixed(0)} ms)</span></td>
                 <td style="padding:6px 4px; color:#cbd5e1; white-space:nowrap;">${exFillTime} ${exFillBracket}</td>
                 <td style="padding:6px 4px; font-weight:700; color:#f8fafc;">${formatSymbolColorCoded(o.symbol)}</td>
-                <td style="padding:6px 4px;"><span style="color:${sideColor}; font-weight:800;">${o.side}</span></td>
-                <td style="padding:6px 4px; color:#cbd5e1;">${o.action || 'ENTRY'}</td>
+                <td style="padding:6px 4px;"><span class="sem-pill sem-pill-sm ${sideSem}">${o.side}</span></td>
+                <td style="padding:6px 4px;"><span class="sem-pill sem-pill-sm ${actSem}">${o.action || 'ENTRY'}</span></td>
                 <td style="padding:6px 4px; text-align:right; color:#94a3b8;">₹${Number(o.paper_price || 0).toFixed(2)}</td>
                 <td style="padding:6px 4px; text-align:right; font-weight:700; color:#f8fafc;">₹${Number(o.broker_price || 0).toFixed(2)}</td>
                 <td style="padding:6px 4px; text-align:right; color:${_msColor(Number(o.broker_latency_ms || 0))}; font-weight:700;">${Number(o.broker_latency_ms || 0).toFixed(0)} ms</td>
                 <td style="padding:6px 4px; text-align:right; color:${sColor}; font-weight:700;">${sPts >= 0 ? '+' : ''}${sPts.toFixed(2)}</td>
                 <td style="padding:6px 4px; text-align:right; color:${sColor}; font-weight:700;">₹${sInr >= 0 ? '+' : ''}${sInr.toFixed(2)}</td>
-                <td style="padding:6px 4px; text-align:center;"><span style="color:${stColor}; font-weight:800;">${o.status || 'FILLED'}</span></td>
+                <td style="padding:6px 4px; text-align:center;"><span class="sem-pill sem-pill-sm ${stSem}">${o.status || 'FILLED'}</span></td>
             </tr>
         `;
     });

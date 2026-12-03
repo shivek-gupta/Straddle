@@ -24,7 +24,7 @@
     <link
         href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800;900&family=JetBrains+Mono:wght@400;500;600;700;800&display=swap"
         rel="stylesheet">
-    <link rel="stylesheet" href="/static/css/straddle.css?v=20261117_timings_and_toggles_v3">
+    <link rel="stylesheet" href="/static/css/straddle.css?v=20261203_semantic_dark_v1">
     <style>
         .live-tick-pulse {
             display: inline-block;
@@ -374,7 +374,8 @@
                             <span>🔊</span>
                             <span style="font-weight:700; color:#f8fafc; font-size:12px;">Sound & Audio</span>
                         </div>
-                        <button type="button" id="topbarSoundBtn" onclick="event.stopPropagation(); toggleStraddleSound(event);"
+                        <button type="button" id="topbarSoundBtn"
+                            onclick="event.stopPropagation(); toggleStraddleSound(event);"
                             style="background:rgba(14,165,233,0.15); border:1px solid #0284c7; color:#38bdf8; border-radius:4px; padding:2px 7px; font-size:10px; font-weight:800; cursor:pointer; font-family:var(--font-mono);">
                             <span>🔊</span> <span>Sound: ON</span>
                         </button>
@@ -384,13 +385,15 @@
                         onclick="openTelegramSettingsModal(); closeTopbarSettingsDropdown();"
                         style="display:flex; align-items:center; justify-content:space-between; padding:10px 14px; border-bottom:1px solid rgba(255,255,255,0.06); cursor:pointer; transition:background 0.15s ease;"
                         onmouseenter="this.style.background='#161822'"
-                        onmouseleave="this.style.background='transparent'" title="Configure Telegram Error & Event Notifications">
+                        onmouseleave="this.style.background='transparent'"
+                        title="Configure Telegram Error & Event Notifications">
                         <div style="display:flex; align-items:center; gap:8px;">
                             <span>📲</span>
                             <span style="font-weight:700; color:#f8fafc; font-size:12px;">Telegram Alerts</span>
                         </div>
                         <span id="settingsTelegramBadge"
-                            style="background:rgba(16,185,129,0.15); color:#10b981; border:1px solid #059669; border-radius:4px; padding:1px 6px; font-size:10px; font-weight:800;">ERRORS ON</span>
+                            style="background:rgba(16,185,129,0.15); color:#10b981; border:1px solid #059669; border-radius:4px; padding:1px 6px; font-size:10px; font-weight:800;">ERRORS
+                            ON</span>
                     </div>
                     <!-- Install Chrome App (PWA) -->
                     <div id="settingsMenuInstallPwaRow"
@@ -662,7 +665,7 @@
                         <option value="SILVER">Silver (MCX)</option>
                         <option value="SILVERM">Silver Mini (MCX)</option>
                         <option value="CRUDEOIL">Crude Oil (MCX)</option>
-                            <option value="CRUDEOIL_NSE">Crude Oil (NSE)</option>
+                        <option value="CRUDEOIL_NSE">Crude Oil (NSE)</option>
                         <option value="CRUDEOILM">Crude Oil Mini (MCX)</option>
                         <option value="NATURALGAS">Natural Gas (MCX)</option>
                         <option value="NATGASMINI">Natural Gas Mini (MCX)</option>
@@ -3686,7 +3689,7 @@
                             </optgroup>
                             <optgroup label="MCX Commodities">
                                 <option value="CRUDEOIL">Crude Oil (MCX)</option>
-                            <option value="CRUDEOIL_NSE">Crude Oil (NSE)</option>
+                                <option value="CRUDEOIL_NSE">Crude Oil (NSE)</option>
                                 <option value="CRUDEOILM">Crude Oil Mini (MCX)</option>
                                 <option value="NATURALGAS">Natural Gas (MCX)</option>
                                 <option value="NATGASMINI">Natural Gas Mini (MCX)</option>
@@ -4145,7 +4148,7 @@
                                     <option value="SENSEX">SENSEX</option>
                                     <option value="BANKEX">BANKEX</option>
                                     <option value="CRUDEOIL">Crude Oil (MCX)</option>
-                            <option value="CRUDEOIL_NSE">Crude Oil (NSE)</option>
+                                    <option value="CRUDEOIL_NSE">Crude Oil (NSE)</option>
                                     <option value="NATURALGAS">Natural Gas (MCX)</option>
                                     <option value="GOLD">Gold (MCX)</option>
                                     <option value="SILVER">Silver (MCX)</option>
@@ -4930,91 +4933,130 @@
                 <button type="button" class="straddle-modal-close" onclick="closeTelegramSettingsModal()">✕</button>
             </div>
             <div class="straddle-modal-body" style="max-height:74vh; overflow-y:auto;">
-                <div style="display:flex; align-items:center; justify-content:space-between; background:#0c111d; border:1px solid #1e293b; border-radius:8px; padding:12px 14px; margin-bottom:14px;">
+                <div
+                    style="display:flex; align-items:center; justify-content:space-between; background:#0c111d; border:1px solid #1e293b; border-radius:8px; padding:12px 14px; margin-bottom:14px;">
                     <div>
                         <div style="font-size:13px; font-weight:800; color:#f8fafc;">Master Telegram Alerts</div>
-                        <div style="font-size:11px; color:#94a3b8;">Enable or pause all Telegram notifications globally</div>
+                        <div style="font-size:11px; color:#94a3b8;">Enable or pause all Telegram notifications globally
+                        </div>
                     </div>
                     <label style="display:inline-flex; align-items:center; gap:8px; cursor:pointer;">
-                        <input type="checkbox" id="tgCfgEnabled" checked style="width:18px; height:18px; accent-color:#10b981;">
+                        <input type="checkbox" id="tgCfgEnabled" checked
+                            style="width:18px; height:18px; accent-color:#10b981;">
                         <span style="font-size:11.5px; font-weight:800; color:#10b981;">ACTIVE</span>
                     </label>
                 </div>
 
-                <div style="font-size:11px; font-weight:800; color:#38bdf8; text-transform:uppercase; letter-spacing:0.6px; margin-bottom:8px;">
+                <div
+                    style="font-size:11px; font-weight:800; color:#38bdf8; text-transform:uppercase; letter-spacing:0.6px; margin-bottom:8px;">
                     Notification Categories
                 </div>
                 <div style="display:flex; flex-direction:column; gap:8px; margin-bottom:16px;">
-                    <label style="display:flex; align-items:center; justify-content:space-between; padding:10px 12px; background:#0b0f19; border:1px solid #1e293b; border-radius:8px; cursor:pointer;">
+                    <label
+                        style="display:flex; align-items:center; justify-content:space-between; padding:10px 12px; background:#0b0f19; border:1px solid #1e293b; border-radius:8px; cursor:pointer;">
                         <div>
-                            <div style="font-size:12px; font-weight:700; color:#f87171;">🚨 Errors & Order Rejections</div>
-                            <div style="font-size:10.5px; color:#94a3b8;">Order failures, API errors, margin rejections, auth failures</div>
+                            <div style="font-size:12px; font-weight:700; color:#f87171;">🚨 Errors & Order Rejections
+                            </div>
+                            <div style="font-size:10.5px; color:#94a3b8;">Order failures, API errors, margin rejections,
+                                auth failures</div>
                         </div>
-                        <input type="checkbox" id="tgCat_errors" checked style="width:17px; height:17px; accent-color:#ef4444;">
+                        <input type="checkbox" id="tgCat_errors" checked
+                            style="width:17px; height:17px; accent-color:#ef4444;">
                     </label>
-                    <label style="display:flex; align-items:center; justify-content:space-between; padding:10px 12px; background:#0b0f19; border:1px solid #1e293b; border-radius:8px; cursor:pointer;">
+                    <label
+                        style="display:flex; align-items:center; justify-content:space-between; padding:10px 12px; background:#0b0f19; border:1px solid #1e293b; border-radius:8px; cursor:pointer;">
                         <div>
-                            <div style="font-size:12px; font-weight:700; color:#fbbf24;">⚠️ Unexpected SL/Target Cancellations</div>
-                            <div style="font-size:10.5px; color:#94a3b8;">Broker-side cancellation of resting SL or Target orders</div>
+                            <div style="font-size:12px; font-weight:700; color:#fbbf24;">⚠️ Unexpected SL/Target
+                                Cancellations</div>
+                            <div style="font-size:10.5px; color:#94a3b8;">Broker-side cancellation of resting SL or
+                                Target orders</div>
                         </div>
-                        <input type="checkbox" id="tgCat_unexpected_cancellations" checked style="width:17px; height:17px; accent-color:#f59e0b;">
+                        <input type="checkbox" id="tgCat_unexpected_cancellations" checked
+                            style="width:17px; height:17px; accent-color:#f59e0b;">
                     </label>
-                    <label style="display:flex; align-items:center; justify-content:space-between; padding:10px 12px; background:#0b0f19; border:1px solid #1e293b; border-radius:8px; cursor:pointer;">
+                    <label
+                        style="display:flex; align-items:center; justify-content:space-between; padding:10px 12px; background:#0b0f19; border:1px solid #1e293b; border-radius:8px; cursor:pointer;">
                         <div>
-                            <div style="font-size:12px; font-weight:700; color:#fb923c;">🛡️ Margin Safety & Auto-Exit</div>
-                            <div style="font-size:10.5px; color:#94a3b8;">Margin shortfall countdown & fail-safe square-off alerts</div>
+                            <div style="font-size:12px; font-weight:700; color:#fb923c;">🛡️ Margin Safety & Auto-Exit
+                            </div>
+                            <div style="font-size:10.5px; color:#94a3b8;">Margin shortfall countdown & fail-safe
+                                square-off alerts</div>
                         </div>
-                        <input type="checkbox" id="tgCat_margin_safety" checked style="width:17px; height:17px; accent-color:#f97316;">
+                        <input type="checkbox" id="tgCat_margin_safety" checked
+                            style="width:17px; height:17px; accent-color:#f97316;">
                     </label>
-                    <label style="display:flex; align-items:center; justify-content:space-between; padding:10px 12px; background:#0b0f19; border:1px solid #1e293b; border-radius:8px; cursor:pointer;">
+                    <label
+                        style="display:flex; align-items:center; justify-content:space-between; padding:10px 12px; background:#0b0f19; border:1px solid #1e293b; border-radius:8px; cursor:pointer;">
                         <div>
                             <div style="font-size:12px; font-weight:700; color:#cbd5e1;">🎯 SL / Target / TSL Hits</div>
-                            <div style="font-size:10.5px; color:#94a3b8;">Notify when a leg hits Target, Stoploss, or Trailing SL</div>
+                            <div style="font-size:10.5px; color:#94a3b8;">Notify when a leg hits Target, Stoploss, or
+                                Trailing SL</div>
                         </div>
-                        <input type="checkbox" id="tgCat_sl_target_hits" style="width:17px; height:17px; accent-color:#38bdf8;">
+                        <input type="checkbox" id="tgCat_sl_target_hits"
+                            style="width:17px; height:17px; accent-color:#38bdf8;">
                     </label>
-                    <label style="display:flex; align-items:center; justify-content:space-between; padding:10px 12px; background:#0b0f19; border:1px solid #1e293b; border-radius:8px; cursor:pointer;">
+                    <label
+                        style="display:flex; align-items:center; justify-content:space-between; padding:10px 12px; background:#0b0f19; border:1px solid #1e293b; border-radius:8px; cursor:pointer;">
                         <div>
-                            <div style="font-size:12px; font-weight:700; color:#cbd5e1;">✅ Successful Order Fills & Parity</div>
-                            <div style="font-size:10.5px; color:#94a3b8;">Order entry/exit confirmations and benchmark parity locks</div>
+                            <div style="font-size:12px; font-weight:700; color:#cbd5e1;">✅ Successful Order Fills &
+                                Parity</div>
+                            <div style="font-size:10.5px; color:#94a3b8;">Order entry/exit confirmations and benchmark
+                                parity locks</div>
                         </div>
-                        <input type="checkbox" id="tgCat_order_fills" style="width:17px; height:17px; accent-color:#10b981;">
+                        <input type="checkbox" id="tgCat_order_fills"
+                            style="width:17px; height:17px; accent-color:#10b981;">
                     </label>
-                    <label style="display:flex; align-items:center; justify-content:space-between; padding:10px 12px; background:#0b0f19; border:1px solid #1e293b; border-radius:8px; cursor:pointer;">
+                    <label
+                        style="display:flex; align-items:center; justify-content:space-between; padding:10px 12px; background:#0b0f19; border:1px solid #1e293b; border-radius:8px; cursor:pointer;">
                         <div>
-                            <div style="font-size:12px; font-weight:700; color:#cbd5e1;">🔑 Login / Logout / Token Events</div>
-                            <div style="font-size:10.5px; color:#94a3b8;">Daily auto-login success & session refresh alerts</div>
+                            <div style="font-size:12px; font-weight:700; color:#cbd5e1;">🔑 Login / Logout / Token
+                                Events</div>
+                            <div style="font-size:10.5px; color:#94a3b8;">Daily auto-login success & session refresh
+                                alerts</div>
                         </div>
-                        <input type="checkbox" id="tgCat_auth_events" style="width:17px; height:17px; accent-color:#8b5cf6;">
+                        <input type="checkbox" id="tgCat_auth_events"
+                            style="width:17px; height:17px; accent-color:#8b5cf6;">
                     </label>
-                    <label style="display:flex; align-items:center; justify-content:space-between; padding:10px 12px; background:#0b0f19; border:1px solid #1e293b; border-radius:8px; cursor:pointer;">
+                    <label
+                        style="display:flex; align-items:center; justify-content:space-between; padding:10px 12px; background:#0b0f19; border:1px solid #1e293b; border-radius:8px; cursor:pointer;">
                         <div>
-                            <div style="font-size:12px; font-weight:700; color:#cbd5e1;">⚡ System Start / Stop / EOD Summaries</div>
-                            <div style="font-size:10.5px; color:#94a3b8;">Strategy start/stop status & end-of-day P&L reports</div>
+                            <div style="font-size:12px; font-weight:700; color:#cbd5e1;">⚡ System Start / Stop / EOD
+                                Summaries</div>
+                            <div style="font-size:10.5px; color:#94a3b8;">Strategy start/stop status & end-of-day P&L
+                                reports</div>
                         </div>
-                        <input type="checkbox" id="tgCat_system_events" style="width:17px; height:17px; accent-color:#38bdf8;">
+                        <input type="checkbox" id="tgCat_system_events"
+                            style="width:17px; height:17px; accent-color:#38bdf8;">
                     </label>
                 </div>
 
-                <div style="font-size:11px; font-weight:800; color:#94a3b8; text-transform:uppercase; letter-spacing:0.6px; margin-bottom:8px;">
+                <div
+                    style="font-size:11px; font-weight:800; color:#94a3b8; text-transform:uppercase; letter-spacing:0.6px; margin-bottom:8px;">
                     Bot Credentials Override (Optional — uses server default if blank)
                 </div>
                 <div style="display:grid; grid-template-columns:1fr 1fr; gap:10px;">
                     <div>
                         <label style="font-size:11px; font-weight:700; color:#cbd5e1;">Bot Token</label>
-                        <input type="password" id="tgCfgBotToken" class="straddle-form-input" placeholder="Leave blank for default">
+                        <input type="password" id="tgCfgBotToken" class="straddle-form-input"
+                            placeholder="Leave blank for default">
                     </div>
                     <div>
                         <label style="font-size:11px; font-weight:700; color:#cbd5e1;">Chat ID</label>
-                        <input type="text" id="tgCfgChatId" class="straddle-form-input" placeholder="Leave blank for default">
+                        <input type="text" id="tgCfgChatId" class="straddle-form-input"
+                            placeholder="Leave blank for default">
                     </div>
                 </div>
-                <div id="tgTestResultBox" style="display:none; margin-top:12px; padding:9px 12px; border-radius:6px; font-size:11.5px; font-weight:600;"></div>
+                <div id="tgTestResultBox"
+                    style="display:none; margin-top:12px; padding:9px 12px; border-radius:6px; font-size:11.5px; font-weight:600;">
+                </div>
             </div>
             <div class="straddle-modal-footer">
-                <button type="button" class="straddle-btn btn-outline" onclick="closeTelegramSettingsModal()">Close</button>
-                <button type="button" class="straddle-btn btn-warning" onclick="testTelegramAlert()">📨 Send Test Alert</button>
-                <button type="button" class="straddle-btn btn-primary" onclick="saveTelegramSettings()">💾 Save Settings</button>
+                <button type="button" class="straddle-btn btn-outline"
+                    onclick="closeTelegramSettingsModal()">Close</button>
+                <button type="button" class="straddle-btn btn-warning" onclick="testTelegramAlert()">📨 Send Test
+                    Alert</button>
+                <button type="button" class="straddle-btn btn-primary" onclick="saveTelegramSettings()">💾 Save
+                    Settings</button>
             </div>
         </div>
     </div>
@@ -5322,7 +5364,7 @@
                             </optgroup>
                             <optgroup label="Commodity F&O (MCX)">
                                 <option value="CRUDEOIL">Crude Oil (MCX)</option>
-                            <option value="CRUDEOIL_NSE">Crude Oil (NSE)</option>
+                                <option value="CRUDEOIL_NSE">Crude Oil (NSE)</option>
                                 <option value="CRUDEOILM">Crude Oil Mini (MCX)</option>
                                 <option value="SILVER">Silver (MCX)</option>
                                 <option value="SILVERM">Silver Mini (MCX)</option>
@@ -6322,7 +6364,7 @@
 
     <!-- STRADDLE PLATFORM JAVASCRIPT BUNDLE -->
     <script src="/static/js/straddle_sound.js?v=20261122_instant_v1"></script>
-    <script src="/static/js/straddle_engine_ui.js?v=20261202_oc_basket_fix"></script>
+    <script src="/static/js/straddle_engine_ui.js?v=20261203_semantic_dark_v1"></script>
 
     <!-- STANDALONE SYSTEM & KOTAK CONTROLLER -->
     <script>
@@ -7000,7 +7042,8 @@
             <div style="max-height:58vh; overflow-y:auto; overflow-x:auto; padding:12px 20px;">
                 <table style="width:100%; border-collapse:collapse; font-size:11.5px; font-family:var(--font-mono);">
                     <thead>
-                        <tr style="border-bottom:1px solid #1e293b; color:#64748b; font-size:10px; text-transform:uppercase;">
+                        <tr
+                            style="border-bottom:1px solid #1e293b; color:#64748b; font-size:10px; text-transform:uppercase;">
                             <th style="padding:8px 4px; text-align:left; white-space:nowrap;">Signal Sent</th>
                             <th style="padding:8px 4px; text-align:left; white-space:nowrap;">Broker Sent</th>
                             <th style="padding:8px 4px; text-align:left; white-space:nowrap;">Exchange Filled</th>
@@ -7017,7 +7060,8 @@
                     </thead>
                     <tbody id="bmkOrdersTbody">
                         <tr>
-                            <td colspan="12" style="text-align:center; padding:28px; color:#64748b;">Loading execution benchmark data...</td>
+                            <td colspan="12" style="text-align:center; padding:28px; color:#64748b;">Loading execution
+                                benchmark data...</td>
                         </tr>
                     </tbody>
                 </table>

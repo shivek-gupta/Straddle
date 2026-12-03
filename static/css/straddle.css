@@ -354,53 +354,55 @@ body {
 }
 
 .straddle-running-badge {
-    background: #089981;
-    color: #ffffff;
+    background: rgba(16, 185, 129, 0.14);
+    color: #34d399;
+    border: 1px solid rgba(16, 185, 129, 0.35);
     font-size: 11px;
-    font-weight: 700;
+    font-weight: 800;
     padding: 4px 10px;
-    border-radius: 4px;
+    border-radius: 5px;
     display: inline-flex;
     align-items: center;
     gap: 5px;
-    letter-spacing: 0.02em;
+    letter-spacing: 0.03em;
     transition: all 0.2s ease;
 }
 
 .straddle-running-badge.badge-running {
-    background: #089981 !important;
-    color: #ffffff !important;
-    box-shadow: 0 0 8px rgba(8, 153, 129, 0.4);
+    background: rgba(34, 197, 94, 0.15) !important;
+    color: #4ade80 !important;
+    border: 1px solid rgba(34, 197, 94, 0.38) !important;
+    box-shadow: 0 0 10px rgba(34, 197, 94, 0.15);
 }
 
 .straddle-running-badge.badge-off {
-    background: #334155 !important;
+    background: rgba(148, 163, 184, 0.11) !important;
     color: #94a3b8 !important;
-    border: 1px solid rgba(255, 255, 255, 0.08);
+    border: 1px solid rgba(148, 163, 184, 0.24) !important;
 }
 
 .straddle-running-badge.badge-terminated {
-    background: rgba(244, 63, 94, 0.18) !important;
-    border: 1px solid rgba(244, 63, 94, 0.5) !important;
-    color: #f43f5e !important;
+    background: rgba(244, 63, 94, 0.15) !important;
+    border: 1px solid rgba(244, 63, 94, 0.38) !important;
+    color: #fb7185 !important;
 }
 
 .straddle-running-badge.badge-stopped {
-    background: rgba(245, 158, 11, 0.18) !important;
-    border: 1px solid rgba(245, 158, 11, 0.5) !important;
-    color: #f59e0b !important;
+    background: rgba(245, 158, 11, 0.14) !important;
+    border: 1px solid rgba(245, 158, 11, 0.36) !important;
+    color: #fbbf24 !important;
 }
 
 .straddle-running-badge.badge-ready {
-    background: rgba(56, 189, 248, 0.18) !important;
-    border: 1px solid rgba(56, 189, 248, 0.5) !important;
+    background: rgba(56, 189, 248, 0.14) !important;
+    border: 1px solid rgba(56, 189, 248, 0.36) !important;
     color: #38bdf8 !important;
 }
 
 .straddle-running-badge.badge-failed {
-    background: rgba(239, 68, 68, 0.18) !important;
-    border: 1px solid rgba(239, 68, 68, 0.5) !important;
-    color: #ef4444 !important;
+    background: rgba(244, 63, 94, 0.16) !important;
+    border: 1px solid rgba(244, 63, 94, 0.42) !important;
+    color: #fb7185 !important;
 }
 
 .straddle-mode-badge {
@@ -517,61 +519,67 @@ body {
 }
 
 .status-badge-open {
-    background: #0284c7;
-    color: #ffffff;
-    box-shadow: 0 0 10px rgba(2, 132, 199, 0.35);
+    background: rgba(16, 185, 129, 0.14);
+    color: #34d399;
+    border: 1px solid rgba(16, 185, 129, 0.34);
+    box-shadow: none;
 }
 
 .status-badge-closed {
-    background: #161822;
+    background: rgba(148, 163, 184, 0.11);
     color: #cbd5e1;
-    border: 1px solid #252836;
+    border: 1px solid rgba(148, 163, 184, 0.24);
 }
 
 .status-badge-reentry {
-    background: #b45309;
-    color: #fef08a;
+    background: rgba(45, 212, 191, 0.14);
+    color: #2dd4bf;
+    border: 1px solid rgba(45, 212, 191, 0.34);
     font-size: 9px;
     font-weight: 800;
     padding: 1.5px 6px;
-    border-radius: 3px;
+    border-radius: 4px;
     letter-spacing: 0.04em;
     text-transform: uppercase;
     display: inline-block;
 }
 
 .status-open {
-    background: #0284c7;
-    color: #ffffff;
-    box-shadow: 0 0 8px rgba(2, 132, 199, 0.3);
+    background: rgba(16, 185, 129, 0.14);
+    color: #34d399;
+    border: 1px solid rgba(16, 185, 129, 0.34);
+    box-shadow: none;
 }
 
 .status-complete {
-    background: #161822;
+    background: rgba(148, 163, 184, 0.11);
     color: #cbd5e1;
-    border: 1px solid #252836;
+    border: 1px solid rgba(148, 163, 184, 0.24);
 }
 
 .status-sl-hit {
-    background: #e11d48;
-    color: #ffffff;
+    background: rgba(244, 63, 94, 0.15);
+    color: #fb7185;
+    border: 1px solid rgba(244, 63, 94, 0.36);
 }
 
 .status-tgt-hit {
-    background: #059669;
-    color: #ffffff;
+    background: rgba(16, 185, 129, 0.15);
+    color: #34d399;
+    border: 1px solid rgba(16, 185, 129, 0.36);
 }
 
 .status-waiting {
-    background: #d97706;
-    color: #ffffff;
+    background: rgba(245, 158, 11, 0.14);
+    color: #fbbf24;
+    border: 1px solid rgba(245, 158, 11, 0.34);
 }
 
 .status-badge-error, .status-error {
-    background: #991b1b !important;
-    color: #ffffff !important;
-    border: 1px solid #ef4444;
-    box-shadow: 0 0 10px rgba(239, 68, 68, 0.4);
+    background: rgba(244, 63, 94, 0.16) !important;
+    color: #fb7185 !important;
+    border: 1px solid rgba(244, 63, 94, 0.42);
+    box-shadow: none;
 }
 
 .straddle-row-error td {
@@ -690,37 +698,37 @@ body {
 }
 
 .side-sell, .side-badge-sell {
-    color: #f87171;
-    border: 1px solid #ef4444;
-    background: rgba(239, 68, 68, 0.1);
-    box-shadow: 0 0 6px rgba(239, 68, 68, 0.15);
+    color: #fb7185;
+    border: 1px solid rgba(244, 63, 94, 0.34);
+    background: rgba(244, 63, 94, 0.14);
+    box-shadow: none;
 }
 
 .side-buy, .side-badge-buy {
-    color: #34d399;
-    border: 1px solid #10b981;
-    background: rgba(16, 185, 129, 0.1);
-    box-shadow: 0 0 6px rgba(16, 185, 129, 0.15);
+    color: #4ade80;
+    border: 1px solid rgba(34, 197, 94, 0.34);
+    background: rgba(34, 197, 94, 0.14);
+    box-shadow: none;
 }
 
 /* Symbol Container with Expressive Left Border Accents */
 .straddle-sym-card {
     padding-left: 9px;
-    border-left: 3.5px solid #06b6d4;
+    border-left: 3.5px solid #38bdf8;
     display: flex;
     flex-direction: column;
 }
 
 .straddle-sym-card.sym-ce {
-    border-left-color: #06b6d4; /* Teal / Cyan for CE */
+    border-left-color: #38bdf8; /* Sky Blue for CE */
 }
 
 .straddle-sym-card.sym-pe {
-    border-left-color: #f97316; /* Coral / Orange for PE */
+    border-left-color: #c084fc; /* Purple for PE */
 }
 
 .straddle-sym-card.sym-buy {
-    border-left-color: #a855f7; /* Purple for Buy Hedge */
+    border-left-color: #4ade80; /* Green for Buy Hedge */
 }
 
 .straddle-sym-title {
@@ -11768,6 +11776,263 @@ input[type="checkbox"]:checked + .tradeable-toggle-switch .toggle-circle {
         padding: 10px 8px !important;
     }
 }
+
+/* ==========================================================================
+   STRADDLE PRO — DARK-MODE SEMANTIC SOFT-TINT THEME SYSTEM
+   Colored foreground text + subtle same-color tinted background & border
+   ========================================================================== */
+:root {
+    --sem-info-fg: #38bdf8;
+    --sem-info-bg: rgba(56, 189, 248, 0.13);
+    --sem-info-bd: rgba(56, 189, 248, 0.30);
+
+    --sem-success-fg: #34d399;
+    --sem-success-bg: rgba(16, 185, 129, 0.14);
+    --sem-success-bd: rgba(16, 185, 129, 0.32);
+
+    --sem-live-fg: #4ade80;
+    --sem-live-bg: rgba(34, 197, 94, 0.14);
+    --sem-live-bd: rgba(34, 197, 94, 0.32);
+
+    --sem-paper-fg: #a78bfa;
+    --sem-paper-bg: rgba(139, 92, 246, 0.15);
+    --sem-paper-bd: rgba(139, 92, 246, 0.32);
+
+    --sem-main-fg: #818cf8;
+    --sem-main-bg: rgba(99, 102, 241, 0.15);
+    --sem-main-bd: rgba(99, 102, 241, 0.32);
+
+    --sem-hedge-fg: #fbbf24;
+    --sem-hedge-bg: rgba(245, 158, 11, 0.14);
+    --sem-hedge-bd: rgba(245, 158, 11, 0.32);
+
+    --sem-buy-fg: #4ade80;
+    --sem-buy-bg: rgba(34, 197, 94, 0.14);
+    --sem-buy-bd: rgba(34, 197, 94, 0.32);
+
+    --sem-sell-fg: #fb7185;
+    --sem-sell-bg: rgba(244, 63, 94, 0.14);
+    --sem-sell-bd: rgba(244, 63, 94, 0.32);
+
+    --sem-ce-fg: #38bdf8;
+    --sem-ce-bg: rgba(56, 189, 248, 0.14);
+    --sem-ce-bd: rgba(56, 189, 248, 0.32);
+
+    --sem-pe-fg: #c084fc;
+    --sem-pe-bg: rgba(192, 132, 252, 0.14);
+    --sem-pe-bd: rgba(192, 132, 252, 0.32);
+
+    --sem-reentry-fg: #2dd4bf;
+    --sem-reentry-bg: rgba(45, 212, 191, 0.14);
+    --sem-reentry-bd: rgba(45, 212, 191, 0.32);
+
+    --sem-target-fg: #34d399;
+    --sem-target-bg: rgba(16, 185, 129, 0.15);
+    --sem-target-bd: rgba(16, 185, 129, 0.34);
+
+    --sem-stoploss-fg: #fb7185;
+    --sem-stoploss-bg: rgba(244, 63, 94, 0.15);
+    --sem-stoploss-bd: rgba(244, 63, 94, 0.34);
+
+    --sem-warning-fg: #fbbf24;
+    --sem-warning-bg: rgba(245, 158, 11, 0.14);
+    --sem-warning-bd: rgba(245, 158, 11, 0.32);
+
+    --sem-error-fg: #fb7185;
+    --sem-error-bg: rgba(244, 63, 94, 0.15);
+    --sem-error-bd: rgba(244, 63, 94, 0.36);
+
+    --sem-system-fg: #cbd5e1;
+    --sem-system-bg: rgba(148, 163, 184, 0.11);
+    --sem-system-bd: rgba(148, 163, 184, 0.24);
+}
+
+/* Base Semantic Pill & Cell */
+.sem-pill {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 4px;
+    padding: 2px 8px;
+    border-radius: 5px;
+    font-size: 10.5px;
+    font-weight: 800;
+    letter-spacing: 0.04em;
+    line-height: 1.35;
+    white-space: nowrap;
+    text-transform: uppercase;
+    user-select: none;
+    transition: background 0.15s ease, border-color 0.15s ease, filter 0.15s ease;
+}
+
+.sem-pill-sm {
+    padding: 1.5px 6px;
+    font-size: 9.5px;
+    border-radius: 4px;
+}
+
+.sem-pill-mono {
+    font-family: var(--font-mono);
+}
+
+.sem-info     { color: var(--sem-info-fg) !important; background: var(--sem-info-bg) !important; border: 1px solid var(--sem-info-bd) !important; }
+.sem-success  { color: var(--sem-success-fg) !important; background: var(--sem-success-bg) !important; border: 1px solid var(--sem-success-bd) !important; }
+.sem-live     { color: var(--sem-live-fg) !important; background: var(--sem-live-bg) !important; border: 1px solid var(--sem-live-bd) !important; }
+.sem-paper    { color: var(--sem-paper-fg) !important; background: var(--sem-paper-bg) !important; border: 1px solid var(--sem-paper-bd) !important; }
+.sem-main     { color: var(--sem-main-fg) !important; background: var(--sem-main-bg) !important; border: 1px solid var(--sem-main-bd) !important; }
+.sem-hedge    { color: var(--sem-hedge-fg) !important; background: var(--sem-hedge-bg) !important; border: 1px solid var(--sem-hedge-bd) !important; }
+.sem-buy      { color: var(--sem-buy-fg) !important; background: var(--sem-buy-bg) !important; border: 1px solid var(--sem-buy-bd) !important; }
+.sem-sell     { color: var(--sem-sell-fg) !important; background: var(--sem-sell-bg) !important; border: 1px solid var(--sem-sell-bd) !important; }
+.sem-ce       { color: var(--sem-ce-fg) !important; background: var(--sem-ce-bg) !important; border: 1px solid var(--sem-ce-bd) !important; }
+.sem-pe       { color: var(--sem-pe-fg) !important; background: var(--sem-pe-bg) !important; border: 1px solid var(--sem-pe-bd) !important; }
+.sem-reentry  { color: var(--sem-reentry-fg) !important; background: var(--sem-reentry-bg) !important; border: 1px solid var(--sem-reentry-bd) !important; }
+.sem-target   { color: var(--sem-target-fg) !important; background: var(--sem-target-bg) !important; border: 1px solid var(--sem-target-bd) !important; }
+.sem-stoploss { color: var(--sem-stoploss-fg) !important; background: var(--sem-stoploss-bg) !important; border: 1px solid var(--sem-stoploss-bd) !important; }
+.sem-entry    { color: #38bdf8 !important; background: rgba(14, 165, 233, 0.13) !important; border: 1px solid rgba(14, 165, 233, 0.30) !important; }
+.sem-exit     { color: #fb7185 !important; background: rgba(244, 63, 94, 0.13) !important; border: 1px solid rgba(244, 63, 94, 0.30) !important; }
+.sem-warning  { color: var(--sem-warning-fg) !important; background: var(--sem-warning-bg) !important; border: 1px solid var(--sem-warning-bd) !important; }
+.sem-error    { color: var(--sem-error-fg) !important; background: var(--sem-error-bg) !important; border: 1px solid var(--sem-error-bd) !important; }
+.sem-system   { color: var(--sem-system-fg) !important; background: var(--sem-system-bg) !important; border: 1px solid var(--sem-system-bd) !important; }
+.sem-adopted  { color: #c084fc !important; background: rgba(168, 85, 247, 0.14) !important; border: 1px solid rgba(168, 85, 247, 0.32) !important; }
+.sem-limit    { color: #60a5fa !important; background: rgba(59, 130, 246, 0.12) !important; border: 1px solid rgba(59, 130, 246, 0.28) !important; }
+.sem-sll      { color: #fbbf24 !important; background: rgba(245, 158, 11, 0.12) !important; border: 1px solid rgba(245, 158, 11, 0.28) !important; }
+.sem-market   { color: #a78bfa !important; background: rgba(139, 92, 246, 0.12) !important; border: 1px solid rgba(139, 92, 246, 0.28) !important; }
+
+/* Soft-Tinted MTM / P&L Pill */
+.sem-mtm-pos {
+    display: inline-block;
+    padding: 2px 8px;
+    border-radius: 5px;
+    font-family: var(--font-mono);
+    font-weight: 800;
+    color: #34d399 !important;
+    background: rgba(16, 185, 129, 0.12) !important;
+    border: 1px solid rgba(16, 185, 129, 0.26) !important;
+}
+
+.sem-mtm-neg {
+    display: inline-block;
+    padding: 2px 8px;
+    border-radius: 5px;
+    font-family: var(--font-mono);
+    font-weight: 800;
+    color: #fb7185 !important;
+    background: rgba(244, 63, 94, 0.12) !important;
+    border: 1px solid rgba(244, 63, 94, 0.26) !important;
+}
+
+.sem-mtm-zero {
+    display: inline-block;
+    padding: 2px 8px;
+    border-radius: 5px;
+    font-family: var(--font-mono);
+    font-weight: 700;
+    color: #94a3b8 !important;
+    background: rgba(148, 163, 184, 0.08) !important;
+    border: 1px solid rgba(148, 163, 184, 0.18) !important;
+}
+
+/* Orderbook Side & Status Pills (Soft-Tinted) */
+.orderbook-side-pill {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    padding: 2.5px 9px;
+    border-radius: 5px;
+    font-size: 10.5px;
+    font-weight: 800;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+}
+
+.orderbook-side-pill.side-buy {
+    color: var(--sem-buy-fg) !important;
+    background: var(--sem-buy-bg) !important;
+    border: 1px solid var(--sem-buy-bd) !important;
+    box-shadow: none !important;
+}
+
+.orderbook-side-pill.side-sell {
+    color: var(--sem-sell-fg) !important;
+    background: var(--sem-sell-bg) !important;
+    border: 1px solid var(--sem-sell-bd) !important;
+    box-shadow: none !important;
+}
+
+.orderbook-status-pill {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    padding: 2.5px 9px;
+    border-radius: 5px;
+    font-size: 10.5px;
+    font-weight: 800;
+    letter-spacing: 0.03em;
+    text-transform: uppercase;
+}
+
+.orderbook-status-pill.status-complete {
+    color: var(--sem-success-fg) !important;
+    background: var(--sem-success-bg) !important;
+    border: 1px solid var(--sem-success-bd) !important;
+}
+
+.orderbook-status-pill.status-pending {
+    color: var(--sem-warning-fg) !important;
+    background: var(--sem-warning-bg) !important;
+    border: 1px solid var(--sem-warning-bd) !important;
+}
+
+.orderbook-status-pill.status-rejected {
+    color: var(--sem-error-fg) !important;
+    background: var(--sem-error-bg) !important;
+    border: 1px solid var(--sem-error-bd) !important;
+}
+
+.orderbook-status-pill.status-cancelled {
+    color: var(--sem-system-fg) !important;
+    background: var(--sem-system-bg) !important;
+    border: 1px solid var(--sem-system-bd) !important;
+}
+
+/* MTM cells in tables */
+.straddle-mtm.straddle-mtm-pos {
+    color: #34d399 !important;
+    background: rgba(16, 185, 129, 0.11);
+    border: 1px solid rgba(16, 185, 129, 0.24);
+    padding: 2px 7px;
+    border-radius: 5px;
+    display: inline-block;
+}
+
+.straddle-mtm.straddle-mtm-neg {
+    color: #fb7185 !important;
+    background: rgba(244, 63, 94, 0.11);
+    border: 1px solid rgba(244, 63, 94, 0.24);
+    padding: 2px 7px;
+    border-radius: 5px;
+    display: inline-block;
+}
+
+/* Exit reason pills */
+.exit-reason-tgt {
+    display: inline-block;
+    padding: 2px 7px;
+    border-radius: 4px;
+    color: #34d399 !important;
+    background: rgba(16, 185, 129, 0.13) !important;
+    border: 1px solid rgba(16, 185, 129, 0.30) !important;
+}
+
+.exit-reason-sl {
+    display: inline-block;
+    padding: 2px 7px;
+    border-radius: 4px;
+    color: #fb7185 !important;
+    background: rgba(244, 63, 94, 0.13) !important;
+    border: 1px solid rgba(244, 63, 94, 0.30) !important;
+}
+
 
 
 
