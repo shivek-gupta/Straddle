@@ -18076,16 +18076,22 @@ class StraddleManager:
             now_dt_sweep = now_ist()
             now_sec_sweep = now_dt_sweep.hour * 3600 + now_dt_sweep.minute * 60 + now_dt_sweep.second
             mode_sweep = self._state.get("execution_mode", "LIVE_BROKER")
-            is_nse_eod_time = (now_sec_sweep >= (15 * 3600 + 29 * 60 + 50))
-            is_mcx_eod_time = (now_sec_sweep >= (23 * 3600 + 54 * 60 + 50))
-            if mode_sweep == "LIVE_BROKER" and (is_nse_eod_time or is_mcx_eod_time) and self.is_broker_connected():
+            is_nse_eod_time = (15 * 3600 + 29 * 60 + 50) <= now_sec_sweep <= (15 * 3600 + 32 * 60 + 0)
+            is_mcx_eod_time = (23 * 3600 + 54 * 60 + 50) <= now_sec_sweep <= (23 * 3600 + 57 * 60 + 0)
+            if (
+                mode_sweep == "LIVE_BROKER"
+                and (is_nse_eod_time or is_mcx_eod_time)
+                and self.is_broker_connected()
+                and not getattr(self, "_eod_sweep_in_progress", False)
+            ):
                 last_sweep_ts = getattr(self, "_last_eod_sweep_ts", 0.0)
                 # Run fail-safe sweep every 3 seconds during market close window in dedicated thread
                 if time.time() - last_sweep_ts >= 3.0:
                     self._last_eod_sweep_ts = time.time()
+                    self._eod_sweep_in_progress = True
                     threading.Thread(
                         target=self._run_bg_fail_safe_sweep,
-                        kwargs={"include_mcx": is_mcx_eod_time},
+                        kwargs={"sweep_nse": is_nse_eod_time, "sweep_mcx": is_mcx_eod_time},
                         daemon=True,
                     ).start()
 
@@ -18151,73 +18157,188 @@ class StraddleManager:
                 strat["_exit_in_progress"] = False
                 self._save_strategies()
 
-    def _run_bg_fail_safe_sweep(self, include_mcx: bool = False):
+    @staticmethod
+    def _is_eod_sweep_eligible(bp: Dict[str, Any], sweep_nse: bool = False, sweep_mcx: bool = False) -> bool:
+        """Return True only for open algo-eligible derivative (F&O / MCX) positions matching the active EOD window."""
+        net_qty = int(bp.get("net_qty") or bp.get("quantity") or 0)
+        if net_qty == 0:
+            return False
+
+        prod_u = str(bp.get("product") or "").upper().strip()
+        if prod_u in ("CNC", "MTF"):
+            return False
+
+        ex_seg = str(bp.get("exchange_segment") or "").lower().strip()
+        if ex_seg in ("nse_cm", "bse_cm", "nse_com"):
+            return False
+        if ex_seg and ex_seg not in ("nse_fo", "bse_fo", "mcx_fo", "nfo", "bfo", "mcx"):
+            return False
+
+        sym_u = str(bp.get("trading_symbol") or bp.get("symbol") or "").upper().strip()
+        if sym_u.endswith(("-EQ", "-BE", "-BL", "-BZ", "-SM", "-ST", "-GC", "-GS", "-IV")):
+            return False
+
+        opt_tp = str(bp.get("option_type") or "").upper().strip()
+        has_deriv_marker = (
+            opt_tp in ("CE", "PE")
+            or float(bp.get("strike_price") or 0.0) > 0
+            or any(tok in sym_u for tok in ("CE", "PE", "FUT"))
+            or ex_seg in ("nse_fo", "bse_fo", "mcx_fo", "nfo", "bfo", "mcx")
+        )
+        if not has_deriv_marker:
+            return False
+
+        is_mcx_pos = (
+            ex_seg in ("mcx_fo", "mcx")
+            or any(c in sym_u for c in ("CRUDE", "NATURAL", "NATGAS", "GOLD", "SILVER", "COPPER"))
+        )
+        if is_mcx_pos:
+            return bool(sweep_mcx)
+        return bool(sweep_nse)
+
+    @staticmethod
+    def _infer_sweep_underlying(sym: str) -> str:
+        """Infer canonical underlying name from a broker trading symbol for audit log attribution."""
+        sym_u = str(sym or "").upper()
+        for cand in (
+            "NATGASMINI", "NATURALGAS", "CRUDEOILM", "CRUDEOIL",
+            "SILVERM", "SILVER", "GOLDM", "GOLD", "COPPER",
+            "MIDCPNIFTY", "BANKNIFTY", "FINNIFTY", "BANKEX", "SENSEX", "NIFTY",
+        ):
+            if cand in sym_u:
+                return cand
+        return "SYSTEM"
+
+    def _run_bg_fail_safe_sweep(self, sweep_nse: bool = False, sweep_mcx: bool = False, include_mcx: bool = False):
         """Execute end-of-day broker sweep in a non-blocking background thread outside _ENGINE_LOCK."""
+        if include_mcx:
+            sweep_mcx = True
         try:
             broker_sweep = get_broker_adapter("LIVE_BROKER")
             raw_b_pos = broker_sweep.get_positions(force=True) or []
-            open_b_pos = [
-                bp for bp in raw_b_pos
-                if int(bp.get("net_qty") or bp.get("quantity") or 0) != 0
-                and (
-                    include_mcx
-                    or not any(c in str(bp.get("symbol", "") or bp.get("trading_symbol", "")).upper() for c in ("CRUDE", "NATURAL", "NATGAS", "GOLD", "SILVER", "COPPER"))
-                )
-            ]
+            today_str = today_ist_str()
+            failures = getattr(self, "_eod_sweep_failures", None)
+            if failures is None:
+                failures = {}
+                self._eod_sweep_failures = failures
+
+            open_b_pos = []
+            now_epoch = time.time()
+            for bp in raw_b_pos:
+                if not self._is_eod_sweep_eligible(bp, sweep_nse=sweep_nse, sweep_mcx=sweep_mcx):
+                    continue
+                sym_chk = str(bp.get("trading_symbol") or bp.get("symbol") or "").strip()
+                fail_info = failures.get((today_str, sym_chk))
+                if fail_info:
+                    if fail_info.get("aborted"):
+                        continue
+                    if (now_epoch - float(fail_info.get("last_ts", 0.0))) < 10.0:
+                        continue
+                open_b_pos.append(bp)
+
             if open_b_pos:
                 now_str = now_ist().strftime('%H:%M:%S')
-                self._log_event(
-                    f"⚠️ [FAIL-SAFE END-TIME SWEEP] Detected {len(open_b_pos)} open position(s) on Kotak Neo at {now_str}. Initiating emergency square-off to guarantee ZERO overnight risk!",
-                    level="WARNING"
+                first_und = self._infer_sweep_underlying(
+                    open_b_pos[0].get("trading_symbol") or open_b_pos[0].get("symbol") or ""
                 )
-                short_sells = [bp for bp in open_b_pos if int(bp.get("net_qty") or bp.get("quantity") or 0) < 0]
-                for bp in short_sells:
-                    sym_b = bp.get("symbol") or bp.get("trading_symbol") or ""
+                self._log_event(
+                    f"⚠️ [FAIL-SAFE END-TIME SWEEP] Detected {len(open_b_pos)} open derivative position(s) on Kotak Neo at {now_str}. Initiating emergency square-off to guarantee ZERO overnight risk!",
+                    level="WARNING",
+                    strategy_name="SYSTEM",
+                    strategy_id="SYSTEM",
+                    underlying=first_und,
+                    trigger="FAIL_SAFE_SWEEP",
+                )
+
+                any_order_sent = False
+
+                def _exit_sweep_leg(bp: Dict[str, Any], tx_type: str, tag: str, role_label: str):
+                    nonlocal any_order_sent
+                    sym_b = str(bp.get("symbol") or bp.get("trading_symbol") or "").strip()
+                    tsym_b = str(bp.get("trading_symbol") or sym_b).strip()
                     ikey_b = bp.get("instrument_key") or bp.get("instrument_token") or ""
                     sq_qty = abs(int(bp.get("net_qty") or bp.get("quantity") or 0))
                     prod_b = bp.get("product", "NRML")
-                    self._log_event(f"🛡️ [FAIL-SAFE SWEEP] Exiting residual short leg '{sym_b}' (Qty: {sq_qty}) with MARKET order...")
+                    pos_und = self._infer_sweep_underlying(tsym_b)
+
+                    self._log_event(
+                        f"🛡️ [FAIL-SAFE SWEEP] Exiting residual {role_label} leg '{sym_b}' (Qty: {sq_qty}) with MARKET order...",
+                        strategy_name="SYSTEM",
+                        strategy_id="SYSTEM",
+                        underlying=pos_und,
+                        role="HEDGE" if tx_type == "SELL" else "MAIN",
+                        side=tx_type,
+                        trigger="FAIL_SAFE_SWEEP",
+                    )
                     try:
-                        broker_sweep.place_order(
-                            symbol=sym_b,
+                        res = broker_sweep.place_order(
+                            symbol=tsym_b,
                             instrument_key=ikey_b,
-                            transaction_type="BUY",
+                            transaction_type=tx_type,
                             quantity=sq_qty,
                             product=prod_b,
                             order_type="MARKET",
                             price=0.0,
-                            tag="eod_sweep_sell",
+                            tag=tag,
                         )
+                        if isinstance(res, dict) and res.get("success"):
+                            any_order_sent = True
+                            failures.pop((today_str, tsym_b), None)
+                        else:
+                            err_msg = str((res or {}).get("error") or (res or {}).get("message") or "Order rejected by broker")
+                            f_entry = failures.setdefault((today_str, tsym_b), {"count": 0, "last_ts": 0.0, "aborted": False})
+                            f_entry["count"] += 1
+                            f_entry["last_ts"] = time.time()
+                            err_u = err_msg.upper()
+                            permanent_err = any(k in err_u for k in (
+                                "MARKET CLOSED", "MARKET IS CLOSED", "EXCHANGE IS CLOSED", "EXCHANGE CLOSED",
+                                "NOT TRADING", "DISCONNECTED", "DOES NOT CURRENTLY SUPPORT", "INVALID",
+                                "INSUFFICIENT", "RMS",
+                            ))
+                            if permanent_err or f_entry["count"] >= 3:
+                                f_entry["aborted"] = True
+                                self._log_event(
+                                    f"🛑 [FAIL-SAFE SWEEP ABORTED] Could not square off '{sym_b}' (Qty: {sq_qty}): {err_msg}. Halting further retries to prevent log spam.",
+                                    level="ERROR",
+                                    strategy_name="SYSTEM",
+                                    strategy_id="SYSTEM",
+                                    underlying=pos_und,
+                                    trigger="FAIL_SAFE_SWEEP",
+                                )
+                            else:
+                                self._log_event(
+                                    f"❌ [FAIL-SAFE SWEEP ERROR] Failed squaring off '{sym_b}' (attempt {f_entry['count']}/3): {err_msg}",
+                                    level="ERROR",
+                                    strategy_name="SYSTEM",
+                                    strategy_id="SYSTEM",
+                                    underlying=pos_und,
+                                    trigger="FAIL_SAFE_SWEEP",
+                                )
                     except Exception as e_sq:
-                        logger.error(f"[FAIL-SAFE SWEEP ERROR] Failed squaring off short position {sym_b}: {e_sq}")
+                        logger.error(f"[FAIL-SAFE SWEEP ERROR] Failed squaring off {role_label} position {sym_b}: {e_sq}")
+                        f_entry = failures.setdefault((today_str, tsym_b), {"count": 0, "last_ts": 0.0, "aborted": False})
+                        f_entry["count"] += 1
+                        f_entry["last_ts"] = time.time()
+                        if f_entry["count"] >= 3:
+                            f_entry["aborted"] = True
+
+                short_sells = [bp for bp in open_b_pos if int(bp.get("net_qty") or bp.get("quantity") or 0) < 0]
+                for bp in short_sells:
+                    _exit_sweep_leg(bp, "BUY", "eod_sweep_sell", "short")
 
                 if short_sells:
                     time.sleep(1.5)
 
                 long_buys = [bp for bp in open_b_pos if int(bp.get("net_qty") or bp.get("quantity") or 0) > 0]
                 for bp in long_buys:
-                    sym_b = bp.get("symbol") or bp.get("trading_symbol") or ""
-                    ikey_b = bp.get("instrument_key") or bp.get("instrument_token") or ""
-                    sq_qty = abs(int(bp.get("net_qty") or bp.get("quantity") or 0))
-                    prod_b = bp.get("product", "NRML")
-                    self._log_event(f"🛡️ [FAIL-SAFE SWEEP] Exiting residual hedge leg '{sym_b}' (Qty: {sq_qty}) with MARKET order...")
-                    try:
-                        broker_sweep.place_order(
-                            symbol=sym_b,
-                            instrument_key=ikey_b,
-                            transaction_type="SELL",
-                            quantity=sq_qty,
-                            product=prod_b,
-                            order_type="MARKET",
-                            price=0.0,
-                            tag="eod_sweep_hedge",
-                        )
-                    except Exception as e_sq:
-                        logger.error(f"[FAIL-SAFE SWEEP ERROR] Failed squaring off hedge position {sym_b}: {e_sq}")
+                    _exit_sweep_leg(bp, "SELL", "eod_sweep_hedge", "hedge")
 
-                self._reconcile_broker_positions(broker_sweep)
+                if any_order_sent:
+                    self._reconcile_broker_positions(broker_sweep)
         except Exception as e_sweep:
             logger.error(f"[FAIL-SAFE SWEEP EXCEPTION] Error in end-of-day broker sweep: {e_sweep}")
+        finally:
+            self._eod_sweep_in_progress = False
 
     # ==========================================================
     # State Inspection API

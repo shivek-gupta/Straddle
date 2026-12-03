@@ -362,6 +362,10 @@ def get_exchange_segment_for_symbol(symbol: str = "", instrument_key: str = "") 
     s = f"{symbol} {instrument_key}".upper()
     if "NSE_COM" in s or "CRUDEOIL_NSE" in s or "CRUDEOILNSE" in s:
         return "nse_com"
+    if "NSE_CM" in s or (symbol and str(symbol).upper().strip().endswith(("-EQ", "-BE", "-BL", "-BZ", "-SM", "-ST"))):
+        return "nse_cm"
+    if "BSE_CM" in s:
+        return "bse_cm"
     if any(m in s for m in ("MCX", "CRUDEOIL", "NATURALGAS", "NATGAS", "GOLD", "SILVER", "COPPER")):
         return "mcx_fo"
     if any(b in s for b in ("BSE", "SENSEX", "BANKEX")):
