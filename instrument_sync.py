@@ -35,7 +35,7 @@ MONTH_MAP = {
 
 DEFAULT_LOTS = {
     "NIFTY": 65, "BANKNIFTY": 30, "FINNIFTY": 65, "MIDCPNIFTY": 120, "SENSEX": 20, "BANKEX": 30,
-    "CRUDEOIL": 100, "CRUDEOILM": 10, "NATURALGAS": 1250, "NATGASMINI": 250,
+    "CRUDEOIL": 100, "CRUDEOILM": 10, "CRUDEOIL_NSE": 1, "NATURALGAS": 1250, "NATGASMINI": 250,
     "GOLD": 1, "GOLDM": 100, "SILVER": 30, "SILVERM": 5, "COPPER": 2500
 }
 
@@ -59,6 +59,8 @@ def _get_kotak_scripmaster_urls() -> List[tuple]:
                         urls.append(("BSE_FO", path))
                     elif "mcx_fo" in p_lower:
                         urls.append(("MCX_FO", path))
+                    elif "nse_com" in p_lower:
+                        urls.append(("NSE_COM", path))
                 if urls:
                     return urls
     except Exception as e:
@@ -72,6 +74,7 @@ def _get_kotak_scripmaster_urls() -> List[tuple]:
             ("NSE_FO", f"https://lapi.kotaksecurities.com/wso2-scripmaster/v1/prod/{d_str}/transformed/nse_fo.csv"),
             ("BSE_FO", f"https://lapi.kotaksecurities.com/wso2-scripmaster/v1/prod/{d_str}/transformed/bse_fo.csv"),
             ("MCX_FO", f"https://lapi.kotaksecurities.com/wso2-scripmaster/v1/prod/{d_str}/transformed/mcx_fo.csv"),
+            ("NSE_COM", f"https://lapi.kotaksecurities.com/wso2-scripmaster/v1/prod/{d_str}/transformed/nse_com.csv"),
         ]
         # Quick probe of NSE_FO
         try:
@@ -88,6 +91,7 @@ def _get_kotak_scripmaster_urls() -> List[tuple]:
         ("NSE_FO", f"https://lapi.kotaksecurities.com/wso2-scripmaster/v1/prod/{d_today}/transformed/nse_fo.csv"),
         ("BSE_FO", f"https://lapi.kotaksecurities.com/wso2-scripmaster/v1/prod/{d_today}/transformed/bse_fo.csv"),
         ("MCX_FO", f"https://lapi.kotaksecurities.com/wso2-scripmaster/v1/prod/{d_today}/transformed/mcx_fo.csv"),
+        ("NSE_COM", f"https://lapi.kotaksecurities.com/wso2-scripmaster/v1/prod/{d_today}/transformed/nse_com.csv"),
     ]
 
 
@@ -181,8 +185,8 @@ def _sync_instruments_from_kotak_locked(force: bool = False, target_file: Option
                 if not dt:
                     continue
 
-                # Set expiry time to 23:30 IST (18:00 UTC) for MCX commodities, 15:30 IST (10:00 UTC) for NSE/BSE
-                if seg == "MCX_FO":
+                # Set expiry time to 23:30 IST (18:00 UTC) for MCX/NSE_COM commodities, 15:30 IST (10:00 UTC) for NSE/BSE
+                if seg in ("MCX_FO", "NSE_COM"):
                     dt = dt.replace(hour=18, minute=0, second=0, tzinfo=datetime.timezone.utc)
                 else:
                     dt = dt.replace(hour=10, minute=0, second=0, tzinfo=datetime.timezone.utc)
@@ -191,27 +195,34 @@ def _sync_instruments_from_kotak_locked(force: bool = False, target_file: Option
                 strike_raw = float(r.get("dStrikePrice", 0.0) or 0.0)
                 strike = round(strike_raw / 100.0, 2) if itype in ("CE", "PE") else 0.0
 
-                lot = int(r.get("lLotSize") or r.get("iLotSize") or DEFAULT_LOTS.get(name, 50))
+                canonical_name = "CRUDEOIL_NSE" if (seg == "NSE_COM" and name in ("CRUDEOIL", "CRUDEOILM")) else name
+                lot = int(r.get("lLotSize") or r.get("iLotSize") or DEFAULT_LOTS.get(canonical_name, 50))
                 freeze = float(r.get("lFreezeQty", 0) or 0)
                 formatted_date = dt.strftime("%d %b %Y").upper()
 
                 human_sym = f"{name} {int(strike) if strike==int(strike) else strike} {itype} {formatted_date}" if itype in ("CE", "PE") else f"{name} FUT {formatted_date}"
 
                 try:
-                    import config as _cfg
-                    tick_sz = float(getattr(_cfg, "TICK_SIZES", {}).get(name, 0.05))
+                    from kotak_broker_adapter import get_tick_size_for_symbol
+                    tick_sz = float(get_tick_size_for_symbol(human_sym, f"{seg}|{tok}"))
                 except Exception:
                     tick_sz = 0.05
+
+                try:
+                    import config as _cfg
+                    q_mult = float(getattr(_cfg, "PNL_MULTIPLIERS", {}).get(canonical_name, 1.0)) if seg == "NSE_COM" else 1.0
+                except Exception:
+                    q_mult = 100.0 if seg == "NSE_COM" else 1.0
 
                 parsed_instruments.append({
                     "weekly": True,
                     "segment": seg,
-                    "name": name,
+                    "name": canonical_name,
                     "exchange": seg.split("_")[0],
                     "expiry": exp_ms,
                     "instrument_type": itype,
-                    "asset_symbol": name,
-                    "underlying_symbol": name,
+                    "asset_symbol": canonical_name,
+                    "underlying_symbol": canonical_name,
                     "instrument_key": f"{seg}|{tok}",
                     "lot_size": lot,
                     "freeze_quantity": freeze,
@@ -222,11 +233,11 @@ def _sync_instruments_from_kotak_locked(force: bool = False, target_file: Option
                     "underlying_type": "INDEX" if "FO" in seg and seg != "MCX_FO" else "COMMODITY",
                     "trading_symbol": human_sym,
                     "strike_price": strike,
-                    "qty_multiplier": 1.0,
+                    "qty_multiplier": q_mult,
                     "kotak_trading_symbol": tsym
                 })
                 count_seg += 1
-                underlying_counts[name] = underlying_counts.get(name, 0) + 1
+                underlying_counts[canonical_name] = underlying_counts.get(canonical_name, 0) + 1
 
             logger.info(f"[InstrumentSync] Parsed {count_seg} active contracts from {seg}.")
         except Exception as e_seg:

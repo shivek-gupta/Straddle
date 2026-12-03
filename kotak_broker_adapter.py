@@ -69,7 +69,7 @@ class _KotakOrderRateLimiter:
             self._tokens = 0.0
 
 
-_KOTAK_ORDER_LIMITER = _KotakOrderRateLimiter(rate_per_sec=10.0, burst_capacity=4.0)
+_KOTAK_ORDER_LIMITER = _KotakOrderRateLimiter(rate_per_sec=10.0, burst_capacity=8.0)
 _TAG_SEQ = 0
 _TAG_LOCK = threading.Lock()
 _IST_TZ = datetime.timezone(datetime.timedelta(hours=5, minutes=30)) if hasattr(datetime, "timezone") else None
@@ -301,13 +301,34 @@ def _resolve_kotak_trading_symbol(symbol: str, instrument_key: str = "") -> str:
     return no_space
 
 
+def _is_option_contract_symbol(symbol: str = "", instrument_key: str = "") -> bool:
+    """Detect whether a symbol/instrument_key represents an Option (CE/PE) rather than Futures."""
+    s_u = str(symbol or "").strip().upper()
+    if not s_u:
+        return False
+    # Check space-separated tokens (e.g. "CRUDEOILM 8150 CE 16 DEC 2026") or compact suffixes ("...CE", "...PE")
+    tokens = s_u.split()
+    if any(t in ("CE", "PE", "CALL", "PUT") for t in tokens):
+        return True
+    if re.search(r"\d+(?:CE|PE)$", s_u):
+        return True
+    return False
+
+
 def get_tick_size_for_symbol(symbol: str = "", instrument_key: str = "") -> float:
     s = f"{symbol} {instrument_key}".upper()
+    is_opt = _is_option_contract_symbol(symbol, instrument_key)
+    tick_map = getattr(config, "OPTION_TICK_SIZES", {}) if is_opt else getattr(config, "TICK_SIZES", {})
+    fallback_map = getattr(config, "TICK_SIZES", {})
     if "NSE_COM" in s or "CRUDEOIL_NSE" in s or "CRUDEOILNSE" in s:
-        return getattr(config, "TICK_SIZES", {}).get("CRUDEOIL_NSE", 1.00)
-    for comm, ts in sorted(getattr(config, "TICK_SIZES", {}).items(), key=lambda x: len(x[0]), reverse=True):
+        default_nse_com = 0.05 if is_opt else 1.00
+        return float(tick_map.get("CRUDEOIL_NSE", fallback_map.get("CRUDEOIL_NSE", default_nse_com)))
+    for comm, ts in sorted(tick_map.items(), key=lambda x: len(x[0]), reverse=True):
         if comm in s:
-            return ts
+            return float(ts)
+    for comm, ts in sorted(fallback_map.items(), key=lambda x: len(x[0]), reverse=True):
+        if comm in s:
+            return float(ts)
     return 0.05
 
 

@@ -134,7 +134,7 @@ FREEZE_LIMITS = {
     "COPPER": 50000,     # 20 lots * 2500
 }
 
-# Minimum Price Tick Size per Underlying
+# Minimum Price Tick Size per Underlying (Futures / Default)
 TICK_SIZES = {
     "NIFTY": 0.05,
     "BANKNIFTY": 0.05,
@@ -151,6 +151,26 @@ TICK_SIZES = {
     "GOLDM": 1.00,
     "SILVER": 1.00,
     "SILVERM": 1.00,
+    "COPPER": 0.05,
+}
+
+# Minimum Price Tick Size for Options (CE/PE) — MCX/NSE_COM options have finer ticks than Futures
+OPTION_TICK_SIZES = {
+    "NIFTY": 0.05,
+    "BANKNIFTY": 0.05,
+    "FINNIFTY": 0.05,
+    "MIDCPNIFTY": 0.05,
+    "SENSEX": 0.05,
+    "BANKEX": 0.05,
+    "CRUDEOIL": 0.05,
+    "CRUDEOILM": 0.05,
+    "CRUDEOIL_NSE": 0.05,
+    "NATURALGAS": 0.05,
+    "NATGASMINI": 0.05,
+    "GOLD": 0.50,
+    "GOLDM": 0.50,
+    "SILVER": 0.50,
+    "SILVERM": 0.50,
     "COPPER": 0.05,
 }
 

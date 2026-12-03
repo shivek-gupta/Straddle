@@ -1188,27 +1188,39 @@ class StraddleManager:
             broker_price = float(broker_order_res.get("price") or 0.0)
 
             # Paper Trading Simulation at exact dispatch instant
+            # For passive OCO fills (Broker Target/SL), use the explicit OCO reference price when provided
+            # rather than re-simulating a MARKET order or falling back to entry price.
+            is_passive_oco = bool(broker_order_res.get("is_passive_oco", False))
+            preset_paper_p = float(broker_order_res.get("paper_price") or 0.0)
             paper_price = 0.0
-            try:
-                from kotak_broker_adapter import _PAPER_ADAPTER
-                paper_res = _PAPER_ADAPTER.place_order(
-                    symbol=symbol,
-                    instrument_key=pos.get("instrument_key", "") if pos else "",
-                    transaction_type=side.upper(),
-                    quantity=quantity,
-                    product=pos.get("product", "NRML") if pos else "NRML",
-                    order_type="MARKET",
-                    price=0.0,
-                    tag=f"paper_bench_{action_type.lower()}"
-                )
-                paper_price = float(paper_res.get("price") or 0.0)
-            except Exception as e_p:
-                logger.warning(f"Paper benchmark simulation error: {e_p}")
+            if preset_paper_p > 0.0 and (is_passive_oco or action_type.upper().startswith("OCO_")):
+                paper_price = preset_paper_p
+            else:
+                try:
+                    from kotak_broker_adapter import _PAPER_ADAPTER
+                    paper_res = _PAPER_ADAPTER.place_order(
+                        symbol=symbol,
+                        instrument_key=pos.get("instrument_key", "") if pos else "",
+                        transaction_type=side.upper(),
+                        quantity=quantity,
+                        product=pos.get("product", "NRML") if pos else "NRML",
+                        order_type="MARKET",
+                        price=0.0,
+                        tag=f"paper_bench_{action_type.lower()}"
+                    )
+                    paper_price = float(paper_res.get("price") or 0.0)
+                except Exception as e_p:
+                    logger.warning(f"Paper benchmark simulation error: {e_p}")
 
-            if paper_price <= 0.0 and pos:
-                paper_price = float(pos.get("ltp") or pos.get("avg_ent_price") or broker_price)
-            if broker_price <= 0.0 and paper_price > 0.0:
-                broker_price = paper_price
+                if paper_price <= 0.0 and preset_paper_p > 0.0:
+                    paper_price = preset_paper_p
+                if paper_price <= 0.0 and pos:
+                    if action_type.upper() == "ENTRY":
+                        paper_price = float(pos.get("ltp") or pos.get("avg_ent_price") or broker_price)
+                    else:
+                        paper_price = float(pos.get("ltp") or broker_price)
+                if broker_price <= 0.0 and paper_price > 0.0:
+                    broker_price = paper_price
 
             # Slippage calculation
             # For BUY: lower broker price than paper is favorable (+); higher broker price is unfavorable (-)
@@ -1254,7 +1266,6 @@ class StraddleManager:
                 "paper_time": dispatch_time_str,
                 "paper_price": paper_price,
                 "broker_ack_ms": ack_latency_ms,
-                "broker_fill_time": now_ist_str(),
                 "broker_fill_time": exchange_filled_time if exchange_filled_time != "-" else now_ist_ms_str(),
                 "broker_price": broker_price,
                 "broker_latency_ms": ack_latency_ms,
@@ -1262,6 +1273,7 @@ class StraddleManager:
                 "slippage_inr": slippage_inr,
                 "broker_order_id": str(broker_order_res.get("order_id") or ""),
                 "is_passive_oco": bool(broker_order_res.get("is_passive_oco", False)),
+                "date_ist": now_ist().strftime("%Y-%m-%d"),
                 "status": "FILLED" if broker_success else "REJECTED",
                 "error": broker_order_res.get("error") or broker_order_res.get("error_message") or ""
             }
@@ -1300,12 +1312,27 @@ class StraddleManager:
             logger.warning(f"Error recording shadow benchmark: {e_b}")
             return {}
 
-    def get_shadow_benchmark_summary(self, strategy_id: Optional[str] = None) -> Dict[str, Any]:
+    def get_shadow_benchmark_summary(self, strategy_id: Optional[str] = None, today_only: bool = True) -> Dict[str, Any]:
         """Returns aggregated latency and slippage KPIs comparing Broker execution vs Paper."""
+        today_str = now_ist().strftime("%Y-%m-%d")
+        today_yymmdd = now_ist().strftime("%y%m%d")
         with _BENCHMARK_LOCK:
             history = list(getattr(self, "_shadow_benchmarks", []))
             if strategy_id:
                 history = [b for b in history if b.get("strategy_id") == strategy_id]
+            if today_only:
+                filtered_hist = []
+                for b in history:
+                    d_ist = b.get("date_ist")
+                    if d_ist:
+                        if d_ist == today_str:
+                            filtered_hist.append(b)
+                    else:
+                        oid = str(b.get("broker_order_id") or "")
+                        # Keep entries without date_ist only if their Kotak order ID matches today's YYMMDD prefix
+                        if not oid or len(oid) < 6 or oid[:6] == today_yymmdd:
+                            filtered_hist.append(b)
+                history = filtered_hist
 
         if not history:
             return {
@@ -10337,32 +10364,33 @@ class StraddleManager:
         tgt_type = str(pos.get("target_type", "%"))
         sl_val = float(pos.get("sl_value", 0.0) or 0.0)
         sl_type = str(pos.get("sl_type", "%"))
+        tick_sz = get_tick_size_for_symbol(pos.get("symbol", ""), pos.get("instrument_key", ""))
 
         # Recalculate Target Price
         if tgt_val > 0 and ref_price > 0:
             if "%" in tgt_type:
-                pos["target_price"] = round_to_tick(ref_price * (1.0 - tgt_val / 100.0) if side == "SELL" else ref_price * (1.0 + tgt_val / 100.0), 0.05)
+                pos["target_price"] = round_to_tick(ref_price * (1.0 - tgt_val / 100.0) if side == "SELL" else ref_price * (1.0 + tgt_val / 100.0), tick_sz)
             else:
-                pos["target_price"] = round_to_tick(ref_price - tgt_val if side == "SELL" else ref_price + tgt_val, 0.05)
+                pos["target_price"] = round_to_tick(ref_price - tgt_val if side == "SELL" else ref_price + tgt_val, tick_sz)
             
             # Enforce minimum tick separation
             if side == "BUY" and pos["target_price"] <= ref_price:
-                pos["target_price"] = round_to_tick(ref_price + 0.05, 0.05)
+                pos["target_price"] = round_to_tick(ref_price + tick_sz, tick_sz)
             elif side == "SELL" and pos["target_price"] >= ref_price:
-                pos["target_price"] = round_to_tick(ref_price - 0.05, 0.05)
+                pos["target_price"] = round_to_tick(ref_price - tick_sz, tick_sz)
 
         # Recalculate Stoploss Price
         if sl_val > 0 and ref_price > 0:
             if "%" in sl_type:
-                pos["sl_price"] = round_to_tick(ref_price * (1.0 + sl_val / 100.0) if side == "SELL" else ref_price * (1.0 - sl_val / 100.0), 0.05)
+                pos["sl_price"] = round_to_tick(ref_price * (1.0 + sl_val / 100.0) if side == "SELL" else ref_price * (1.0 - sl_val / 100.0), tick_sz)
             else:
-                pos["sl_price"] = round_to_tick(ref_price + sl_val if side == "SELL" else ref_price - sl_val, 0.05)
+                pos["sl_price"] = round_to_tick(ref_price + sl_val if side == "SELL" else ref_price - sl_val, tick_sz)
 
             # Enforce minimum tick separation
             if side == "BUY" and pos["sl_price"] >= ref_price:
-                pos["sl_price"] = round_to_tick(ref_price - 0.05, 0.05)
+                pos["sl_price"] = round_to_tick(ref_price - tick_sz, tick_sz)
             elif side == "SELL" and pos["sl_price"] <= ref_price:
-                pos["sl_price"] = round_to_tick(ref_price + 0.05, 0.05)
+                pos["sl_price"] = round_to_tick(ref_price + tick_sz, tick_sz)
             pos["original_sl_price"] = pos["sl_price"]
 
         # Update or modify active broker orders on Kotak Neo matching engine
@@ -10380,10 +10408,10 @@ class StraddleManager:
                         if sl_buf_pct <= 0:
                             sl_buf_pct = 5.0
                         lim_p = round_to_tick(
-                            max(pos["sl_price"] + 0.05, pos["sl_price"] * (1.0 + sl_buf_pct / 100.0))
+                            max(pos["sl_price"] + tick_sz, pos["sl_price"] * (1.0 + sl_buf_pct / 100.0))
                             if sl_side == "BUY"
-                            else min(max(0.05, pos["sl_price"] - 0.05), pos["sl_price"] * (1.0 - sl_buf_pct / 100.0)),
-                            0.05
+                            else min(max(tick_sz, pos["sl_price"] - tick_sz), pos["sl_price"] * (1.0 - sl_buf_pct / 100.0)),
+                            tick_sz
                         )
                         if broker_action == "CANCEL_REPLACE":
                             try:
@@ -10480,10 +10508,11 @@ class StraddleManager:
                     f"⚠️ [AlgoTest Parity Guard] Candle close ₹{ref_price:.2f} deviates by {dev_pct:.1f}% (> max {max_dev:.1f}%) from fill ₹{ent_p:.2f} for {sym}. Clamping to safeguard threshold.",
                     level="WARNING"
                 )
+                tick_guard = get_tick_size_for_symbol(sym, pos.get("instrument_key", ""))
                 if ref_price > ent_p:
-                    ref_price = round_to_tick(ent_p * (1.0 + max_dev / 100.0), 0.05)
+                    ref_price = round_to_tick(ent_p * (1.0 + max_dev / 100.0), tick_guard)
                 else:
-                    ref_price = round_to_tick(ent_p * (1.0 - max_dev / 100.0), 0.05)
+                    ref_price = round_to_tick(ent_p * (1.0 - max_dev / 100.0), tick_guard)
 
         pos["reference_price"] = ref_price
         pos["reference_candle_time"] = hh_mm
@@ -12499,9 +12528,14 @@ class StraddleManager:
 
                 if should_pre_shift:
                     lead_sleep = total_wait - PRE_SHIFT_LEAD_SEC
+                    has_open_hedges = any(
+                        p_h.get("status") == "OPEN" and (p_h.get("is_associated_hedge") or "hedge" in str(p_h.get("id", "")).lower())
+                        for p_h in strat.get("positions", [])
+                    )
+                    pre_shift_desc = "shift hedge & release margin" if has_open_hedges else "prepare margin & re-entry"
                     self._log_event(
                         f"[{strat.get('name')}] Re-Execution scheduled @ {target_dt.strftime('%H:%M:%S')} (in {total_wait:.2f}s). "
-                        f"Waiting {lead_sleep:.2f}s until pre-shift window (T-{PRE_SHIFT_LEAD_SEC}s) to shift hedge & release margin ahead of time...",
+                        f"Waiting {lead_sleep:.2f}s until pre-shift window (T-{PRE_SHIFT_LEAD_SEC}s) to {pre_shift_desc} ahead of time...",
                         level="INFO"
                     )
                     if not _safe_interruptible_sleep(lead_sleep):
@@ -12956,6 +12990,14 @@ class StraddleManager:
                                 for item in unblocked_items:
                                     p_cand = item["pos"]
                                     if p_cand.get("status") == "OPEN":
+                                        # Lock pending 1-min benchmark candle BEFORE restoring SL/Target to avoid stale-price double-replace
+                                        if p_cand.get("benchmark_pending"):
+                                            bm_time = str(p_cand.get("benchmark_time") or "09:16:00").strip()
+                                            if now_ist_str()[:5] > bm_time[:5]:
+                                                try:
+                                                    self._lock_benchmark_reference_price(strat, p_cand, broker, float(p_cand.get("ltp") or p_cand.get("avg_ent_price") or 0.0))
+                                                except Exception:
+                                                    pass
                                         if item.get("sl_order_id") and (not p_cand.get("sl_broker_order_id") or not p_cand.get("sl_all_slices_placed", True)):
                                             self._place_advance_sl_order(broker, p_cand, delay_sec=0, force=True)
                                             if not p_cand.get("sl_broker_order_id") or not p_cand.get("sl_all_slices_placed", True):
@@ -17675,6 +17717,39 @@ class StraddleManager:
                         if not any((cp.get("id") and cp.get("id") == pos.get("id")) or (pos.get("exit_order_id") and cp.get("exit_order_id") == pos.get("exit_order_id")) for cp in c_list):
                             c_list.append(pos)
                         self._log_event(f"Target order {adv_tgt_oid} FILLED for {pos['symbol']} @ ₹{exit_p_oco:.2f}. SL cancelled. P&L: ₹{oco_pnl:.2f}")
+                        try:
+                            _oco_exit_side = "BUY" if side == "SELL" else "SELL"
+                            _oco_ref_p = float(pos.get("target_price") or exit_p_oco)
+                            _oco_ts = now_ist_ms_str()
+                            _bmk_oco = {
+                                "success": True,
+                                "order_id": str(adv_tgt_oid or ""),
+                                "price": exit_p_oco,
+                                "paper_price": _oco_ref_p,
+                                "broker_sent_time": _oco_ts,
+                                "exchange_filled_time": _oco_ts,
+                                "ack_ms": 0.0,
+                                "broker_send_ms": 0.0,
+                                "exchange_fill_ms": 0.0,
+                                "is_passive_oco": True,
+                            }
+                            threading.Thread(
+                                target=self._record_shadow_benchmark,
+                                kwargs={
+                                    "strat": strat,
+                                    "pos": pos,
+                                    "symbol": pos.get("symbol", ""),
+                                    "side": _oco_exit_side,
+                                    "quantity": qty,
+                                    "dispatch_perf_t": time.perf_counter(),
+                                    "dispatch_time_str": _oco_ts,
+                                    "broker_order_res": _bmk_oco,
+                                    "action_type": "OCO_TARGET",
+                                },
+                                daemon=True,
+                            ).start()
+                        except Exception:
+                            pass
                         self._save_strategies()
                         self._save_state(force=True)
                         self._handle_leg_re_entry(strat, pos, trigger="TARGET", exit_order_id=str(adv_tgt_oid))
@@ -17698,6 +17773,39 @@ class StraddleManager:
                         if not any((cp.get("id") and cp.get("id") == pos.get("id")) or (pos.get("exit_order_id") and cp.get("exit_order_id") == pos.get("exit_order_id")) for cp in c_list):
                             c_list.append(pos)
                         self._log_event(f"Stoploss order {adv_sl_oid} FILLED for {pos['symbol']} @ ₹{exit_p_oco:.2f}. Target cancelled. P&L: ₹{oco_pnl:.2f}")
+                        try:
+                            _oco_exit_side = "BUY" if side == "SELL" else "SELL"
+                            _oco_ref_p = float(pos.get("sl_price") or exit_p_oco)
+                            _oco_ts = now_ist_ms_str()
+                            _bmk_oco = {
+                                "success": True,
+                                "order_id": str(adv_sl_oid or ""),
+                                "price": exit_p_oco,
+                                "paper_price": _oco_ref_p,
+                                "broker_sent_time": _oco_ts,
+                                "exchange_filled_time": _oco_ts,
+                                "ack_ms": 0.0,
+                                "broker_send_ms": 0.0,
+                                "exchange_fill_ms": 0.0,
+                                "is_passive_oco": True,
+                            }
+                            threading.Thread(
+                                target=self._record_shadow_benchmark,
+                                kwargs={
+                                    "strat": strat,
+                                    "pos": pos,
+                                    "symbol": pos.get("symbol", ""),
+                                    "side": _oco_exit_side,
+                                    "quantity": qty,
+                                    "dispatch_perf_t": time.perf_counter(),
+                                    "dispatch_time_str": _oco_ts,
+                                    "broker_order_res": _bmk_oco,
+                                    "action_type": "OCO_STOPLOSS",
+                                },
+                                daemon=True,
+                            ).start()
+                        except Exception:
+                            pass
                         self._save_strategies()
                         self._save_state(force=True)
                         self._handle_leg_re_entry(strat, pos, trigger="STOPLOSS", exit_order_id=str(adv_sl_oid))
@@ -17968,13 +18076,18 @@ class StraddleManager:
             now_dt_sweep = now_ist()
             now_sec_sweep = now_dt_sweep.hour * 3600 + now_dt_sweep.minute * 60 + now_dt_sweep.second
             mode_sweep = self._state.get("execution_mode", "LIVE_BROKER")
-            is_eod_time = (now_sec_sweep >= (15 * 3600 + 29 * 60 + 50))
-            if mode_sweep == "LIVE_BROKER" and is_eod_time and self.is_broker_connected():
+            is_nse_eod_time = (now_sec_sweep >= (15 * 3600 + 29 * 60 + 50))
+            is_mcx_eod_time = (now_sec_sweep >= (23 * 3600 + 54 * 60 + 50))
+            if mode_sweep == "LIVE_BROKER" and (is_nse_eod_time or is_mcx_eod_time) and self.is_broker_connected():
                 last_sweep_ts = getattr(self, "_last_eod_sweep_ts", 0.0)
                 # Run fail-safe sweep every 3 seconds during market close window in dedicated thread
                 if time.time() - last_sweep_ts >= 3.0:
                     self._last_eod_sweep_ts = time.time()
-                    threading.Thread(target=self._run_bg_fail_safe_sweep, daemon=True).start()
+                    threading.Thread(
+                        target=self._run_bg_fail_safe_sweep,
+                        kwargs={"include_mcx": is_mcx_eod_time},
+                        daemon=True,
+                    ).start()
 
     def _square_off_strategy_positions(self, strat: Dict[str, Any], broker: BaseBrokerAdapter, reason: str = "AUTO SQUARE OFF"):
         """Square off all open positions belonging to a single strategy respecting exit delay sequencing."""
@@ -18038,7 +18151,7 @@ class StraddleManager:
                 strat["_exit_in_progress"] = False
                 self._save_strategies()
 
-    def _run_bg_fail_safe_sweep(self):
+    def _run_bg_fail_safe_sweep(self, include_mcx: bool = False):
         """Execute end-of-day broker sweep in a non-blocking background thread outside _ENGINE_LOCK."""
         try:
             broker_sweep = get_broker_adapter("LIVE_BROKER")
@@ -18046,7 +18159,10 @@ class StraddleManager:
             open_b_pos = [
                 bp for bp in raw_b_pos
                 if int(bp.get("net_qty") or bp.get("quantity") or 0) != 0
-                and not any(c in str(bp.get("symbol", "") or bp.get("trading_symbol", "")).upper() for c in ("CRUDE", "NATURAL", "NATGAS", "GOLD", "SILVER", "COPPER"))
+                and (
+                    include_mcx
+                    or not any(c in str(bp.get("symbol", "") or bp.get("trading_symbol", "")).upper() for c in ("CRUDE", "NATURAL", "NATGAS", "GOLD", "SILVER", "COPPER"))
+                )
             ]
             if open_b_pos:
                 now_str = now_ist().strftime('%H:%M:%S')
