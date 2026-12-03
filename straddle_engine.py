@@ -195,19 +195,34 @@ def _is_same_instrument(sym1: str, key1: str = "", sym2: str = "", key2: str = "
 
 
 def format_trading_symbol_display(sym: str) -> str:
-    """Formats raw broker trading symbols (e.g. BANKNIFTY26NOV64300CE) into clean spaced display format."""
+    """Formats raw broker trading symbols (e.g. BANKNIFTY26NOV64300CE, CRUDEOILM16DEC267900PE) into clean spaced display format."""
     if not sym or not isinstance(sym, str):
         return str(sym or "")
     s = sym.strip().upper()
     if " " in s:
         return s
-    
-    # Monthly options: e.g. BANKNIFTY26NOV64300CE -> BANKNIFTY 64300 CE 26 NOV 2026
+
+    _comm_prefixes = ("CRUDEOILM", "CRUDEOIL", "NATGASMINI", "NATURALGAS", "GOLDM", "GOLD", "SILVERM", "SILVER", "COPPER")
+
+    # Commodity DDMMMYY options: e.g. CRUDEOILM16DEC267900PE -> CRUDEOILM 7900 PE 16 DEC 2026
+    m_comm = re.match(r'^([A-Z]+)(\d{2})(JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)(\d{2})(\d+(?:\.\d+)?)(CE|PE)$', s)
+    if m_comm:
+        und, day, mon, yr, strike, opt = m_comm.groups()
+        if und in _comm_prefixes or any(und.startswith(p) for p in _comm_prefixes):
+            return f"{und} {strike} {opt} {day} {mon} 20{yr}"
+
+    # Commodity DDMMMYY futures: e.g. CRUDEOILM16DEC26FUT -> CRUDEOILM FUT 16 DEC 2026
+    m_comm_fut = re.match(r'^([A-Z]+)(\d{2})(JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)(\d{2})(FUT)$', s)
+    if m_comm_fut:
+        und, day, mon, yr, fut = m_comm_fut.groups()
+        return f"{und} FUT {day} {mon} 20{yr}"
+
+    # Monthly options: e.g. BANKNIFTY26NOV64300CE -> BANKNIFTY 64300 CE NOV 2026
     m_month = re.match(r'^([A-Z]+)(\d{2})(JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)(\d+(?:\.\d+)?)(CE|PE)$', s)
     if m_month:
         und, yr, mon, strike, opt = m_month.groups()
         return f"{und} {strike} {opt} {mon} 20{yr}"
-        
+
     # Weekly options: e.g. BANKNIFTY24N2045000CE -> BANKNIFTY 45000 CE 20 NOV 2024
     m_week = re.match(r'^([A-Z]+)(\d{2})([1-9OND])(\d{2})(\d+(?:\.\d+)?)(CE|PE)$', s)
     if m_week:
@@ -215,14 +230,14 @@ def format_trading_symbol_display(sym: str) -> str:
         month_map = {'1':'JAN','2':'FEB','3':'MAR','4':'APR','5':'MAY','6':'JUN','7':'JUL','8':'AUG','9':'SEP','O':'OCT','N':'NOV','D':'DEC'}
         mon = month_map.get(mcode, mcode)
         return f"{und} {strike} {opt} {day} {mon} 20{yr}"
-        
+
     # Generic options fallback
     m_gen = re.match(r'^([A-Z]+?)(\d{2}[A-Z0-9]+?)(\d{4,6})(CE|PE)$', s)
     if m_gen:
         und, exp, strike, opt = m_gen.groups()
         return f"{und} {strike} {opt} {exp}"
-        
-    # Futures: e.g. NIFTY26NOVFUT -> NIFTY FUT 26 NOV 2026
+
+    # Futures: e.g. NIFTY26NOVFUT -> NIFTY FUT NOV 2026
     m_fut = re.match(r'^([A-Z]+)(\d{2})(JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)(FUT)$', s)
     if m_fut:
         und, yr, mon, fut = m_fut.groups()
@@ -329,6 +344,7 @@ UNDERLYING_KEYS = {
     "CRUDEOIL": "MCX_FO|573422",
     "CRUDEOILM": "MCX_FO|573423",
     "CRUDEOIL_NSE": "NSE_COM|11",
+    "CRUDEOILM_NSE": "NSE_COM|12",
     "NATURALGAS": "MCX_FO|574319",
     "NATGASMINI": "MCX_FO|574320",
     "GOLD": "MCX_FO|495213",
@@ -364,7 +380,7 @@ PNL_MULTIPLIERS = getattr(config, "PNL_MULTIPLIERS", {
 })
 
 COMMODITY_SYMBOLS = {
-    "CRUDEOIL", "CRUDEOILM", "CRUDEOIL_NSE", "NATURALGAS", "NATGASMINI",
+    "CRUDEOIL", "CRUDEOILM", "CRUDEOIL_NSE", "CRUDEOILM_NSE", "NATURALGAS", "NATGASMINI",
     "GOLD", "GOLDM", "SILVER", "SILVERM", "COPPER"
 }
 
@@ -372,6 +388,7 @@ COMMODITY_FALLBACK_PRICES = {
     "CRUDEOIL": 6000.0,
     "CRUDEOILM": 6000.0,
     "CRUDEOIL_NSE": 6000.0,
+    "CRUDEOILM_NSE": 6000.0,
     "NATURALGAS": 294.0,
     "NATGASMINI": 294.0,
     "GOLD": 143850.0,
@@ -383,8 +400,10 @@ COMMODITY_FALLBACK_PRICES = {
 
 
 def normalize_underlying_code(underlying: str) -> str:
-    """Normalize display or alias underlying names while preserving CRUDEOIL_NSE vs CRUDEOIL (MCX)."""
+    """Normalize display or alias underlying names while preserving CRUDEOIL_NSE / CRUDEOILM_NSE vs CRUDEOIL / CRUDEOILM (MCX)."""
     raw = str(underlying or "NIFTY").upper().strip()
+    if "CRUDEOILM_NSE" in raw or "CRUDEOILMNSE" in raw or (("CRUDEOILM" in raw or "MINI" in raw) and "NSE" in raw):
+        return "CRUDEOILM_NSE"
     if "CRUDEOIL_NSE" in raw or "CRUDEOILNSE" in raw or ("CRUDE" in raw and "NSE" in raw):
         return "CRUDEOIL_NSE"
     clean = raw.replace(" ", "").replace("(MCX)", "").replace("(NSE)", "").replace("(BSE)", "").strip()
@@ -7471,7 +7490,7 @@ class StraddleManager:
                             err_txt = (res_p.get("error_message") or res_p.get("error") or "").lower() if res_p else ""
                             if any(k in err_txt for k in ("core", "try again", "lock", "concurrency", "timeout", "timed out")):
                                 self._log_event(f"[{strat.get('name')}] Transient broker error on hedge ({err_txt}). Pausing 0.15s and auto-retrying hedge placement...", level="WARNING")
-                                time.sleep(0.15)
+                                time.sleep(0.05)
                                 res_p = _place_single(b_item)
                         return res_p
                     except Exception as e_b:
@@ -7609,7 +7628,7 @@ class StraddleManager:
                             err_txt = (res_s.get("error_message") or res_s.get("error") or "").lower() if res_s else ""
                             if any(k in err_txt for k in ("core", "try again", "lock", "concurrency", "timeout", "timed out")):
                                 self._log_event(f"[{strat.get('name')}] Transient broker error on sell leg ({err_txt}). Pausing 0.15s and auto-retrying...", level="WARNING")
-                                time.sleep(0.15)
+                                time.sleep(0.05)
                                 res_s = _place_single(s_item)
                         return res_s
                     except Exception as e_s:
@@ -8909,7 +8928,7 @@ class StraddleManager:
                     if pos.get("target_cancelled_unexpectedly") or (pos.get("target_order_placement") in ("Place in advance", "With Broker", "BROKER") and not pos.get("target_broker_order_id")):
                         try:
                             if placed_any:
-                                time.sleep(0.15)
+                                time.sleep(0.05)
                             self._place_advance_target_order(broker, pos, delay_sec=0)
                             if pos.get("target_broker_order_id"):
                                 pos["target_cancelled_unexpectedly"] = False
@@ -10418,7 +10437,7 @@ class StraddleManager:
                                 broker.cancel_order(str(adv_sl_oid))
                             except Exception:
                                 pass
-                            time.sleep(0.15)
+                            time.sleep(0.05)
                             self._place_advance_sl_order(broker, pos, delay_sec=0)
                             logger.info(f"[Benchmark Sync] Cancelled & re-placed broker SL order for {pos.get('symbol')} @ trigger ₹{pos['sl_price']:.2f}")
                         else:
@@ -10457,7 +10476,7 @@ class StraddleManager:
                                 broker.cancel_order(str(adv_tgt_oid))
                             except Exception:
                                 pass
-                            time.sleep(0.15)
+                            time.sleep(0.05)
                             self._place_advance_target_order(broker, pos, delay_sec=0)
                             logger.info(f"[Benchmark Sync] Cancelled & re-placed broker Target order for {pos.get('symbol')} @ ₹{pos['target_price']:.2f}")
                         else:
@@ -12942,6 +12961,7 @@ class StraddleManager:
                 clean_opt = (opt_type or ("CE" if "CE" in str(pos.get("symbol", "")).upper() else "PE")).upper()
                 clean_trig = str(trigger or "STOPLOSS").upper()
                 re_reason_str = f"{clean_opt} Re-Execute #{new_count} ({clean_trig}) [Triggered by {pos.get('symbol')} {clean_trig} Hit @ ₹{pos.get('avg_exit_price', 0.0):.2f}]"
+                strat["_last_re_entry_ts"] = time.time()
                 try:
                     new_pos = self._place_leg_entry_order(
                         leg_cfg,
@@ -12978,7 +12998,7 @@ class StraddleManager:
                                     broker.wait_for_order_fill(new_oid, 1.5, 0.025)
                                 except Exception:
                                     pass
-                            time.sleep(0.15)
+                            time.sleep(0.05)
                             self._log_event(
                                 f"[Margin Auto-Release] Re-entry dispatched. Re-placing advance SL & Target orders on broker for all legs and all slices ({len(unblocked_items)} position(s))...",
                                 level="INFO"
@@ -13127,6 +13147,7 @@ class StraddleManager:
                     with _ENGINE_LOCK:
                         pos["_re_entry_in_progress"] = False
                         pos["re_execution_pending"] = False
+                        strat["_last_re_entry_ts"] = time.time()
                         p_key = str(pos.get("id") or pos.get("symbol"))
                         active_re = [str(x) for x in strat.get("_active_re_entries", []) if str(x) != p_key]
                         strat["_active_re_entries"] = active_re
@@ -16252,6 +16273,8 @@ class StraddleManager:
                             continue
                         if s.get("_manual_reset") or s.get("_entry_in_progress") or s.get("_re_entry_in_progress") or s.get("_exit_in_progress") or s.get("status") in ("STOPPED", "READY", "TERMINATED") or not s.get("enabled"):
                             continue
+                        if (time.time() - float(s.get("_last_re_entry_ts") or 0.0)) < 12.0:
+                            continue
                         if str(bp_ikey) in s.get("_reset_ignored_keys", []) or str(bp_sym) in s.get("_reset_ignored_keys", []):
                             continue
                         if s.get("strategy_id") == self._active_strategy_id or s.get("enabled") or s.get("status") in ("TRADE_ACTIVE", "RUNNING"):
@@ -16268,12 +16291,17 @@ class StraddleManager:
                         self._state["algo_running"] = True
                         if self._state.get("status") not in ("TERMINATED",):
                             self._state["status"] = "RUNNING"
-                        opt_type = "PE" if " PE" in bp_sym.upper() or bp_sym.upper().endswith("PE") else ("CE" if " CE" in bp_sym.upper() or bp_sym.upper().endswith("CE") else "")
+                        disp_bp_sym = format_trading_symbol_display(bp_sym)
+                        opt_type = "PE" if " PE" in disp_bp_sym.upper() or bp_sym.upper().endswith("PE") else ("CE" if " CE" in disp_bp_sym.upper() or bp_sym.upper().endswith("CE") else "")
                         stk_price = 0.0
-                        for part in bp_sym.split():
-                            if part.isdigit() and len(part) >= 4:
-                                stk_price = float(part)
-                                break
+                        for part in disp_bp_sym.split():
+                            try:
+                                val_p = float(part)
+                                if val_p >= 10 and part not in ("2024", "2025", "2026", "2027", "2028", "2029", "2030"):
+                                    stk_price = val_p
+                                    break
+                            except Exception:
+                                pass
 
                         real_ent = bp_day_avg
                         real_oid = ""
@@ -16334,18 +16362,21 @@ class StraddleManager:
                         else:
                             entry_r = f"Initial Strategy Entry (Hedge {opt_type})" if is_hedge else "Initial Strategy Entry"
 
+                        reconciled_und = normalize_underlying_code(cand_strat.get("underlying") or disp_bp_sym)
+                        fallback_lot = int(DEFAULT_LOT_SIZES.get(reconciled_und, 1))
+                        eff_lot_size = int(bp.get("lot_size") or fallback_lot)
                         auto_pos = {
-                            "id": f"leg_adopted_{int(time.time()*1000)}",
+                            "id": f"leg_re_{int(time.time()*1000)}" if is_re else f"leg_adopted_{int(time.time()*1000)}",
                             "status": "OPEN",
                             "side": side,
                             "product": bp.get("product", "NRML"),
-                            "symbol": format_trading_symbol_display(bp_sym),
+                            "symbol": disp_bp_sym,
                             "trading_symbol": bp_sym,
                             "instrument_key": bp_ikey,
                             "strike_price": stk_price,
                             "option_type": opt_type,
-                            "lots": abs(net_qty) // max(1, int(bp.get("lot_size", 65))),
-                            "lot_size": int(bp.get("lot_size", 65)),
+                            "lots": max(1, abs(net_qty) // max(1, eff_lot_size)),
+                            "lot_size": eff_lot_size,
                             "quantity": abs(net_qty),
                             "entry_qty": abs(net_qty),
                             "avg_ent_price": real_ent,

@@ -320,9 +320,11 @@ def get_tick_size_for_symbol(symbol: str = "", instrument_key: str = "") -> floa
     is_opt = _is_option_contract_symbol(symbol, instrument_key)
     tick_map = getattr(config, "OPTION_TICK_SIZES", {}) if is_opt else getattr(config, "TICK_SIZES", {})
     fallback_map = getattr(config, "TICK_SIZES", {})
-    if "NSE_COM" in s or "CRUDEOIL_NSE" in s or "CRUDEOILNSE" in s:
+    if "NSE_COM" in s or "CRUDEOILM_NSE" in s or "CRUDEOILMNSE" in s or "CRUDEOIL_NSE" in s or "CRUDEOILNSE" in s:
+        is_mini_nse = ("CRUDEOILM_NSE" in s or "CRUDEOILMNSE" in s or ("CRUDEOILM" in s and "NSE_COM" in s))
+        key_nse = "CRUDEOILM_NSE" if is_mini_nse else "CRUDEOIL_NSE"
         default_nse_com = 0.05 if is_opt else 1.00
-        return float(tick_map.get("CRUDEOIL_NSE", fallback_map.get("CRUDEOIL_NSE", default_nse_com)))
+        return float(tick_map.get(key_nse, fallback_map.get(key_nse, default_nse_com)))
     for comm, ts in sorted(tick_map.items(), key=lambda x: len(x[0]), reverse=True):
         if comm in s:
             return float(ts)
@@ -334,8 +336,10 @@ def get_tick_size_for_symbol(symbol: str = "", instrument_key: str = "") -> floa
 
 def get_lot_size_for_symbol(symbol: str = "", instrument_key: str = "") -> int:
     s = f"{symbol} {instrument_key}".upper()
-    if "NSE_COM" in s or "CRUDEOIL_NSE" in s or "CRUDEOILNSE" in s:
-        return getattr(config, "DEFAULT_LOT_SIZES", {}).get("CRUDEOIL_NSE", 1)
+    if "NSE_COM" in s or "CRUDEOILM_NSE" in s or "CRUDEOILMNSE" in s or "CRUDEOIL_NSE" in s or "CRUDEOILNSE" in s:
+        is_mini_nse = ("CRUDEOILM_NSE" in s or "CRUDEOILMNSE" in s or ("CRUDEOILM" in s and "NSE_COM" in s))
+        key_nse = "CRUDEOILM_NSE" if is_mini_nse else "CRUDEOIL_NSE"
+        return getattr(config, "DEFAULT_LOT_SIZES", {}).get(key_nse, 1)
     for und, ls in sorted(getattr(config, "DEFAULT_LOT_SIZES", {}).items(), key=lambda x: len(x[0]), reverse=True):
         if und in s:
             return ls
@@ -344,8 +348,10 @@ def get_lot_size_for_symbol(symbol: str = "", instrument_key: str = "") -> int:
 
 def get_freeze_limit_lots_for_symbol(symbol: str = "", instrument_key: str = "") -> int:
     s = f"{symbol} {instrument_key}".upper()
-    if "NSE_COM" in s or "CRUDEOIL_NSE" in s or "CRUDEOILNSE" in s:
-        return getattr(config, "FREEZE_LIMIT_LOTS", {}).get("CRUDEOIL_NSE", 100)
+    if "NSE_COM" in s or "CRUDEOILM_NSE" in s or "CRUDEOILMNSE" in s or "CRUDEOIL_NSE" in s or "CRUDEOILNSE" in s:
+        is_mini_nse = ("CRUDEOILM_NSE" in s or "CRUDEOILMNSE" in s or ("CRUDEOILM" in s and "NSE_COM" in s))
+        key_nse = "CRUDEOILM_NSE" if is_mini_nse else "CRUDEOIL_NSE"
+        return getattr(config, "FREEZE_LIMIT_LOTS", {}).get(key_nse, 1000 if is_mini_nse else 100)
     for und, fl_lots in sorted(getattr(config, "FREEZE_LIMIT_LOTS", {}).items(), key=lambda x: len(x[0]), reverse=True):
         if und in s:
             return fl_lots
@@ -360,7 +366,7 @@ def get_freeze_limit_for_symbol(symbol: str = "", instrument_key: str = "") -> i
 
 def get_exchange_segment_for_symbol(symbol: str = "", instrument_key: str = "") -> str:
     s = f"{symbol} {instrument_key}".upper()
-    if "NSE_COM" in s or "CRUDEOIL_NSE" in s or "CRUDEOILNSE" in s:
+    if "NSE_COM" in s or "CRUDEOILM_NSE" in s or "CRUDEOILMNSE" in s or "CRUDEOIL_NSE" in s or "CRUDEOILNSE" in s:
         return "nse_com"
     if "NSE_CM" in s or (symbol and str(symbol).upper().strip().endswith(("-EQ", "-BE", "-BL", "-BZ", "-SM", "-ST"))):
         return "nse_cm"
@@ -2491,8 +2497,9 @@ class PaperBrokerAdapter(BaseBrokerAdapter):
         tt = str(transaction_type).upper()
         s = f"{symbol} {instrument_key}".upper()
         und = "NIFTY"
-        if "NSE_COM" in s or "CRUDEOIL_NSE" in s or "CRUDEOILNSE" in s:
-            und = "CRUDEOIL_NSE"
+        if "NSE_COM" in s or "CRUDEOILM_NSE" in s or "CRUDEOILMNSE" in s or "CRUDEOIL_NSE" in s or "CRUDEOILNSE" in s:
+            is_mini_nse = ("CRUDEOILM_NSE" in s or "CRUDEOILMNSE" in s or ("CRUDEOILM" in s and "NSE_COM" in s))
+            und = "CRUDEOILM_NSE" if is_mini_nse else "CRUDEOIL_NSE"
         else:
             for cand in (
                 "NATGASMINI", "NATURALGAS", "CRUDEOILM", "CRUDEOIL",

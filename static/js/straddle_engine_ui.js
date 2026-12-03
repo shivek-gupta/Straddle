@@ -43,7 +43,8 @@ function canonicalUnderlying(und) {
     if (clean === "MIDCPNIFTY" || clean === "MIDCAPNIFTY" || clean === "NIFTYMIDSELECT") return "MIDCPNIFTY";
     if (clean === "SENSEX" || clean === "BSESENSEX") return "SENSEX";
     if (clean === "BANKEX" || clean === "BSEBANKEX") return "BANKEX";
-    if (clean === "CRUDEOILNSE") return "CRUDEOIL_NSE";
+    if (clean === "CRUDEOILMNSE" || (clean.includes("CRUDEOILM") && clean.includes("NSE"))) return "CRUDEOILM_NSE";
+    if (clean === "CRUDEOILNSE" || (clean.includes("CRUDE") && clean.includes("NSE"))) return "CRUDEOIL_NSE";
     if (clean === "CRUDEOIL" || clean === "CRUDE") return "CRUDEOIL";
     if (clean === "CRUDEOILM") return "CRUDEOILM";
     if (clean === "NATURALGAS" || clean === "NATGAS") return "NATURALGAS";
@@ -114,8 +115,9 @@ function showStraddleToast(message, type = 'info', duration = 2500) {
         setTimeout(() => toast.remove(), 250);
     }, duration);
 
-    // Mirror critical toasts to OS/Desktop Notification when tab is in background
-    if (document.hidden && (type === 'error' || type === 'warning' || type === 'success')) {
+    // Mirror critical toasts to OS/Desktop Notification (triggers OS Notification sound channel in addition to Media)
+    const notifSoundEnabled = !window.StraddleSound || !window.StraddleSound.config || window.StraddleSound.config.notificationSound !== false;
+    if ((document.hidden || notifSoundEnabled) && (type === 'error' || type === 'warning' || type === 'success')) {
         showStraddleDesktopNotification(`Straddle Pro ${type.toUpperCase()}`, String(message), `toast_${type}`);
     }
 }
@@ -139,9 +141,12 @@ function showStraddleDesktopNotification(title, body, tag = "straddle-alert", re
     }
     const opts = {
         body: String(body || ""),
+        icon: "/static/icons/icon-192.png",
+        badge: "/static/icons/icon-192.png",
         tag: String(tag || "straddle-alert"),
         renotify: true,
         requireInteraction: !!requireInteraction,
+        vibrate: [200, 100, 200],
         silent: false
     };
     if (navigator.serviceWorker && navigator.serviceWorker.ready) {
@@ -166,8 +171,25 @@ function parseTradingSymbol(raw) {
     if (!raw || typeof raw !== "string") return raw || "";
     const s = raw.trim().toUpperCase();
     if (s.includes(" ")) return s;
-    
-    // Monthly options: e.g. BANKNIFTY26NOV64300CE -> BANKNIFTY 64300 CE 26 NOV 2026
+
+    const commPrefixes = ["CRUDEOILM", "CRUDEOIL", "NATGASMINI", "NATURALGAS", "GOLDM", "GOLD", "SILVERM", "SILVER", "COPPER"];
+
+    // Commodity DDMMMYY options: e.g. CRUDEOILM16DEC267900PE -> CRUDEOILM 7900 PE 16 DEC 2026
+    const mComm = s.match(/^([A-Z]+)(\d{2})(JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)(\d{2})(\d+(?:\.\d+)?)(CE|PE)$/);
+    if (mComm) {
+        const [_, und, day, mon, yr, strike, opt] = mComm;
+        if (commPrefixes.includes(und) || commPrefixes.some(p => und.startsWith(p))) {
+            return `${und} ${strike} ${opt} ${day} ${mon} 20${yr}`;
+        }
+    }
+    // Commodity DDMMMYY futures: e.g. CRUDEOILM16DEC26FUT -> CRUDEOILM FUT 16 DEC 2026
+    const mCommFut = s.match(/^([A-Z]+)(\d{2})(JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)(\d{2})(FUT)$/);
+    if (mCommFut) {
+        const [_, und, day, mon, yr, fut] = mCommFut;
+        return `${und} FUT ${day} ${mon} 20${yr}`;
+    }
+
+    // Monthly options: e.g. BANKNIFTY26NOV64300CE -> BANKNIFTY 64300 CE NOV 2026
     const mMonth = s.match(/^([A-Z]+)(\d{2})(JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)(\d+(?:\.\d+)?)(CE|PE)$/);
     if (mMonth) {
         const [_, und, yr, mon, strike, opt] = mMonth;
@@ -11807,6 +11829,7 @@ const STRADDLE_STRIKE_STEPS = {
     "CRUDEOIL": 50,
     "CRUDEOILM": 50,
     "CRUDEOIL_NSE": 50,
+    "CRUDEOILM_NSE": 50,
     "NATURALGAS": 5,
     "NATGASMINI": 5,
     "GOLD": 500,
@@ -11826,6 +11849,7 @@ const STRADDLE_LOT_SIZES = {
     "CRUDEOIL": 100,
     "CRUDEOILM": 10,
     "CRUDEOIL_NSE": 1,
+    "CRUDEOILM_NSE": 1,
     "NATURALGAS": 1250,
     "NATGASMINI": 250,
     "GOLD": 1,
@@ -13597,7 +13621,10 @@ function updateOrderMarginSummary() {
         "SILVERM": 104500.0,
         "CRUDEOIL": 210000.0,
         "CRUDEOILM": 21000.0,
-        "CRUDEOIL_NSE": 210000.0,
+        "CRUDEOIL": 210000.0,
+    "CRUDEOILM": 21000.0,
+    "CRUDEOIL_NSE": 210000.0,
+    "CRUDEOILM_NSE": 21000.0,
         "NATURALGAS": 140000.0,
         "NATGASMINI": 28000.0,
         "COPPER": 285000.0,
@@ -13609,7 +13636,7 @@ function updateOrderMarginSummary() {
         "BANKEX": 114000.0
     };
 
-    const PNL_MULT_MAP = { "GOLD": 100.0, "GOLDM": 0.1, "CRUDEOIL_NSE": 100.0 };
+    const PNL_MULT_MAP = { "GOLD": 100.0, "GOLDM": 0.1, "CRUDEOIL_NSE": 100.0, "CRUDEOILM_NSE": 10.0 };
     const pnlMult = PNL_MULT_MAP[und] || 1.0;
     const prodMult = prod === "I" ? 0.75 : 1.0;
 
@@ -17465,6 +17492,7 @@ const COMMODITY_DISPLAY_NAMES = {
     "BANKEX": "BANKEX",
     "CRUDEOIL": "Crude Oil",
     "CRUDEOIL_NSE": "Crude Oil (NSE)",
+    "CRUDEOILM_NSE": "Crude Oil Mini (NSE)",
     "NATURALGAS": "Natural Gas",
     "GOLD": "Gold",
     "SILVER": "Silver",
@@ -17484,6 +17512,7 @@ const COMMODITY_COLOR_MAP = {
     "BANKEX": "#fb7185",
     "CRUDEOIL": "#f43f5e",
     "CRUDEOIL_NSE": "#06b6d4",
+    "CRUDEOILM_NSE": "#38bdf8",
     "NATURALGAS": "#f59e0b",
     "GOLD": "#eab308",
     "SILVER": "#94a3b8",

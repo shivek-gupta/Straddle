@@ -12,6 +12,7 @@
     // Default Configuration
     const DEFAULT_CONFIG = {
         enabled: true,
+        notificationSound: true, // Also trigger OS Notification channel (plays on Notification volume, not just Media)
         volume: 0.85, // 0.0 to 1.0
         categories: {
             target: true,     // Target Hit / Win
@@ -31,6 +32,7 @@
                 const parsed = JSON.parse(raw);
                 return {
                     enabled: parsed.enabled !== false,
+                    notificationSound: parsed.notificationSound !== false,
                     volume: typeof parsed.volume === "number" ? Math.min(1, Math.max(0, parsed.volume)) : DEFAULT_CONFIG.volume,
                     categories: {
                         ...DEFAULT_CONFIG.categories,

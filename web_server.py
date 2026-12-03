@@ -683,15 +683,17 @@ def api_straddle_download_audit_logs():
 
         buf = io.BytesIO()
         wb.save(buf)
-        buf.seek(0)
-
+        data_bytes = buf.getvalue()
         filename = f"straddle_audit_logs_{datetime.now().strftime('%Y%m%d_%H%M%S')}.xlsx"
-        return send_file(
-            buf,
+        resp = Response(
+            data_bytes,
             mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-            as_attachment=True,
-            download_name=filename
         )
+        resp.headers["Content-Disposition"] = f'attachment; filename="{filename}"'
+        resp.headers["Content-Length"] = str(len(data_bytes))
+        resp.headers["X-Content-Type-Options"] = "nosniff"
+        resp.headers["Cache-Control"] = "no-store, max-age=0"
+        return resp
     except Exception as e_excel:
         logger.warning(f"openpyxl unavailable or failed ({e_excel}). Falling back to UTF-8 BOM CSV spreadsheet: {e_excel}")
         try:
@@ -923,14 +925,17 @@ def api_straddle_download_benchmark_report():
 
         buf = io.BytesIO()
         wb.save(buf)
-        buf.seek(0)
+        data_bytes = buf.getvalue()
         filename = f"straddle_benchmark_report_{datetime.now().strftime('%Y%m%d_%H%M%S')}.xlsx"
-        return send_file(
-            buf,
+        resp = Response(
+            data_bytes,
             mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-            as_attachment=True,
-            download_name=filename
         )
+        resp.headers["Content-Disposition"] = f'attachment; filename="{filename}"'
+        resp.headers["Content-Length"] = str(len(data_bytes))
+        resp.headers["X-Content-Type-Options"] = "nosniff"
+        resp.headers["Cache-Control"] = "no-store, max-age=0"
+        return resp
     except Exception as e:
         logger.error(f"Error generating benchmark report: {e}")
         return jsonify({"success": False, "error": str(e)}), 500

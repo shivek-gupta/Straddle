@@ -35,7 +35,7 @@ MONTH_MAP = {
 
 DEFAULT_LOTS = {
     "NIFTY": 65, "BANKNIFTY": 30, "FINNIFTY": 65, "MIDCPNIFTY": 120, "SENSEX": 20, "BANKEX": 30,
-    "CRUDEOIL": 100, "CRUDEOILM": 10, "CRUDEOIL_NSE": 1, "NATURALGAS": 1250, "NATGASMINI": 250,
+    "CRUDEOIL": 100, "CRUDEOILM": 10, "CRUDEOIL_NSE": 1, "CRUDEOILM_NSE": 1, "NATURALGAS": 1250, "NATGASMINI": 250,
     "GOLD": 1, "GOLDM": 100, "SILVER": 30, "SILVERM": 5, "COPPER": 2500
 }
 
@@ -195,7 +195,12 @@ def _sync_instruments_from_kotak_locked(force: bool = False, target_file: Option
                 strike_raw = float(r.get("dStrikePrice", 0.0) or 0.0)
                 strike = round(strike_raw / 100.0, 2) if itype in ("CE", "PE") else 0.0
 
-                canonical_name = "CRUDEOIL_NSE" if (seg == "NSE_COM" and name in ("CRUDEOIL", "CRUDEOILM")) else name
+                if seg == "NSE_COM" and name == "CRUDEOILM":
+                    canonical_name = "CRUDEOILM_NSE"
+                elif seg == "NSE_COM" and name == "CRUDEOIL":
+                    canonical_name = "CRUDEOIL_NSE"
+                else:
+                    canonical_name = name
                 lot = int(r.get("lLotSize") or r.get("iLotSize") or DEFAULT_LOTS.get(canonical_name, 50))
                 freeze = float(r.get("lFreezeQty", 0) or 0)
                 formatted_date = dt.strftime("%d %b %Y").upper()

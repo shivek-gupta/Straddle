@@ -9,6 +9,7 @@
   "orientation": "any",
   "background_color": "#070a13",
   "theme_color": "#070a13",
+  "prefer_related_applications": false,
   "categories": ["finance", "productivity", "business"],
   "shortcuts": [
     {

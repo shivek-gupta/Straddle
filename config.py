@@ -57,6 +57,7 @@ STRIKE_STEPS = {
     "CRUDEOIL": 50,
     "CRUDEOILM": 50,
     "CRUDEOIL_NSE": 50,
+    "CRUDEOILM_NSE": 50,
     "NATURALGAS": 5,
     "NATGASMINI": 5,
     "GOLD": 500,
@@ -77,6 +78,7 @@ DEFAULT_LOT_SIZES = {
     "CRUDEOIL": 100,
     "CRUDEOILM": 10,
     "CRUDEOIL_NSE": 1,
+    "CRUDEOILM_NSE": 1,
     "NATURALGAS": 1250,
     "NATGASMINI": 250,
     "GOLD": 1,
@@ -92,6 +94,7 @@ PNL_MULTIPLIERS = {
     "GOLD": 100.0,
     "GOLDM": 0.1,
     "CRUDEOIL_NSE": 100.0,
+    "CRUDEOILM_NSE": 10.0,
 }
 
 # Exchange Freeze Limits in Lots
@@ -105,6 +108,7 @@ FREEZE_LIMIT_LOTS = {
     "CRUDEOIL": 100,    # MCX CRUDEOIL: 100 lots (10,000 qty @ 100)
     "CRUDEOILM": 1000,  # MCX CRUDEOILM: 1000 lots (10,000 qty @ 10)
     "CRUDEOIL_NSE": 100,# NSE_COM CRUDEOIL: 100 lots (100 qty @ 1 lot = 100 bbl)
+    "CRUDEOILM_NSE": 1000, # NSE_COM CRUDEOILM: 1000 lots (1000 qty @ 1 lot = 10 bbl)
     "NATURALGAS": 48,   # MCX NATURALGAS: 48 lots (60,000 qty @ 1250)
     "NATGASMINI": 240,  # MCX NATGASMINI: 240 lots (60,000 qty @ 250)
     "GOLD": 100,        # MCX GOLD: 100 lots (100 qty @ 1)
@@ -125,6 +129,7 @@ FREEZE_LIMITS = {
     "CRUDEOIL": 10000,   # 100 lots * 100
     "CRUDEOILM": 10000,  # 1000 lots * 10
     "CRUDEOIL_NSE": 100, # 100 lots * 1
+    "CRUDEOILM_NSE": 1000, # 1000 lots * 1
     "NATURALGAS": 60000, # 48 lots * 1250
     "NATGASMINI": 60000, # 240 lots * 250
     "GOLD": 100,         # 100 lots * 1
@@ -145,6 +150,7 @@ TICK_SIZES = {
     "CRUDEOIL": 1.00,
     "CRUDEOILM": 1.00,
     "CRUDEOIL_NSE": 1.00,
+    "CRUDEOILM_NSE": 1.00,
     "NATURALGAS": 0.10,
     "NATGASMINI": 0.10,
     "GOLD": 1.00,
@@ -165,6 +171,7 @@ OPTION_TICK_SIZES = {
     "CRUDEOIL": 0.05,
     "CRUDEOILM": 0.05,
     "CRUDEOIL_NSE": 0.05,
+    "CRUDEOILM_NSE": 0.05,
     "NATURALGAS": 0.05,
     "NATGASMINI": 0.05,
     "GOLD": 0.50,
@@ -185,6 +192,7 @@ DEFAULT_MARGIN_PER_LOT = {
     "CRUDEOIL": 210000.0,
     "CRUDEOILM": 21000.0,
     "CRUDEOIL_NSE": 210000.0,
+    "CRUDEOILM_NSE": 21000.0,
     "NATURALGAS": 140000.0,
     "NATGASMINI": 28000.0,
     "GOLD": 1815574.25,
@@ -205,6 +213,7 @@ BASE_SPAN_PER_LOT = {
     "CRUDEOIL": 165000.0,
     "CRUDEOILM": 16500.0,
     "CRUDEOIL_NSE": 165000.0,
+    "CRUDEOILM_NSE": 16500.0,
     "NATURALGAS": 110000.0,
     "NATGASMINI": 22000.0,
     "GOLD": 1450000.0,
@@ -225,6 +234,7 @@ BASE_EXP_PER_LOT = {
     "CRUDEOIL": 90000.0,
     "CRUDEOILM": 9000.0,
     "CRUDEOIL_NSE": 90000.0,
+    "CRUDEOILM_NSE": 9000.0,
     "NATURALGAS": 60000.0,
     "NATGASMINI": 12000.0,
     "GOLD": 731148.50,
@@ -288,6 +298,25 @@ ALL_UNDERLYINGS_LIST = [
         "strike_step": 50,
         "tick_size": 1.00,
         "freeze_limit": 100,
+        "market_hours": "09:00 - 23:30",
+        "quote_unit": "₹/bbl"
+    },
+    {
+        "id": "CRUDEOILM_NSE",
+        "symbol": "CRUDEOILM_NSE",
+        "label": "Crude Oil Mini (NSE)",
+        "display_name": "Crude Oil Mini (NSE)",
+        "segment": "NSE_COM",
+        "exchange": "NSE",
+        "is_commodity": True,
+        "color": "#38bdf8",
+        "bg_color": "rgba(56, 189, 248, 0.15)",
+        "border_color": "#38bdf8",
+        "lot_size": 1,
+        "qty_multiplier": 10.0,
+        "strike_step": 50,
+        "tick_size": 1.00,
+        "freeze_limit": 1000,
         "market_hours": "09:00 - 23:30",
         "quote_unit": "₹/bbl"
     },
@@ -450,6 +479,7 @@ UNDERLYING_SYMBOLS = {
     "CRUDEOIL": "CRUDEOIL",
     "CRUDEOILM": "CRUDEOILM",
     "CRUDEOIL_NSE": "CRUDEOIL",
+    "CRUDEOILM_NSE": "CRUDEOILM",
     "NATURALGAS": "NATURALGAS",
     "NATGASMINI": "NATGASMINI",
     "GOLD": "GOLD",
