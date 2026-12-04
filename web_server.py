@@ -32,7 +32,10 @@ from flask import Flask, jsonify, request, render_template, send_from_directory,
 import config
 import kotak_auth
 import kotak_broker_adapter
-import web_push_service
+try:
+    import web_push_service
+except Exception as _wp_err:
+    web_push_service = None
 from straddle_engine import get_straddle_manager
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")

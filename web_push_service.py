@@ -16,11 +16,6 @@ from typing import Any, Dict, List, Optional
 from urllib.parse import urlparse
 
 import requests
-from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import ec
-from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
-from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
 import config
 
@@ -50,8 +45,35 @@ def _b64url_decode(data: str) -> bytes:
     return base64.urlsafe_b64decode(data + pad)
 
 
+def _ensure_cryptography():
+    """Import cryptography primitives lazily; auto-install if missing on host."""
+    try:
+        from cryptography.hazmat.primitives import hashes, serialization
+        from cryptography.hazmat.primitives.asymmetric import ec
+        from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+        from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+        return hashes, serialization, ec, decode_dss_signature, AESGCM, HKDF
+    except ImportError:
+        import subprocess
+        import sys
+        logger.warning("[WebPush] cryptography package missing; attempting auto-install...")
+        subprocess.run(
+            [sys.executable, "-m", "pip", "install", "cryptography>=41.0.0", "--quiet"],
+            check=True,
+            timeout=90,
+        )
+        from cryptography.hazmat.primitives import hashes, serialization
+        from cryptography.hazmat.primitives.asymmetric import ec
+        from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+        from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+        return hashes, serialization, ec, decode_dss_signature, AESGCM, HKDF
+
+
 def _get_or_create_vapid_keys() -> Dict[str, Any]:
     """Load existing VAPID P-256 keypair or generate and persist a new one."""
+    _, serialization, ec, _, _, _ = _ensure_cryptography()
     with _PUSH_LOCK:
         if VAPID_KEYS_FILE.exists():
             try:
@@ -255,8 +277,9 @@ def update_push_settings(payload: Dict[str, Any]) -> Dict[str, Any]:
     return {"success": True, "settings": get_push_settings()}
 
 
-def _build_vapid_jwt(endpoint: str, priv_key: ec.EllipticCurvePrivateKey) -> str:
+def _build_vapid_jwt(endpoint: str, priv_key: Any) -> str:
     """Create an ES256 VAPID JWT per RFC 8292."""
+    hashes, _, ec, decode_dss_signature, _, _ = _ensure_cryptography()
     parsed = urlparse(endpoint)
     aud = f"{parsed.scheme}://{parsed.netloc}"
     header = _b64url_encode(json.dumps({"typ": "JWT", "alg": "ES256"}, separators=(",", ":")).encode("utf-8"))
@@ -279,6 +302,7 @@ def _build_vapid_jwt(endpoint: str, priv_key: ec.EllipticCurvePrivateKey) -> str
 
 def encrypt_web_push_payload(plaintext: bytes, p256dh_b64: str, auth_b64: str) -> bytes:
     """Encrypt payload using RFC 8291 (aes128gcm) content encoding."""
+    hashes, serialization, ec, _, AESGCM, HKDF = _ensure_cryptography()
     ua_public_bytes = _b64url_decode(p256dh_b64)
     auth_secret = _b64url_decode(auth_b64)
     ua_public_key = ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP256R1(), ua_public_bytes)
