@@ -395,6 +395,20 @@
                             style="background:rgba(16,185,129,0.15); color:#10b981; border:1px solid #059669; border-radius:4px; padding:1px 6px; font-size:10px; font-weight:800;">ERRORS
                             ON</span>
                     </div>
+                    <!-- Background Push Notifications (PWA) -->
+                    <div id="settingsMenuPushRow"
+                        onclick="openPushSettingsModal(); closeTopbarSettingsDropdown();"
+                        style="display:flex; align-items:center; justify-content:space-between; padding:10px 14px; border-bottom:1px solid rgba(255,255,255,0.06); cursor:pointer; transition:background 0.15s ease;"
+                        onmouseenter="this.style.background='#161822'"
+                        onmouseleave="this.style.background='transparent'"
+                        title="Configure Background Web Push & Keep-Awake Settings">
+                        <div style="display:flex; align-items:center; gap:8px;">
+                            <span>🔔</span>
+                            <span style="font-weight:700; color:#f8fafc; font-size:12px;">Background Push (PWA)</span>
+                        </div>
+                        <span id="settingsPushBadge"
+                            style="background:rgba(100,116,139,0.15); color:#94a3b8; border:1px solid #475569; border-radius:4px; padding:1px 6px; font-size:10px; font-weight:800;">SETUP</span>
+                    </div>
                     <!-- Install Chrome App (PWA) -->
                     <div id="settingsMenuInstallPwaRow"
                         onclick="installStraddlePwaApp(); closeTopbarSettingsDropdown();"
@@ -5065,6 +5079,116 @@
         </div>
     </div>
 
+    <!-- BACKGROUND PUSH NOTIFICATIONS & KEEP-ACTIVE MODAL (PWA) -->
+    <div id="modalPushSettings" class="straddle-modal-backdrop" style="display:none; z-index:210000;"
+        onclick="if(event.target === this) closePushSettingsModal()">
+        <div class="straddle-modal-dialog" style="max-width:560px; width:95%;">
+            <div class="straddle-modal-header">
+                <h3>🔔 Background Push &amp; Keep-Active (PWA)</h3>
+                <button type="button" class="straddle-modal-close" onclick="closePushSettingsModal()">✕</button>
+            </div>
+            <div class="straddle-modal-body" style="max-height:76vh; overflow-y:auto;">
+                <div style="background:rgba(56,189,248,0.08); border:1px solid rgba(56,189,248,0.28); border-radius:8px; padding:11px 13px; margin-bottom:14px; font-size:11.5px; color:#cbd5e1; line-height:1.45;">
+                    <b style="color:#38bdf8;">How Background Alerts Work:</b> Mobile &amp; desktop browsers pause background tabs to save battery. Subscribing this device to <b>Server Web Push</b> lets your Oracle Cloud backend wake up the Straddle PWA and deliver instant alerts even when Chrome is minimized or your phone is locked.
+                </div>
+
+                <!-- This Device Push Subscription Card -->
+                <div style="display:flex; align-items:center; justify-content:space-between; gap:10px; background:#0c111d; border:1px solid #1e293b; border-radius:8px; padding:12px 14px; margin-bottom:12px;">
+                    <div>
+                        <div style="font-size:13px; font-weight:800; color:#f8fafc;">This Device Push Alerts</div>
+                        <div id="pushDeviceStatusText" style="font-size:11px; color:#94a3b8;">Checking browser support...</div>
+                    </div>
+                    <button type="button" id="pushDeviceToggleBtn" class="straddle-btn btn-primary"
+                        onclick="toggleCurrentDevicePush()" style="white-space:nowrap;">Enable Push</button>
+                </div>
+
+                <!-- Master Global Push Toggle -->
+                <div style="display:flex; align-items:center; justify-content:space-between; background:#0c111d; border:1px solid #1e293b; border-radius:8px; padding:10px 14px; margin-bottom:12px;">
+                    <div>
+                        <div style="font-size:12.5px; font-weight:800; color:#f8fafc;">Master Web Push Broadcast</div>
+                        <div style="font-size:11px; color:#94a3b8;">Enable or pause push delivery to all registered devices</div>
+                    </div>
+                    <label style="display:inline-flex; align-items:center; gap:8px; cursor:pointer;">
+                        <input type="checkbox" id="pushCfgEnabled" checked style="width:18px; height:18px; accent-color:#10b981;">
+                        <span style="font-size:11.5px; font-weight:800; color:#10b981;">ACTIVE</span>
+                    </label>
+                </div>
+
+                <!-- Screen Wake Lock (Keep Awake While Open) -->
+                <div style="display:flex; align-items:center; justify-content:space-between; background:#0c111d; border:1px solid #1e293b; border-radius:8px; padding:10px 14px; margin-bottom:14px;">
+                    <div>
+                        <div style="font-size:12.5px; font-weight:800; color:#f8fafc;">Keep Screen Awake (While App Open)</div>
+                        <div id="pushWakeLockStatus" style="font-size:11px; color:#94a3b8;">Prevents laptop/phone screen sleep while dashboard is visible</div>
+                    </div>
+                    <label style="display:inline-flex; align-items:center; gap:8px; cursor:pointer;">
+                        <input type="checkbox" id="pushWakeLockToggle" onchange="toggleWakeLockKeepAwake(this.checked)" style="width:18px; height:18px; accent-color:#38bdf8;">
+                        <span style="font-size:11px; font-weight:800; color:#38bdf8;">AWAKE</span>
+                    </label>
+                </div>
+
+                <div style="font-size:11px; font-weight:800; color:#38bdf8; text-transform:uppercase; letter-spacing:0.6px; margin-bottom:8px;">
+                    Push Alert Categories
+                </div>
+                <div style="display:grid; grid-template-columns:1fr 1fr; gap:8px; margin-bottom:14px;">
+                    <label style="display:flex; align-items:center; justify-content:space-between; padding:8px 10px; background:#0b0f19; border:1px solid #1e293b; border-radius:8px; cursor:pointer; font-size:11.5px; color:#f87171; font-weight:700;">
+                        <span>🚨 Errors &amp; Rejects</span>
+                        <input type="checkbox" id="pushCat_errors" checked style="width:16px; height:16px; accent-color:#ef4444;">
+                    </label>
+                    <label style="display:flex; align-items:center; justify-content:space-between; padding:8px 10px; background:#0b0f19; border:1px solid #1e293b; border-radius:8px; cursor:pointer; font-size:11.5px; color:#fbbf24; font-weight:700;">
+                        <span>⚠️ Cancellations</span>
+                        <input type="checkbox" id="pushCat_unexpected_cancellations" checked style="width:16px; height:16px; accent-color:#f59e0b;">
+                    </label>
+                    <label style="display:flex; align-items:center; justify-content:space-between; padding:8px 10px; background:#0b0f19; border:1px solid #1e293b; border-radius:8px; cursor:pointer; font-size:11.5px; color:#fb923c; font-weight:700;">
+                        <span>🛡️ Margin Safety</span>
+                        <input type="checkbox" id="pushCat_margin_safety" checked style="width:16px; height:16px; accent-color:#f97316;">
+                    </label>
+                    <label style="display:flex; align-items:center; justify-content:space-between; padding:8px 10px; background:#0b0f19; border:1px solid #1e293b; border-radius:8px; cursor:pointer; font-size:11.5px; color:#34d399; font-weight:700;">
+                        <span>🎯 SL / Target Hits</span>
+                        <input type="checkbox" id="pushCat_sl_target_hits" checked style="width:16px; height:16px; accent-color:#10b981;">
+                    </label>
+                    <label style="display:flex; align-items:center; justify-content:space-between; padding:8px 10px; background:#0b0f19; border:1px solid #1e293b; border-radius:8px; cursor:pointer; font-size:11.5px; color:#38bdf8; font-weight:700;">
+                        <span>⚡ Order Fills</span>
+                        <input type="checkbox" id="pushCat_order_fills" checked style="width:16px; height:16px; accent-color:#0ea5e9;">
+                    </label>
+                    <label style="display:flex; align-items:center; justify-content:space-between; padding:8px 10px; background:#0b0f19; border:1px solid #1e293b; border-radius:8px; cursor:pointer; font-size:11.5px; color:#c084fc; font-weight:700;">
+                        <span>🔐 Auth Events</span>
+                        <input type="checkbox" id="pushCat_auth_events" checked style="width:16px; height:16px; accent-color:#a855f7;">
+                    </label>
+                    <label style="display:flex; align-items:center; justify-content:space-between; padding:8px 10px; background:#0b0f19; border:1px solid #1e293b; border-radius:8px; cursor:pointer; font-size:11.5px; color:#94a3b8; font-weight:700; grid-column:span 2;">
+                        <span>⚙️ System Events (Startup / Sync)</span>
+                        <input type="checkbox" id="pushCat_system_events" style="width:16px; height:16px; accent-color:#64748b;">
+                    </label>
+                </div>
+
+                <!-- Registered Devices -->
+                <div style="font-size:11px; font-weight:800; color:#38bdf8; text-transform:uppercase; letter-spacing:0.6px; margin-bottom:6px;">
+                    Subscribed Devices (<span id="pushDeviceCount">0</span>)
+                </div>
+                <div id="pushDevicesList" style="background:#090a0e; border:1px solid #1e293b; border-radius:8px; padding:8px 10px; font-size:11px; color:#94a3b8; margin-bottom:12px; max-height:110px; overflow-y:auto;">
+                    No devices subscribed yet.
+                </div>
+
+                <!-- OS & Chrome Background Tips -->
+                <details style="background:#090a0e; border:1px solid #1e293b; border-radius:8px; padding:9px 12px; margin-bottom:10px; font-size:11px; color:#94a3b8;">
+                    <summary style="cursor:pointer; font-weight:800; color:#e2e8f0;">📋 Desktop &amp; Mobile Background Setup Checklist</summary>
+                    <ul style="margin:8px 0 0 16px; padding:0; line-height:1.55;">
+                        <li><b>HTTPS Required:</b> Web Push requires <code>https://</code> (or <code>localhost</code>). Use your Oracle Cloud HTTPS domain (e.g. DuckDNS/Cloudflare/Nginx SSL) on mobile &amp; desktop.</li>
+                        <li><b>Desktop Chrome:</b> Open <code>chrome://settings/performance</code> → add this site under <b>Always keep these sites active</b>.</li>
+                        <li><b>Android:</b> Long-press the <b>StraddlePro</b> app icon → <b>App info</b> → <b>Battery</b> → select <b>Unrestricted</b>.</li>
+                        <li><b>iPhone (iOS 16.4+):</b> Open in Safari → Share → <b>Add to Home Screen</b>, then open the installed icon and tap <b>Enable Push</b>.</li>
+                    </ul>
+                </details>
+
+                <div id="pushTestResultBox" style="display:none; padding:9px 12px; border-radius:6px; font-size:11.5px; font-weight:700;"></div>
+            </div>
+            <div class="straddle-modal-footer">
+                <button type="button" class="straddle-btn btn-outline" onclick="closePushSettingsModal()">Close</button>
+                <button type="button" class="straddle-btn btn-warning" onclick="testPushAlert()">🔔 Send Test Push</button>
+                <button type="button" class="straddle-btn btn-primary" onclick="savePushSettings()">💾 Save Push Settings</button>
+            </div>
+        </div>
+    </div>
+
     <!-- SYSTEM GIT ACTIONS & CLOUD SYNC MODAL -->
     <div id="modalSystemUpdate" class="straddle-modal-backdrop" style="display:none;">
         <div class="straddle-modal-dialog">
@@ -6561,13 +6685,319 @@
 
         // Progressive Web App (PWA) Service Worker Registration & Chrome Install Prompt
         window._deferredPwaPrompt = null;
+        window._straddleSwReg = null;
+        window._straddleWakeLock = null;
+
+        function urlBase64ToUint8Array(base64String) {
+            const padding = "=".repeat((4 - (base64String.length % 4)) % 4);
+            const base64 = (base64String + padding).replace(/-/g, "+").replace(/_/g, "/");
+            const rawData = window.atob(base64);
+            const outputArray = new Uint8Array(rawData.length);
+            for (let i = 0; i < rawData.length; ++i) {
+                outputArray[i] = rawData.charCodeAt(i);
+            }
+            return outputArray;
+        }
+
+        async function syncExistingPushSubscription(reg) {
+            try {
+                if (!reg || !("pushManager" in reg) || !("Notification" in window)) return;
+                if (Notification.permission === "granted") {
+                    const existing = await reg.pushManager.getSubscription();
+                    if (existing) {
+                        await fetch("/api/push/subscribe", {
+                            method: "POST",
+                            headers: { "Content-Type": "application/json" },
+                            body: JSON.stringify(existing.toJSON())
+                        });
+                    }
+                }
+                refreshPushSettingsBadge();
+            } catch (e) { }
+        }
+
         if ("serviceWorker" in navigator) {
             window.addEventListener("load", () => {
-                navigator.serviceWorker.register("/sw.js?v=2.1")
-                    .then((reg) => console.log("[PWA] Service Worker registered, scope:", reg.scope))
+                navigator.serviceWorker.register("/sw.js?v=2.2")
+                    .then((reg) => {
+                        window._straddleSwReg = reg;
+                        console.log("[PWA] Service Worker registered, scope:", reg.scope);
+                        syncExistingPushSubscription(reg);
+                    })
                     .catch((err) => console.log("[PWA] Service Worker note:", err));
             });
         }
+
+        async function refreshPushSettingsBadge() {
+            const badge = document.getElementById("settingsPushBadge");
+            if (!badge) return;
+            if (!window.isSecureContext) {
+                badge.textContent = "HTTPS REQ";
+                badge.style.color = "#fbbf24";
+                badge.style.borderColor = "#d97706";
+                badge.style.background = "rgba(245,158,11,0.15)";
+                return;
+            }
+            if ("Notification" in window && Notification.permission === "denied") {
+                badge.textContent = "BLOCKED";
+                badge.style.color = "#f87171";
+                badge.style.borderColor = "#dc2626";
+                badge.style.background = "rgba(239,68,68,0.15)";
+                return;
+            }
+            try {
+                const reg = window._straddleSwReg || (await navigator.serviceWorker.getRegistration());
+                const sub = reg && reg.pushManager ? await reg.pushManager.getSubscription() : null;
+                if (sub) {
+                    badge.textContent = "ACTIVE";
+                    badge.style.color = "#10b981";
+                    badge.style.borderColor = "#059669";
+                    badge.style.background = "rgba(16,185,129,0.15)";
+                } else {
+                    badge.textContent = "ENABLE";
+                    badge.style.color = "#38bdf8";
+                    badge.style.borderColor = "#0284c7";
+                    badge.style.background = "rgba(56,189,248,0.15)";
+                }
+            } catch (_) { }
+        }
+
+        async function openPushSettingsModal() {
+            const modal = document.getElementById("modalPushSettings");
+            if (modal) modal.style.display = "flex";
+            const resBox = document.getElementById("pushTestResultBox");
+            if (resBox) resBox.style.display = "none";
+            await refreshPushSettingsUI();
+        }
+        function closePushSettingsModal() {
+            const modal = document.getElementById("modalPushSettings");
+            if (modal) modal.style.display = "none";
+        }
+
+        async function refreshPushSettingsUI() {
+            const statusText = document.getElementById("pushDeviceStatusText");
+            const toggleBtn = document.getElementById("pushDeviceToggleBtn");
+            const wakeToggle = document.getElementById("pushWakeLockToggle");
+            if (wakeToggle) wakeToggle.checked = localStorage.getItem("straddle_keep_awake") === "1";
+
+            if (!window.isSecureContext) {
+                if (statusText) statusText.textContent = "Requires HTTPS (or localhost). Open via HTTPS to enable Web Push.";
+                if (toggleBtn) { toggleBtn.textContent = "HTTPS Required"; toggleBtn.disabled = true; }
+            } else if (!("serviceWorker" in navigator) || !("PushManager" in window) || !("Notification" in window)) {
+                if (statusText) statusText.textContent = "This browser does not support Web Push notifications.";
+                if (toggleBtn) { toggleBtn.textContent = "Unsupported"; toggleBtn.disabled = true; }
+            } else if (Notification.permission === "denied") {
+                if (statusText) statusText.textContent = "Notifications blocked in Chrome site settings. Allow Notifications & reload.";
+                if (toggleBtn) { toggleBtn.textContent = "Blocked"; toggleBtn.disabled = true; }
+            } else {
+                const reg = window._straddleSwReg || (await navigator.serviceWorker.ready);
+                window._straddleSwReg = reg;
+                const sub = await reg.pushManager.getSubscription();
+                if (toggleBtn) toggleBtn.disabled = false;
+                if (sub) {
+                    if (statusText) statusText.textContent = "✅ Subscribed — this device receives background alerts.";
+                    if (toggleBtn) {
+                        toggleBtn.textContent = "Disable on Device";
+                        toggleBtn.className = "straddle-btn btn-outline";
+                    }
+                } else {
+                    if (statusText) statusText.textContent = "Not subscribed yet. Click Enable Push to receive background alerts.";
+                    if (toggleBtn) {
+                        toggleBtn.textContent = "Enable Push";
+                        toggleBtn.className = "straddle-btn btn-primary";
+                    }
+                }
+            }
+
+            try {
+                const res = await fetch("/api/push/settings");
+                const d = await res.json();
+                if (d.success && d.settings) {
+                    const s = d.settings;
+                    const enEl = document.getElementById("pushCfgEnabled");
+                    if (enEl) enEl.checked = !!s.enabled;
+                    const cats = s.categories || {};
+                    ["errors", "unexpected_cancellations", "margin_safety", "sl_target_hits", "order_fills", "auth_events", "system_events"].forEach(k => {
+                        const cb = document.getElementById("pushCat_" + k);
+                        if (cb) cb.checked = !!cats[k];
+                    });
+                    const cntEl = document.getElementById("pushDeviceCount");
+                    if (cntEl) cntEl.textContent = String(s.subscription_count || 0);
+                    const listEl = document.getElementById("pushDevicesList");
+                    if (listEl) {
+                        if (!s.devices || s.devices.length === 0) {
+                            listEl.innerHTML = "No devices subscribed yet.";
+                        } else {
+                            listEl.innerHTML = s.devices.map(dev => (
+                                `<div style="display:flex; justify-content:space-between; align-items:center; padding:4px 0; border-bottom:1px solid rgba(255,255,255,0.05);">
+                                    <span>📱 <b style="color:#e2e8f0;">${escapeHtml(dev.device_name || "Device")}</b></span>
+                                    <span style="font-family:var(--font-mono); font-size:10px; color:#64748b;">...${escapeHtml(dev.endpoint_tail || "")}</span>
+                                </div>`
+                            )).join("");
+                        }
+                    }
+                }
+            } catch (e) { }
+            refreshPushSettingsBadge();
+        }
+
+        async function toggleCurrentDevicePush() {
+            const resBox = document.getElementById("pushTestResultBox");
+            try {
+                const reg = window._straddleSwReg || (await navigator.serviceWorker.ready);
+                window._straddleSwReg = reg;
+                const existing = await reg.pushManager.getSubscription();
+                if (existing) {
+                    const ep = existing.endpoint;
+                    await existing.unsubscribe();
+                    await fetch("/api/push/unsubscribe", {
+                        method: "POST",
+                        headers: { "Content-Type": "application/json" },
+                        body: JSON.stringify({ endpoint: ep })
+                    });
+                    safeStraddleToast("Push notifications disabled on this device.", "info");
+                } else {
+                    const perm = await Notification.requestPermission();
+                    if (perm !== "granted") {
+                        safeStraddleToast("Notification permission was not granted.", "warning");
+                        await refreshPushSettingsUI();
+                        return;
+                    }
+                    const keyRes = await fetch("/api/push/vapid_public_key");
+                    const keyData = await keyRes.json();
+                    if (!keyData.success || !keyData.public_key) {
+                        throw new Error(keyData.error || "Missing VAPID public key");
+                    }
+                    const sub = await reg.pushManager.subscribe({
+                        userVisibleOnly: true,
+                        applicationServerKey: urlBase64ToUint8Array(keyData.public_key)
+                    });
+                    const saveRes = await fetch("/api/push/subscribe", {
+                        method: "POST",
+                        headers: { "Content-Type": "application/json" },
+                        body: JSON.stringify(sub.toJSON())
+                    });
+                    const saveData = await saveRes.json();
+                    if (!saveData.success) throw new Error(saveData.error || "Subscription save failed");
+                    safeStraddleToast("Background Push enabled on " + (saveData.device_name || "this device") + "!", "success");
+                }
+            } catch (e) {
+                safeStraddleToast("Push setup error: " + e.message, "error");
+                if (resBox) {
+                    resBox.style.display = "block";
+                    resBox.style.background = "rgba(239,68,68,0.15)";
+                    resBox.style.color = "#f87171";
+                    resBox.style.border = "1px solid #dc2626";
+                    resBox.textContent = "❌ " + e.message;
+                }
+            }
+            await refreshPushSettingsUI();
+        }
+
+        async function savePushSettings() {
+            const cats = {};
+            ["errors", "unexpected_cancellations", "margin_safety", "sl_target_hits", "order_fills", "auth_events", "system_events"].forEach(k => {
+                const cb = document.getElementById("pushCat_" + k);
+                if (cb) cats[k] = !!cb.checked;
+            });
+            const payload = {
+                enabled: !!document.getElementById("pushCfgEnabled")?.checked,
+                categories: cats
+            };
+            const resBox = document.getElementById("pushTestResultBox");
+            try {
+                const res = await fetch("/api/push/settings", {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify(payload)
+                });
+                const d = await res.json();
+                if (d.success) {
+                    safeStraddleToast("Push notification preferences saved!", "success");
+                    if (resBox) {
+                        resBox.style.display = "block";
+                        resBox.style.background = "rgba(16,185,129,0.15)";
+                        resBox.style.color = "#10b981";
+                        resBox.style.border = "1px solid #059669";
+                        resBox.textContent = "✅ Push settings saved.";
+                    }
+                }
+            } catch (e) {
+                safeStraddleToast("Failed to save push settings", "error");
+            }
+        }
+
+        async function testPushAlert() {
+            const resBox = document.getElementById("pushTestResultBox");
+            if (resBox) {
+                resBox.style.display = "block";
+                resBox.style.background = "rgba(56,189,248,0.12)";
+                resBox.style.color = "#38bdf8";
+                resBox.style.border = "1px solid #0284c7";
+                resBox.textContent = "⏳ Sending background Web Push test...";
+            }
+            try {
+                const res = await fetch("/api/push/test", { method: "POST" });
+                const d = await res.json();
+                if (resBox) {
+                    if (d.sent > 0) {
+                        resBox.style.background = "rgba(16,185,129,0.15)";
+                        resBox.style.color = "#10b981";
+                        resBox.style.border = "1px solid #059669";
+                        resBox.textContent = `✅ Delivered push to ${d.sent}/${d.total} device(s)!`;
+                    } else {
+                        resBox.style.background = "rgba(245,158,11,0.15)";
+                        resBox.style.color = "#fbbf24";
+                        resBox.style.border = "1px solid #d97706";
+                        resBox.textContent = "⚠️ " + (d.reason || "No active subscriptions delivered. Click Enable Push first.");
+                    }
+                }
+            } catch (e) {
+                if (resBox) {
+                    resBox.style.background = "rgba(239,68,68,0.15)";
+                    resBox.style.color = "#f87171";
+                    resBox.style.border = "1px solid #dc2626";
+                    resBox.textContent = "❌ Test push failed: " + e.message;
+                }
+            }
+        }
+
+        async function acquireWakeLockIfEnabled() {
+            if (localStorage.getItem("straddle_keep_awake") !== "1") return;
+            if (!("wakeLock" in navigator) || document.visibilityState !== "visible") return;
+            try {
+                if (!window._straddleWakeLock) {
+                    window._straddleWakeLock = await navigator.wakeLock.request("screen");
+                    window._straddleWakeLock.addEventListener("release", () => {
+                        window._straddleWakeLock = null;
+                    });
+                }
+            } catch (_) { }
+        }
+
+        async function toggleWakeLockKeepAwake(enabled) {
+            localStorage.setItem("straddle_keep_awake", enabled ? "1" : "0");
+            const stEl = document.getElementById("pushWakeLockStatus");
+            if (enabled) {
+                await acquireWakeLockIfEnabled();
+                if (stEl) stEl.textContent = window._straddleWakeLock ? "✅ Screen Wake Lock active while app is visible." : "Wake Lock requested (activates when visible on HTTPS).";
+                safeStraddleToast("Keep Screen Awake enabled", "success");
+            } else {
+                try {
+                    if (window._straddleWakeLock) await window._straddleWakeLock.release();
+                } catch (_) { }
+                window._straddleWakeLock = null;
+                if (stEl) stEl.textContent = "Prevents laptop/phone screen sleep while dashboard is visible";
+                safeStraddleToast("Keep Screen Awake disabled", "info");
+            }
+        }
+
+        document.addEventListener("visibilitychange", () => {
+            if (document.visibilityState === "visible") {
+                acquireWakeLockIfEnabled();
+            }
+        });
+        window.addEventListener("load", () => { acquireWakeLockIfEnabled(); });
         window.addEventListener("beforeinstallprompt", (e) => {
             e.preventDefault();
             window._deferredPwaPrompt = e;

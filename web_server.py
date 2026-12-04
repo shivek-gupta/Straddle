@@ -32,6 +32,7 @@ from flask import Flask, jsonify, request, render_template, send_from_directory,
 import config
 import kotak_auth
 import kotak_broker_adapter
+import web_push_service
 from straddle_engine import get_straddle_manager
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
@@ -147,6 +148,74 @@ def api_straddle_telegram_test():
     try:
         mgr = get_straddle_manager()
         return jsonify(mgr.test_telegram_alert())
+    except Exception as e:
+        return jsonify({"success": False, "error": str(e)}), 500
+
+
+# ==========================================================
+# WEB PUSH (PWA BACKGROUND NOTIFICATIONS) ROUTES
+# ==========================================================
+
+@app.route("/api/push/vapid_public_key", methods=["GET"])
+def api_push_vapid_public_key():
+    try:
+        settings = web_push_service.get_push_settings()
+        return jsonify({
+            "success": True,
+            "public_key": settings["vapid_public_key"],
+            "enabled": settings["enabled"],
+            "subscription_count": settings["subscription_count"],
+        })
+    except Exception as e:
+        return jsonify({"success": False, "error": str(e)}), 500
+
+
+@app.route("/api/push/subscribe", methods=["POST"])
+def api_push_subscribe():
+    try:
+        data = request.get_json(silent=True) or {}
+        ua = request.headers.get("User-Agent", "")
+        res = web_push_service.save_subscription(data, user_agent=ua)
+        status = 200 if res.get("success") else 400
+        return jsonify(res), status
+    except Exception as e:
+        return jsonify({"success": False, "error": str(e)}), 500
+
+
+@app.route("/api/push/unsubscribe", methods=["POST"])
+def api_push_unsubscribe():
+    try:
+        data = request.get_json(silent=True) or {}
+        endpoint = str(data.get("endpoint") or "").strip()
+        return jsonify(web_push_service.remove_subscription(endpoint))
+    except Exception as e:
+        return jsonify({"success": False, "error": str(e)}), 500
+
+
+@app.route("/api/push/settings", methods=["GET", "POST"])
+def api_push_settings():
+    try:
+        if request.method == "POST":
+            data = request.get_json(silent=True) or {}
+            return jsonify(web_push_service.update_push_settings(data))
+        return jsonify({"success": True, "settings": web_push_service.get_push_settings()})
+    except Exception as e:
+        return jsonify({"success": False, "error": str(e)}), 500
+
+
+@app.route("/api/push/test", methods=["POST"])
+def api_push_test():
+    try:
+        res = web_push_service.send_web_push_notification(
+            title="⚡ Straddle Pro • Push Test",
+            body="Background PWA notifications are active on this device!",
+            category="system_events",
+            url="/",
+            tag="straddle-push-test",
+            require_interaction=False,
+            force=True,
+        )
+        return jsonify(res)
     except Exception as e:
         return jsonify({"success": False, "error": str(e)}), 500
 

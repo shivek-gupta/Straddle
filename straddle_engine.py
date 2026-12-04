@@ -2306,7 +2306,22 @@ class StraddleManager:
             return {"success": False, "error": str(e)}
 
     def _send_telegram_alert(self, message: str, category: str = "errors"):
-        """Dispatches an asynchronous Telegram notification alert if configured & enabled for category."""
+        """Dispatches asynchronous Telegram and Web Push (PWA) notification alerts."""
+        try:
+            import web_push_service
+            lines = [ln.strip() for ln in str(message or "").splitlines() if ln.strip()]
+            push_title = (lines[0] if lines else "⚡ Straddle Pro Alert").replace("*", "").replace("`", "")
+            push_body = "\n".join(lines[1:]) if len(lines) > 1 else push_title
+            web_push_service.dispatch_web_push_async(
+                title=push_title,
+                body=push_body,
+                category=category,
+                url="/",
+                tag=f"straddle-{category}",
+            )
+        except Exception:
+            pass
+
         if not self._is_telegram_category_enabled(category):
             return
         def _post_telegram():

@@ -1,5 +1,5 @@
-// Straddle Pro — Lightweight Progressive Web App (PWA) Service Worker
-const CACHE_NAME = 'straddle-pro-pwa-v2.1';
+// Straddle Pro — Progressive Web App (PWA) Service Worker with Background Web Push
+const CACHE_NAME = 'straddle-pro-pwa-v2.2';
 
 self.addEventListener('install', (event) => {
   self.skipWaiting();
@@ -40,8 +40,59 @@ self.addEventListener('fetch', (event) => {
   );
 });
 
+// Background Web Push handler — fires even when the PWA window is closed or phone is locked
+self.addEventListener('push', (event) => {
+  let payload = {
+    title: '⚡ Straddle Pro Alert',
+    body: 'New trading event received.',
+    icon: '/static/icons/icon-192.png',
+    badge: '/static/icons/icon-192.png',
+    tag: 'straddle-alert',
+    url: '/',
+    requireInteraction: false,
+  };
+
+  if (event.data) {
+    try {
+      const parsed = event.data.json();
+      if (parsed && typeof parsed === 'object') {
+        payload = Object.assign(payload, parsed);
+      }
+    } catch (e) {
+      try {
+        payload.body = event.data.text() || payload.body;
+      } catch (e2) { }
+    }
+  }
+
+  const options = {
+    body: payload.body,
+    icon: payload.icon || '/static/icons/icon-192.png',
+    badge: payload.badge || '/static/icons/icon-192.png',
+    tag: payload.tag || 'straddle-alert',
+    renotify: true,
+    vibrate: [200, 100, 200],
+    requireInteraction: !!payload.requireInteraction,
+    data: {
+      url: payload.url || '/',
+      category: payload.category || 'errors',
+    },
+    actions: [
+      { action: 'open', title: 'Open Dashboard' },
+      { action: 'dismiss', title: 'Dismiss' },
+    ],
+  };
+
+  event.waitUntil(
+    self.registration.showNotification(payload.title || '⚡ Straddle Pro', options)
+  );
+});
+
 self.addEventListener('notificationclick', (event) => {
   event.notification.close();
+  if (event.action === 'dismiss') return;
+
+  const targetUrl = (event.notification.data && event.notification.data.url) || '/';
   event.waitUntil(
     self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((clientList) => {
       for (const client of clientList) {
@@ -50,8 +101,37 @@ self.addEventListener('notificationclick', (event) => {
         }
       }
       if (self.clients.openWindow) {
-        return self.clients.openWindow('/');
+        return self.clients.openWindow(targetUrl);
       }
     })
+  );
+});
+
+// Auto-renew push subscription if the browser rotates keys
+self.addEventListener('pushsubscriptionchange', (event) => {
+  event.waitUntil(
+    fetch('/api/push/vapid_public_key')
+      .then((res) => res.json())
+      .then((data) => {
+        if (!data || !data.public_key) return;
+        const padding = '='.repeat((4 - (data.public_key.length % 4)) % 4);
+        const b64 = (data.public_key + padding).replace(/-/g, '+').replace(/_/g, '/');
+        const raw = atob(b64);
+        const appServerKey = new Uint8Array(raw.length);
+        for (let i = 0; i < raw.length; i++) appServerKey[i] = raw.charCodeAt(i);
+        return self.registration.pushManager.subscribe({
+          userVisibleOnly: true,
+          applicationServerKey: appServerKey,
+        });
+      })
+      .then((newSub) => {
+        if (!newSub) return;
+        return fetch('/api/push/subscribe', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(newSub.toJSON()),
+        });
+      })
+      .catch(() => { })
   );
 });

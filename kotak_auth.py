@@ -150,7 +150,22 @@ def _get_telegram_pref(category: str, default: bool = False) -> bool:
 
 
 def send_telegram_notification(message: str, category: str = "auth_events") -> bool:
-    """Send alert to user Telegram if enabled for the given category."""
+    """Send alert to user Telegram and Web Push (PWA) if enabled for the given category."""
+    try:
+        import web_push_service
+        lines = [ln.strip() for ln in str(message or "").splitlines() if ln.strip()]
+        push_title = (lines[0] if lines else "🔐 Straddle Pro Auth").replace("<b>", "").replace("</b>", "")
+        push_body = "\n".join(lines[1:]) if len(lines) > 1 else push_title
+        web_push_service.dispatch_web_push_async(
+            title=push_title,
+            body=push_body,
+            category=category,
+            url="/",
+            tag=f"straddle-{category}",
+        )
+    except Exception:
+        pass
+
     if not _get_telegram_pref(category, default=(category == "errors")):
         return False
     token = getattr(config, "TELEGRAM_BOT_TOKEN", "")
