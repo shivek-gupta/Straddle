@@ -2367,6 +2367,49 @@ def init_services():
     except Exception as e:
         logger.warning(f"Could not start auto git sync worker: {e}")
 
+    if sys.platform.startswith("linux"):
+        def _ensure_cloud_https_proxy():
+            try:
+                import socket as _sock
+                import shutil as _shutil
+                time.sleep(3)
+                # Skip if port 443 is already listening locally
+                try:
+                    with _sock.create_connection(("127.0.0.1", 443), timeout=1.5):
+                        return
+                except Exception:
+                    pass
+
+                logger.info("[HTTPS Bootstrap] Port 443 not listening. Configuring Caddy + sslip.io HTTPS proxy...")
+                setup_cmd = (
+                    "if ! command -v caddy >/dev/null 2>&1; then "
+                    "  sudo -n apt-get update -qq && "
+                    "  sudo -n apt-get install -y -qq debian-keyring debian-archive-keyring apt-transport-https curl gnupg && "
+                    "  curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/gpg.key' | sudo -n gpg --dearmor --yes -o /usr/share/keyrings/caddy-stable-archive-keyring.gpg && "
+                    "  curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/debian.deb.txt' | sudo -n tee /etc/apt/sources.list.d/caddy-stable.list >/dev/null && "
+                    "  sudo -n apt-get update -qq && "
+                    "  sudo -n apt-get install -y -qq caddy; "
+                    "fi && "
+                    "PUB_IP=$(curl -s --max-time 4 https://api.ipify.org || echo '140.238.255.30') && "
+                    "SSLIP_HOST=\"$(echo \"$PUB_IP\" | tr '.' '-').sslip.io\" && "
+                    "printf \"%s {\\n    reverse_proxy 127.0.0.1:5001\\n}\\n\" \"$SSLIP_HOST\" | sudo -n tee /etc/caddy/Caddyfile >/dev/null && "
+                    "(sudo -n iptables -C INPUT -p tcp --dport 80 -j ACCEPT 2>/dev/null || sudo -n iptables -I INPUT 1 -p tcp --dport 80 -j ACCEPT 2>/dev/null || true) && "
+                    "(sudo -n iptables -C INPUT -p tcp --dport 443 -j ACCEPT 2>/dev/null || sudo -n iptables -I INPUT 1 -p tcp --dport 443 -j ACCEPT 2>/dev/null || true) && "
+                    "(sudo -n netfilter-persistent save 2>/dev/null || true) && "
+                    "(sudo -n ufw allow 80/tcp 2>/dev/null || true) && "
+                    "(sudo -n ufw allow 443/tcp 2>/dev/null || true) && "
+                    "sudo -n systemctl enable caddy 2>/dev/null || true && "
+                    "sudo -n systemctl restart caddy"
+                )
+                res = subprocess.run(["bash", "-c", setup_cmd], capture_output=True, text=True, timeout=180)
+                if res.returncode == 0:
+                    logger.info("[HTTPS Bootstrap] Caddy HTTPS proxy configured and started on port 443!")
+                else:
+                    logger.warning(f"[HTTPS Bootstrap] Setup exited {res.returncode}: {(res.stderr or res.stdout or '')[:300]}")
+            except Exception as e_https:
+                logger.warning(f"[HTTPS Bootstrap] Error: {e_https}")
+        Thread(target=_ensure_cloud_https_proxy, daemon=True, name="HttpsBootstrapWorker").start()
+
     try:
         # Pre-initialize Straddle Engine singleton on startup
         # to ensure background evaluation loop and auto square-off runner are active
