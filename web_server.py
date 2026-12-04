@@ -2368,45 +2368,68 @@ def init_services():
         logger.warning(f"Could not start auto git sync worker: {e}")
 
     if sys.platform.startswith("linux"):
+        app.config["HTTPS_BOOTSTRAP_STATUS"] = {"state": "pending"}
+
+        @app.route("/api/system/https_status", methods=["GET"])
+        def api_system_https_status():
+            return jsonify(app.config.get("HTTPS_BOOTSTRAP_STATUS", {"state": "unknown"}))
+
         def _ensure_cloud_https_proxy():
             try:
                 import socket as _sock
-                import shutil as _shutil
-                time.sleep(3)
+                time.sleep(2)
                 # Skip if port 443 is already listening locally
                 try:
                     with _sock.create_connection(("127.0.0.1", 443), timeout=1.5):
+                        app.config["HTTPS_BOOTSTRAP_STATUS"] = {"state": "active", "detail": "Port 443 already listening"}
                         return
                 except Exception:
                     pass
 
+                app.config["HTTPS_BOOTSTRAP_STATUS"] = {"state": "installing"}
                 logger.info("[HTTPS Bootstrap] Port 443 not listening. Configuring Caddy + sslip.io HTTPS proxy...")
-                setup_cmd = (
-                    "if ! command -v caddy >/dev/null 2>&1; then "
-                    "  sudo -n apt-get update -qq && "
-                    "  sudo -n apt-get install -y -qq debian-keyring debian-archive-keyring apt-transport-https curl gnupg && "
-                    "  curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/gpg.key' | sudo -n gpg --dearmor --yes -o /usr/share/keyrings/caddy-stable-archive-keyring.gpg && "
-                    "  curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/debian.deb.txt' | sudo -n tee /etc/apt/sources.list.d/caddy-stable.list >/dev/null && "
-                    "  sudo -n apt-get update -qq && "
-                    "  sudo -n apt-get install -y -qq caddy; "
-                    "fi && "
-                    "PUB_IP=$(curl -s --max-time 4 https://api.ipify.org || echo '140.238.255.30') && "
-                    "SSLIP_HOST=\"$(echo \"$PUB_IP\" | tr '.' '-').sslip.io\" && "
-                    "printf \"%s {\\n    reverse_proxy 127.0.0.1:5001\\n}\\n\" \"$SSLIP_HOST\" | sudo -n tee /etc/caddy/Caddyfile >/dev/null && "
-                    "(sudo -n iptables -C INPUT -p tcp --dport 80 -j ACCEPT 2>/dev/null || sudo -n iptables -I INPUT 1 -p tcp --dport 80 -j ACCEPT 2>/dev/null || true) && "
-                    "(sudo -n iptables -C INPUT -p tcp --dport 443 -j ACCEPT 2>/dev/null || sudo -n iptables -I INPUT 1 -p tcp --dport 443 -j ACCEPT 2>/dev/null || true) && "
-                    "(sudo -n netfilter-persistent save 2>/dev/null || true) && "
-                    "(sudo -n ufw allow 80/tcp 2>/dev/null || true) && "
-                    "(sudo -n ufw allow 443/tcp 2>/dev/null || true) && "
-                    "sudo -n systemctl enable caddy 2>/dev/null || true && "
-                    "sudo -n systemctl restart caddy"
-                )
+                setup_cmd = r"""
+set -e
+if ! command -v caddy >/dev/null 2>&1; then
+  ARCH=$(uname -m)
+  if [ "$ARCH" = "aarch64" ] || [ "$ARCH" = "arm64" ]; then CADDY_ARCH="arm64"; else CADDY_ARCH="amd64"; fi
+  curl -sSL "https://caddyserver.com/api/download?os=linux&arch=${CADDY_ARCH}" -o /tmp/caddy_bin
+  chmod +x /tmp/caddy_bin
+  sudo -n mv /tmp/caddy_bin /usr/local/bin/caddy
+  sudo -n setcap 'cap_net_bind_service=+ep' /usr/local/bin/caddy 2>/dev/null || true
+fi
+CADDY_BIN=$(command -v caddy)
+PUB_IP=$(curl -s --max-time 4 https://api.ipify.org || echo "140.238.255.30")
+SSLIP_HOST="$(echo "$PUB_IP" | tr '.' '-').sslip.io"
+sudo -n mkdir -p /etc/caddy /var/lib/caddy
+printf "%s {\n    reverse_proxy 127.0.0.1:5001\n}\n" "$SSLIP_HOST" | sudo -n tee /etc/caddy/Caddyfile >/dev/null
+if [ ! -f /etc/systemd/system/caddy.service ] && [ ! -f /lib/systemd/system/caddy.service ]; then
+  printf "[Unit]\nDescription=Caddy\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\nType=notify\nExecStart=%s run --environ --config /etc/caddy/Caddyfile\nExecReload=%s reload --config /etc/caddy/Caddyfile --force\nRestart=on-failure\nTimeoutStopSec=5s\nAmbientCapabilities=CAP_NET_BIND_SERVICE\n\n[Install]\nWantedBy=multi-user.target\n" "$CADDY_BIN" "$CADDY_BIN" | sudo -n tee /etc/systemd/system/caddy.service >/dev/null
+  sudo -n systemctl daemon-reload
+fi
+sudo -n iptables -C INPUT -p tcp --dport 80 -j ACCEPT 2>/dev/null || sudo -n iptables -I INPUT 1 -p tcp --dport 80 -j ACCEPT 2>/dev/null || true
+sudo -n iptables -C INPUT -p tcp --dport 443 -j ACCEPT 2>/dev/null || sudo -n iptables -I INPUT 1 -p tcp --dport 443 -j ACCEPT 2>/dev/null || true
+sudo -n netfilter-persistent save 2>/dev/null || true
+sudo -n ufw allow 80/tcp 2>/dev/null || true
+sudo -n ufw allow 443/tcp 2>/dev/null || true
+sudo -n systemctl enable caddy 2>/dev/null || true
+sudo -n systemctl restart caddy
+echo "READY:$SSLIP_HOST"
+"""
                 res = subprocess.run(["bash", "-c", setup_cmd], capture_output=True, text=True, timeout=180)
                 if res.returncode == 0:
-                    logger.info("[HTTPS Bootstrap] Caddy HTTPS proxy configured and started on port 443!")
+                    app.config["HTTPS_BOOTSTRAP_STATUS"] = {"state": "active", "output": (res.stdout or "").strip()}
+                    logger.info(f"[HTTPS Bootstrap] Caddy HTTPS proxy configured: {(res.stdout or '').strip()}")
                 else:
+                    app.config["HTTPS_BOOTSTRAP_STATUS"] = {
+                        "state": "error",
+                        "returncode": res.returncode,
+                        "stderr": (res.stderr or "")[-500:],
+                        "stdout": (res.stdout or "")[-300:],
+                    }
                     logger.warning(f"[HTTPS Bootstrap] Setup exited {res.returncode}: {(res.stderr or res.stdout or '')[:300]}")
             except Exception as e_https:
+                app.config["HTTPS_BOOTSTRAP_STATUS"] = {"state": "exception", "error": str(e_https)}
                 logger.warning(f"[HTTPS Bootstrap] Error: {e_https}")
         Thread(target=_ensure_cloud_https_proxy, daemon=True, name="HttpsBootstrapWorker").start()
 
