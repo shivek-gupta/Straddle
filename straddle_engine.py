@@ -14070,10 +14070,15 @@ class StraddleManager:
         mode = self._state.get("execution_mode", "LIVE_BROKER")
         broker = get_broker_adapter(mode)
         try:
-            raw_pos = broker.get_positions(force=False) or []
+            raw_pos = broker.get_positions(force=True) or []
+            if not raw_pos:
+                raw_pos = broker.get_positions(force=False) or []
         except Exception as e:
             logger.warning(f"Error fetching broker positions for adoption: {e}")
-            raw_pos = []
+            try:
+                raw_pos = broker.get_positions(force=False) or []
+            except Exception:
+                raw_pos = []
 
         with _ENGINE_LOCK:
             # Map existing open positions to their managing strategy using robust instrument matcher
@@ -14309,7 +14314,20 @@ class StraddleManager:
                         )
                     ]
 
-            strat.setdefault("positions", []).append(adopted_leg)
+            s_pos_list = strat.setdefault("positions", [])
+            replaced_err = False
+            for e_i, ep in enumerate(s_pos_list):
+                if (
+                    ep.get("status") == "ERROR"
+                    and str(ep.get("option_type") or "").upper() == str(opt_type).upper()
+                    and str(ep.get("side") or "").upper() == side
+                    and bool(ep.get("is_associated_hedge")) == is_hedge
+                ):
+                    s_pos_list[e_i] = adopted_leg
+                    replaced_err = True
+                    break
+            if not replaced_err:
+                s_pos_list.append(adopted_leg)
 
             mode = strat.get("execution_mode") or self._state.get("execution_mode", "LIVE_BROKER")
             broker = get_broker_adapter(mode)
@@ -14327,6 +14345,10 @@ class StraddleManager:
             strat["enabled"] = True
             strat["is_enabled"] = True
             strat["last_trade_date"] = today_ist_str()
+            if not any(p.get("status") == "ERROR" for p in s_pos_list):
+                strat["entry_error"] = "-"
+                strat["last_error"] = None
+                strat["repair_needed"] = False
 
             if self._active_strategy_id == strategy_id:
                 self._state["positions"] = strat["positions"]
@@ -14334,7 +14356,13 @@ class StraddleManager:
 
             self._save_strategies()
             self._save_state()
-            self._log_event(f"Successfully adopted broker position '{sym}' ({side} {lots} lots @ ₹{avg_p:.2f}) into '{strat.get('name')}'.", level="SUCCESS")
+            self._log_event(
+                f"Successfully adopted broker position '{sym}' ({side} {lots} lots @ ₹{avg_p:.2f}) into '{strat.get('name')}'.",
+                level="SUCCESS",
+                strategy_name=strat.get("name"),
+                strategy_id=strategy_id,
+                underlying=strat.get("underlying"),
+            )
 
             return {
                 "success": True,
@@ -17375,9 +17403,18 @@ class StraddleManager:
 
                 # Strict Diagnostic Feedback & Entry Logic
                 if not is_enabled:
-                    if not has_open_positions and strat_status != "ENTRY_FAILED":
-                        strat["status"] = "STOPPED"
-                    strat["entry_error"] = "Strategy is disabled"
+                    has_err_pos = any(p.get("status") == "ERROR" for p in strat_positions)
+                    if strat_status == "ENTRY_FAILED" or has_err_pos:
+                        # Preserve the actual failure reason instead of overwriting with "Strategy is disabled"
+                        cur_err = str(strat.get("entry_error") or "").strip()
+                        if not cur_err or cur_err in ("-", "Strategy is disabled"):
+                            err_leg = next((p for p in strat_positions if p.get("status") == "ERROR"), None)
+                            if err_leg:
+                                strat["entry_error"] = err_leg.get("error_message") or err_leg.get("error") or "Order placement failed"
+                    else:
+                        if not has_open_positions:
+                            strat["status"] = "STOPPED"
+                        strat["entry_error"] = "Strategy is disabled"
                 elif strat.get("_manual_reset"):
                     if not has_open_positions and strat_status != "ENTRY_FAILED":
                         strat["status"] = "READY"

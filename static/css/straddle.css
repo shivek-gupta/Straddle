@@ -341,9 +341,27 @@ body {
 }
 
 .straddle-badge-terminated {
-    background: rgba(244, 63, 94, 0.16);
-    border: 1px solid rgba(244, 63, 94, 0.45);
+    background: rgba(239, 68, 68, 0.14);
+    border: 1px solid rgba(239, 68, 68, 0.42);
+    color: #f87171;
+}
+
+.straddle-badge-failed {
+    background: rgba(244, 63, 94, 0.18);
+    border: 1px solid rgba(244, 63, 94, 0.52);
     color: #fb7185;
+}
+
+.straddle-badge-warning {
+    background: rgba(245, 158, 11, 0.16);
+    border: 1px solid rgba(245, 158, 11, 0.45);
+    color: #fbbf24;
+}
+
+.straddle-badge-stopped {
+    background: rgba(148, 163, 184, 0.12);
+    border: 1px solid rgba(148, 163, 184, 0.30);
+    color: #94a3b8;
 }
 
 .straddle-indicators-group {

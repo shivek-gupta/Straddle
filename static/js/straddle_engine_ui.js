@@ -880,6 +880,29 @@ async function fetchStraddleState() {
 }
 
 /**
+ * Semantic color classifier for strategy/leg errors and status subtext.
+ * Distinguishes neutral disabled/stopped states from timeouts, auth/connectivity issues, and hard rejections.
+ */
+function getStraddleErrorColorInfo(errText) {
+    const raw = String(errText || "-").trim();
+    const low = raw.toLowerCase();
+    if (!raw || raw === "-" || low === "strategy is disabled" || low === "stopped" || low === "terminated" || low === "active positions running") {
+        return { color: "#64748b", weight: "500", isActualError: false };
+    }
+    if (low.includes("waiting") || low.includes("not scheduled") || low.includes("trading hours ended")) {
+        return { color: "#38bdf8", weight: "700", isActualError: false };
+    }
+    if (low.includes("2fa") || low.includes("mpin") || low.includes("disconnected") || low.includes("unauthorized") || low.includes("session")) {
+        return { color: "#a78bfa", weight: "700", isActualError: true };
+    }
+    if (low.includes("resting open") || low.includes("timed out") || low.includes("timeout") || low.includes("cancelled") || low.includes("rate limit") || low.includes("lock")) {
+        return { color: "#f59e0b", weight: "700", isActualError: true };
+    }
+    return { color: "#f43f5e", weight: "700", isActualError: true };
+}
+window.getStraddleErrorColorInfo = getStraddleErrorColorInfo;
+
+/**
  * Canonical single source of truth for strategy status across Algo List, Header, Action Bar, and Trades Section.
  */
 function getAlgoDisplayState(s) {
@@ -907,9 +930,13 @@ function getAlgoDisplayState(s) {
         const ps = String(p.status || "").toUpperCase();
         return ps === "COMPLETE" || ps === "CLOSED" || ps === "EXITED";
     });
-    const hasError = posList.some(p => String(p.status || "").toUpperCase() === "ERROR");
+    const errPos = posList.find(p => String(p.status || "").toUpperCase() === "ERROR");
+    const hasError = !!errPos;
     const isAlgoEnabled = s.enabled !== false;
-    const entryErr = s.entry_error ? String(s.entry_error) : "-";
+    let entryErr = s.entry_error ? String(s.entry_error) : "-";
+    if ((entryErr === "-" || entryErr.toLowerCase() === "strategy is disabled") && errPos) {
+        entryErr = String(errPos.error_message || errPos.error || "Order placement failed");
+    }
     const startTime = s.start_time || "09:15:56";
     const endTime = s.end_time || "15:29:50";
 
@@ -927,11 +954,25 @@ function getAlgoDisplayState(s) {
             endTime,
         };
     }
+    if (rawStatus === "EXIT_FAILED") {
+        return {
+            code: "EXIT_FAILED",
+            displayStatus: "Exit Failed",
+            statusClass: "straddle-badge-warning",
+            dotColor: "#f59e0b",
+            subText: s.exit_error && s.exit_error !== "-" ? String(s.exit_error) : (entryErr !== "-" ? entryErr : "Exit order failed"),
+            isArmedWaiting: false,
+            isRunning: true,
+            isFailedOrTerminated: true,
+            startTime,
+            endTime,
+        };
+    }
     if (rawStatus === "ENTRY_FAILED" || (!hasOpen && hasError)) {
         return {
             code: "ENTRY_FAILED",
             displayStatus: "Entry Failed",
-            statusClass: "straddle-badge-terminated",
+            statusClass: "straddle-badge-failed",
             dotColor: "#f43f5e",
             subText: entryErr !== "-" ? entryErr : "Order placement failed",
             isArmedWaiting: false,
@@ -959,7 +1000,7 @@ function getAlgoDisplayState(s) {
         return {
             code: "STOPPED",
             displayStatus: "Stopped",
-            statusClass: "straddle-badge-terminated",
+            statusClass: "straddle-badge-stopped",
             dotColor: "#64748b",
             subText: entryErr !== "-" ? entryErr : "Stopped",
             isArmedWaiting: false,
@@ -1003,7 +1044,7 @@ function getAlgoDisplayState(s) {
     return {
         code: "STOPPED",
         displayStatus: "Stopped",
-        statusClass: "straddle-badge-terminated",
+        statusClass: "straddle-badge-stopped",
         dotColor: "#64748b",
         subText: entryErr !== "-" ? entryErr : "Strategy is disabled",
         isArmedWaiting: false,
@@ -2290,15 +2331,16 @@ function renderStraddleAlgosTable(forceRebuild = false) {
 
                     const errCell = document.getElementById(`algo_entry_err_${sid}`);
                     const err = stInfo.subText || (s.entry_error ? String(s.entry_error) : "-");
+                    const errClr = getStraddleErrorColorInfo(err);
                     if (errCell) {
                         errCell.textContent = err;
-                        const isWaiting = err.toLowerCase().includes("waiting");
-                        errCell.style.color = (err !== "-" && !isWaiting) ? "#f43f5e" : (isWaiting ? "#38bdf8" : "#64748b");
-                        errCell.style.fontWeight = (isWaiting || (err !== "-" && !isWaiting)) ? "700" : "400";
+                        errCell.title = err;
+                        errCell.style.color = errClr.color;
+                        errCell.style.fontWeight = errClr.weight;
                     }
 
                     const errBadgeEl = document.getElementById(`algo_err_badge_${sid}`);
-                    const errCount = (s.positions && Array.isArray(s.positions)) ? s.positions.filter(p => p.status === "ERROR").length : ((err !== "-" && !err.toLowerCase().includes("waiting")) ? 1 : 0);
+                    const errCount = (s.positions && Array.isArray(s.positions)) ? s.positions.filter(p => p.status === "ERROR").length : (errClr.isActualError ? 1 : 0);
                     if (errBadgeEl) {
                         if (errCount > 0) {
                             errBadgeEl.style.display = "inline-flex";
@@ -2368,11 +2410,11 @@ function renderStraddleAlgosTable(forceRebuild = false) {
             const entryErr = stInfo.subText || (s.entry_error ? String(s.entry_error) : "-");
             const adv = s.advanced || s.advanced_settings || {};
             const isAdvSl = (adv.sl_order_placement === "Place in advance");
-            const isErrActive = (entryErr !== "-" && !entryErr.toLowerCase().includes("waiting"));
-
-            const isWaitingPrem = entryErr.toLowerCase().includes("waiting");
-            const entryErrColor = isErrActive ? '#f43f5e' : (isWaitingPrem ? '#38bdf8' : '#64748b');
-            const entryErrWeight = (isErrActive || isWaitingPrem) ? '700' : '400';
+            const entryErrClr = getStraddleErrorColorInfo(entryErr);
+            const entryErrColor = entryErrClr.color;
+            const entryErrWeight = entryErrClr.weight;
+            const exitErrText = String(s.exit_error || "-");
+            const exitErrClr = getStraddleErrorColorInfo(exitErrText);
 
             const safeJsSid = (s.strategy_id || '').replace(/\\/g, '\\\\').replace(/'/g, "\\'");
             const safeJsName = (name || '').replace(/\\/g, '\\\\').replace(/'/g, "\\'");
@@ -2447,7 +2489,7 @@ function renderStraddleAlgosTable(forceRebuild = false) {
                     </div>
                 </td>
                 <td class="algo-col-entry-err" id="algo_entry_err_${s.strategy_id}" style="color:${entryErrColor}; font-size:11px; font-weight:${entryErrWeight}; max-width:220px; min-width:120px; white-space:normal; word-break:break-word; line-height:1.3;" title="${escapeHtml(entryErr)}">${escapeHtml(entryErr)}</td>
-                <td class="algo-col-exit-err" style="color:#64748b; font-size:11px; max-width:220px; min-width:120px; white-space:normal; word-break:break-word; line-height:1.3;">${escapeHtml(String(s.exit_error || '-'))}</td>
+                <td class="algo-col-exit-err" style="color:${exitErrClr.color}; font-size:11px; font-weight:${exitErrClr.weight}; max-width:220px; min-width:120px; white-space:normal; word-break:break-word; line-height:1.3;" title="${escapeHtml(exitErrText)}">${escapeHtml(exitErrText)}</td>
                 <td class="algo-col-start" style="font-family:var(--font-mono); font-size:11px; color:#cbd5e1; white-space:nowrap;">${startTime}</td>
                 <td class="algo-col-end" style="font-family:var(--font-mono); font-size:11px; color:#cbd5e1; white-space:nowrap;">
                     <div>${endTime}</div>
@@ -14752,7 +14794,10 @@ async function fetchAdoptablePositionsForStrategy(stratId) {
 
     try {
         const url = stratId ? `/api/straddle/adoptable_positions?strategy_id=${encodeURIComponent(stratId)}` : `/api/straddle/adoptable_positions`;
-        const resp = await fetch(url);
+        const ctrl = new AbortController();
+        const tid = setTimeout(() => ctrl.abort(), 12000);
+        const resp = await fetch(url, { signal: ctrl.signal });
+        clearTimeout(tid);
         const res = await resp.json();
 
         if (loadingDiv) loadingDiv.style.display = "none";
@@ -14761,7 +14806,7 @@ async function fetchAdoptablePositionsForStrategy(stratId) {
             showStraddleToast(res.error || "Failed to scan broker positions", "error", 3500);
             if (emptyDiv) {
                 emptyDiv.style.display = "block";
-                emptyDiv.innerHTML = `<div style="font-size:14px; font-weight:700; color:#f87171; margin-bottom:4px;">Error Accessing Kotak Neo</div><div style="font-size:12px;">${res.error || "Broker communication error"}</div>`;
+                emptyDiv.innerHTML = `<div style="font-size:14px; font-weight:700; color:#f87171; margin-bottom:4px;">Error Accessing Kotak Neo</div><div style="font-size:12px; margin-bottom:10px;">${res.error || "Broker communication error"}</div><button type="button" class="straddle-btn btn-outline" onclick="fetchAdoptablePositionsForStrategy('${(stratId || '').replace(/'/g, "\\'")}')">🔄 Retry Scan</button>`;
             }
             return;
         }
@@ -14819,9 +14864,10 @@ async function fetchAdoptablePositionsForStrategy(stratId) {
 
     } catch (err) {
         if (loadingDiv) loadingDiv.style.display = "none";
+        const errMsg = err?.name === "AbortError" ? "Kotak Neo position scan timed out after 12s. Please retry." : (err?.message || "Network error");
         if (emptyDiv) {
             emptyDiv.style.display = "block";
-            emptyDiv.innerHTML = `<div style="font-size:14px; font-weight:700; color:#f87171; margin-bottom:4px;">Error Connecting to Server</div><div style="font-size:12px;">${err.message}</div>`;
+            emptyDiv.innerHTML = `<div style="font-size:14px; font-weight:700; color:#f87171; margin-bottom:4px;">Error Connecting to Server</div><div style="font-size:12px; margin-bottom:10px;">${errMsg}</div><button type="button" class="straddle-btn btn-outline" onclick="fetchAdoptablePositionsForStrategy('${(stratId || '').replace(/'/g, "\\'")}')">🔄 Retry Scan</button>`;
         }
     }
 }
