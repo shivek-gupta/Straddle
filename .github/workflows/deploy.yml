@@ -89,3 +89,24 @@ jobs:
             sudo systemctl restart straddle
             echo "Straddle deployment complete! Service status:"
             sudo systemctl is-active straddle
+
+            echo "Step 6: Configuring Free Automatic HTTPS (Caddy + sslip.io)..."
+            if ! command -v caddy >/dev/null 2>&1; then
+              sudo apt-get update -qq || true
+              sudo apt-get install -y -qq caddy || true
+            fi
+            if command -v caddy >/dev/null 2>&1; then
+              PUB_IP=$(curl -s --max-time 4 https://api.ipify.org || echo "140.238.255.30")
+              SSLIP_HOST="$(echo "$PUB_IP" | tr '.' '-').sslip.io"
+              printf "%s {\n    reverse_proxy 127.0.0.1:5001\n}\n" "$SSLIP_HOST" | sudo tee /etc/caddy/Caddyfile >/dev/null
+              sudo iptables -I INPUT 6 -m state --state NEW -p tcp --dport 80 -j ACCEPT 2>/dev/null || true
+              sudo iptables -I INPUT 6 -m state --state NEW -p tcp --dport 443 -j ACCEPT 2>/dev/null || true
+              sudo netfilter-persistent save 2>/dev/null || true
+              sudo ufw allow 80/tcp 2>/dev/null || true
+              sudo ufw allow 443/tcp 2>/dev/null || true
+              sudo systemctl enable caddy 2>/dev/null || true
+              sudo systemctl restart caddy || true
+              echo "HTTPS reverse proxy active at https://$SSLIP_HOST (Caddy status: $(sudo systemctl is-active caddy 2>/dev/null || echo unknown))"
+            else
+              echo "Caddy installation skipped/unavailable; HTTP port 5001 remains active."
+            fi
