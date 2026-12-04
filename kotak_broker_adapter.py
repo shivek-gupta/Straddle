@@ -1882,8 +1882,23 @@ class KotakNeoBrokerAdapter(BaseBrokerAdapter):
                 for res in batch_results:
                     if not res:
                         continue
-                    if isinstance(res, dict) and res.get("status_code") == 429:
-                        self._last_429_ts = time.time()
+                    if isinstance(res, dict):
+                        sc = res.get("stCode") or res.get("status_code") or res.get("code")
+                        res_err = str(res.get("errMsg") or res.get("error") or res.get("message") or "").lower()
+                        if sc == 429 or "too many request" in res_err or "rate limit" in res_err:
+                            self._last_429_ts = time.time()
+                            continue
+                        if sc in (401, 403) or "unauthorized" in res_err or "session" in res_err or "invalid jwt" in res_err:
+                            logger.warning(f"[Kotak Neo] Auth/session error in quotes response ({sc}: {res_err}). Refreshing session...")
+                            try:
+                                kotak_auth.invalidate_session()
+                                fresh_cli = kotak_auth.get_authenticated_client(force=True)
+                                if fresh_cli is not None and batches:
+                                    retry_res = fresh_cli.quotes(instrument_tokens=batches[0], quote_type="all")
+                                    if isinstance(retry_res, dict) and isinstance(retry_res.get("data"), list):
+                                        res = retry_res
+                            except Exception:
+                                pass
                     try:
                         raw_list = res.get("data") if isinstance(res, dict) else res
                         if isinstance(raw_list, list):
@@ -1893,8 +1908,9 @@ class KotakNeoBrokerAdapter(BaseBrokerAdapter):
                                 tok = str(q.get("exchange_token") or q.get("instrument_token") or q.get("tok", ""))
                                 best_bid = float(q.get("bid", 0.0) or (q.get("depth", {}).get("buy", [{}])[0].get("price", 0.0) if isinstance(q.get("depth"), dict) and q.get("depth", {}).get("buy") else 0.0))
                                 best_ask = float(q.get("ask", 0.0) or (q.get("depth", {}).get("sell", [{}])[0].get("price", 0.0) if isinstance(q.get("depth"), dict) and q.get("depth", {}).get("sell") else 0.0))
+                                q_ltp = float(q.get("ltp") or q.get("last_traded_price") or q.get("lp") or 0.0)
                                 entry = {
-                                    "ltp": float(q.get("ltp", 0.0) or 0.0),
+                                    "ltp": q_ltp,
                                     "bid": best_bid,
                                     "ask": best_ask,
                                     "oi": int(q.get("open_int", q.get("oi", 0)) or 0),

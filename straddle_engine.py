@@ -16388,6 +16388,16 @@ class StraddleManager:
                     bp_day_avg = ltp
                 if ltp <= 0 and bp_day_avg > 0:
                     ltp = bp_day_avg
+                if ltp > 0:
+                    ltp_cache = getattr(self, "_latest_broker_ltp_map", None)
+                    if ltp_cache is None:
+                        ltp_cache = {}
+                        self._latest_broker_ltp_map = ltp_cache
+                    if bp_ikey:
+                        ltp_cache[bp_ikey] = ltp
+                        ltp_cache[bp_ikey.split("|")[-1].split(":")[-1]] = ltp
+                    if bp_sym:
+                        ltp_cache[bp_sym] = ltp
 
                 # Check if already present in any strategy using robust instrument matcher
                 # CRITICAL: Prefer active OPEN positions first to avoid matching earlier closed legs of the same strike
@@ -17579,17 +17589,28 @@ class StraddleManager:
 
                 for pos in strat_positions:
                     ikey = pos.get("instrument_key", "")
-                    if ikey:
+                    raw_tok = ikey.split("|")[-1].split(":")[-1] if ikey else str(pos.get("token") or "")
+                    tsym_p = pos.get("trading_symbol") or pos.get("symbol") or ""
+                    if ikey or raw_tok or tsym_p:
+                        broker_ltp_fallback = getattr(self, "_latest_broker_ltp_map", {})
                         fresh_ltp = float(
                             live_p_map.get(ikey)
                             or live_p_map.get(ikey.replace("|", ":"))
+                            or (live_p_map.get(raw_tok) if raw_tok else 0.0)
+                            or (live_p_map.get(tsym_p) if tsym_p else 0.0)
                             or live_q_map.get(ikey, {}).get("ltp")
                             or live_q_map.get(ikey.replace("|", ":"), {}).get("ltp")
+                            or (live_q_map.get(raw_tok, {}).get("ltp") if raw_tok else 0.0)
+                            or (live_q_map.get(tsym_p, {}).get("ltp") if tsym_p else 0.0)
+                            or (broker_ltp_fallback.get(ikey) if ikey else 0.0)
+                            or (broker_ltp_fallback.get(raw_tok) if raw_tok else 0.0)
+                            or (broker_ltp_fallback.get(tsym_p) if tsym_p else 0.0)
                             or 0.0
                         )
                         if fresh_ltp > 0:
                             pos["ltp"] = fresh_ltp
-                            self.record_live_minute_tick(ikey, fresh_ltp)
+                            if ikey:
+                                self.record_live_minute_tick(ikey, fresh_ltp)
 
                     if pos.get("status") != "OPEN" or pos.get("_exit_in_progress"):
                         strat_mtm += pos.get("mtm", 0.0)

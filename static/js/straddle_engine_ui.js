@@ -640,10 +640,16 @@ function onPillPriceClick(und) {
 }
 window.onPillPriceClick = onPillPriceClick;
 
+let _spotPollInFlight = false;
 async function fetchLiveSpotTick() {
+    if (_spotPollInFlight) return;
+    _spotPollInFlight = true;
     try {
         const und = window._activeGlobalUnderlying || (window._straddleState.activeStrategy && window._straddleState.activeStrategy.underlying) || "NIFTY";
-        const resp = await fetch(`/api/straddle/spot?underlying=${encodeURIComponent(und)}`);
+        const ctrl = new AbortController();
+        const tid = setTimeout(() => ctrl.abort(), 2000);
+        const resp = await fetch(`/api/straddle/spot?underlying=${encodeURIComponent(und)}`, { signal: ctrl.signal });
+        clearTimeout(tid);
         const data = await resp.json();
         if (data && data.success && data.spot > 0) {
             updateSpotPriceDisplay(data.spot, data.atm, data.underlying || und);
@@ -655,13 +661,18 @@ async function fetchLiveSpotTick() {
         }
     } catch (e) {
         // quiet for sub-second interval
+    } finally {
+        _spotPollInFlight = false;
     }
 }
 
 let _lastOrderbookAutoRefreshTs = 0;
 let _lastPnlAutoRefreshTs = 0;
+let _straddlePollInFlight = false;
 
 async function pollStraddleCycle() {
+    if (_straddlePollInFlight) return;
+    _straddlePollInFlight = true;
     try {
         await fetchStraddleState();
         const now = Date.now();
@@ -692,15 +703,31 @@ async function pollStraddleCycle() {
         }
     } catch (err) {
         console.debug("Straddle poll tick note:", err);
+    } finally {
+        _straddlePollInFlight = false;
     }
 }
 
 async function fetchStraddleState() {
     try {
-        const resp = await fetch("/api/straddle/state");
+        const ctrl = new AbortController();
+        const tid = setTimeout(() => ctrl.abort(), 4500);
+        const resp = await fetch("/api/straddle/state", { signal: ctrl.signal });
+        clearTimeout(tid);
         const data = await resp.json();
         if (data && data.success && data.state) {
             const s = data.state;
+            window._straddleState.engine_status = s.engine_status;
+            window._straddleState.algo_running = s.algo_running;
+            window._straddleState.live_feed_running = s.live_feed_running !== false;
+            window._straddleState.order_api_running = s.order_api_running !== false;
+            window._straddleState.execution_mode = s.execution_mode;
+            window._straddleState.broker_connected = s.broker_connected;
+            window._straddleState.underlying_spot = s.underlying_spot;
+            window._straddleState.underlying_symbol = s.underlying_symbol;
+            window._straddleState.underlying_atm_strike = s.underlying_atm_strike;
+            window._straddleState.total_mtm = s.total_mtm;
+            window._straddleState.group_mtm = s.group_mtm;
             if (s.all_strategies && Array.isArray(s.all_strategies) && s.all_strategies.length > 0) {
                 s.all_strategies.forEach(serverStrat => {
                     const sid = String(serverStrat.strategy_id || "").trim();
