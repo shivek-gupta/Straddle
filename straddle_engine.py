@@ -1141,13 +1141,25 @@ class StraddleManager:
 
     def _load_deleted_strategies(self):
         with _ENGINE_LOCK:
-            # Strictly limit tombstones to system preset blacklist; NEVER blacklist user custom strategies
-            self._deleted_strategy_ids = set(PRESET_BLACKLIST) - PROTECTED_STRAT_IDS
+            deleted = set(PRESET_BLACKLIST) - PROTECTED_STRAT_IDS
+            for df in (STRADDLE_DELETED_FILE, Path("/home/ubuntu/straddle_data_persist/straddle_deleted_strategies.json")):
+                if df.exists():
+                    try:
+                        with open(df, "r", encoding="utf-8") as f:
+                            data = json.load(f)
+                        if isinstance(data, list):
+                            for item in data:
+                                s_item = str(item or "").strip().lower()
+                                if s_item and s_item not in PROTECTED_STRAT_IDS:
+                                    deleted.add(s_item)
+                    except Exception as e:
+                        logger.warning(f"Note loading deleted strategies from {df}: {e}")
+            self._deleted_strategy_ids = deleted
             self._save_deleted_strategies()
 
     def _save_deleted_strategies(self):
         try:
-            safe_list = sorted(list((self._deleted_strategy_ids & PRESET_BLACKLIST) - PROTECTED_STRAT_IDS))
+            safe_list = sorted(list(self._deleted_strategy_ids - PROTECTED_STRAT_IDS))
             _safe_write_json(STRADDLE_DELETED_FILE, safe_list)
             persist_dir = Path("/home/ubuntu/straddle_data_persist")
             if persist_dir.exists():
@@ -1451,39 +1463,50 @@ class StraddleManager:
             else:
                 self._strategies = []
 
-            # Bidirectional persistent storage merge from Oracle Cloud persist directory
-            persist_dir = Path("/home/ubuntu/straddle_data_persist")
-            if persist_dir.exists():
-                p_strat_file = persist_dir / "straddle_strategies.json"
-                if p_strat_file.exists():
-                    try:
-                        with open(p_strat_file, "r", encoding="utf-8") as f_p:
-                            p_data = json.load(f_p)
-                            if isinstance(p_data, list) and len(p_data) > 0:
-                                existing_ids = {str(s.get("strategy_id", "")).strip().lower() for s in self._strategies if isinstance(s, dict)}
-                                existing_names = {str(s.get("name", "")).strip().lower() for s in self._strategies if isinstance(s, dict)}
-                                for p_strat in p_data:
-                                    if not isinstance(p_strat, dict):
-                                        continue
-                                    pid = str(p_strat.get("strategy_id", "")).strip().lower()
-                                    pname = str(p_strat.get("name", "")).strip().lower()
-                                    if (pid not in PROTECTED_STRAT_IDS and pname not in PROTECTED_STRAT_IDS) and (pid in PRESET_BLACKLIST or pname in PRESET_BLACKLIST):
-                                        continue
-                                    if pid not in existing_ids and pname not in existing_names:
-                                        self._strategies.append(p_strat)
-                                        existing_ids.add(pid)
-                                        existing_names.add(pname)
-                                        logger.info(f"Restored custom strategy from persistent storage: {p_strat.get('name')}")
-                                    else:
-                                        # Synchronize active runtime settings and full user configuration from persistent copy
-                                        for cur_s in self._strategies:
-                                            if (str(cur_s.get("strategy_id", "")).strip().lower() == pid or
-                                                str(cur_s.get("name", "")).strip().lower() == pname):
-                                                # Persistent storage is authoritative for user's configured settings and runtime states
-                                                cur_s.update(copy.deepcopy(p_strat))
-                                                break
-                    except Exception as e_pm:
-                        logger.warning(f"Error merging persistent strategies: {e_pm}")
+            # Bidirectional persistent storage & rolling backup merge (Oracle Cloud persist dir + local backups)
+            candidate_sources = [
+                (Path("/home/ubuntu/straddle_data_persist/straddle_strategies.json"), True, "persistent storage"),
+                (STRADDLE_BACKUPS_DIR / "straddle_strategies_latest.json", False, "rolling backup"),
+            ]
+            for src_file, authoritative_update, src_label in candidate_sources:
+                if not src_file.exists():
+                    continue
+                try:
+                    with open(src_file, "r", encoding="utf-8") as f_p:
+                        p_data = json.load(f_p)
+                    if not isinstance(p_data, list) or len(p_data) == 0:
+                        continue
+                    existing_ids = {str(s.get("strategy_id", "")).strip().lower() for s in self._strategies if isinstance(s, dict)}
+                    existing_names = {str(s.get("name", "")).strip().lower() for s in self._strategies if isinstance(s, dict)}
+                    for p_strat in p_data:
+                        if not isinstance(p_strat, dict):
+                            continue
+                        pid = str(p_strat.get("strategy_id", "")).strip().lower()
+                        pname = str(p_strat.get("name", "")).strip().lower()
+                        is_protected = (pid in PROTECTED_STRAT_IDS or pname in PROTECTED_STRAT_IDS)
+                        if not is_protected and (pid in PRESET_BLACKLIST or pname in PRESET_BLACKLIST):
+                            continue
+                        if not is_protected and (pid in self._deleted_strategy_ids or pname in self._deleted_strategy_ids):
+                            continue
+                        if pid not in existing_ids and pname not in existing_names:
+                            self._strategies.append(copy.deepcopy(p_strat))
+                            if pid:
+                                existing_ids.add(pid)
+                            if pname:
+                                existing_names.add(pname)
+                            logger.info(f"Restored strategy from {src_label}: {p_strat.get('name')}")
+                        elif authoritative_update:
+                            # Synchronize active runtime settings and full user configuration from persistent copy
+                            for cur_s in self._strategies:
+                                if (str(cur_s.get("strategy_id", "")).strip().lower() == pid or
+                                    str(cur_s.get("name", "")).strip().lower() == pname):
+                                    cur_upd = float(cur_s.get("config_updated_at") or 0.0)
+                                    p_upd = float(p_strat.get("config_updated_at") or 0.0)
+                                    if p_upd >= cur_upd:
+                                        cur_s.update(copy.deepcopy(p_strat))
+                                    break
+                except Exception as e_pm:
+                    logger.warning(f"Error merging strategies from {src_label}: {e_pm}")
 
             # Purge only legacy system preset blacklist (Never user or protected strategies)
             if self._strategies:
@@ -1553,6 +1576,9 @@ class StraddleManager:
 
     def _save_strategies(self):
         with _ENGINE_LOCK:
+            if not self._strategies and not getattr(self, "_explicit_empty_strategies", False):
+                logger.warning("Refusing to overwrite strategies file with empty list unexpectedly.")
+                return
             _safe_write_json(STRADDLE_STRATEGIES_FILE, self._strategies)
             persist_dir = Path("/home/ubuntu/straddle_data_persist")
             try:
@@ -1562,6 +1588,26 @@ class StraddleManager:
                     _safe_write_json(persist_dir / "straddle_strategies.json", self._strategies)
             except Exception as e_p:
                 logger.warning(f"Note updating persist directory strategies: {e_p}")
+            if self._strategies:
+                try:
+                    STRADDLE_BACKUPS_DIR.mkdir(parents=True, exist_ok=True)
+                    _safe_write_json(STRADDLE_BACKUPS_DIR / "straddle_strategies_latest.json", self._strategies)
+                    now_ts = time.time()
+                    last_snap_ts = getattr(self, "_last_strat_backup_ts", 0.0)
+                    last_cnt = getattr(self, "_last_strat_backup_count", -1)
+                    if (now_ts - last_snap_ts) >= 900.0 or len(self._strategies) != last_cnt:
+                        self._last_strat_backup_ts = now_ts
+                        self._last_strat_backup_count = len(self._strategies)
+                        snap_name = f"straddle_strategies_{datetime.now(IST).strftime('%Y%m%d_%H%M%S')}.json"
+                        _safe_write_json(STRADDLE_BACKUPS_DIR / snap_name, self._strategies)
+                        snaps = sorted(STRADDLE_BACKUPS_DIR.glob("straddle_strategies_2*.json"))
+                        for old_snap in snaps[:-24]:
+                            try:
+                                old_snap.unlink()
+                            except Exception:
+                                pass
+                except Exception as e_bk:
+                    logger.warning(f"Note writing rolling strategy backup: {e_bk}")
 
     def _load_state(self):
         with _ENGINE_LOCK:
@@ -4896,9 +4942,20 @@ class StraddleManager:
                     strat_dict["status"] = "READY"
                 self._strategies.append(strat_dict)
 
+            # Persist immediately so strategy is never lost even if margin calculation raises
+            self._save_strategies()
+
             # Calculate and store accurate required broker margin per lot and effective multiplier
-            broker_margin = self.calculate_strategy_margin_per_lot(strat_dict)
-            eff_mult = self.get_effective_multiplier(strat_dict)
+            try:
+                broker_margin = self.calculate_strategy_margin_per_lot(strat_dict)
+            except Exception as e_bm:
+                logger.warning(f"Note calculating strategy margin per lot for '{strat_dict.get('name', sid)}': {e_bm}")
+                broker_margin = float(strat_dict.get("broker_margin_per_lot") or getattr(config, "DEFAULT_MARGIN_PER_LOT", {}).get(und, 125174.14))
+            try:
+                eff_mult = self.get_effective_multiplier(strat_dict)
+            except Exception as e_em:
+                logger.warning(f"Note calculating effective multiplier for '{strat_dict.get('name', sid)}': {e_em}")
+                eff_mult = max(1, int(strat_dict.get("multiplier") or 1))
             strat_dict["broker_margin_per_lot"] = broker_margin
             strat_dict["effective_multiplier"] = eff_mult
 
@@ -5516,10 +5573,24 @@ class StraddleManager:
         """Delete multiple strategies permanently by ID or Name and persist."""
         with _ENGINE_LOCK:
             id_set = {str(i).strip().lower() for i in strategy_ids if i}
-            # Only record in tombstone if it was an official default preset blacklist
-            for i in strategy_ids:
-                if i and str(i).strip().lower() in PRESET_BLACKLIST:
-                    self._deleted_strategy_ids.add(str(i).strip().lower())
+            if self._strategies:
+                try:
+                    STRADDLE_BACKUPS_DIR.mkdir(parents=True, exist_ok=True)
+                    _safe_write_json(STRADDLE_BACKUPS_DIR / "straddle_strategies_pre_delete.json", self._strategies)
+                except Exception:
+                    pass
+            # Record tombstones for explicitly deleted strategies (excluding protected core strategies)
+            for s in self._strategies:
+                sid_l = str(s.get("strategy_id", "")).strip().lower()
+                sname_l = str(s.get("name", "")).strip().lower()
+                if sid_l in id_set or sname_l in id_set:
+                    if sid_l and sid_l not in PROTECTED_STRAT_IDS:
+                        self._deleted_strategy_ids.add(sid_l)
+                    if sname_l and sname_l not in PROTECTED_STRAT_IDS:
+                        self._deleted_strategy_ids.add(sname_l)
+            for i in id_set:
+                if i and i not in PROTECTED_STRAT_IDS:
+                    self._deleted_strategy_ids.add(i)
             self._save_deleted_strategies()
 
             # Filter out permanently
@@ -5528,6 +5599,7 @@ class StraddleManager:
                 if str(s.get("strategy_id", "")).strip().lower() not in id_set
                 and str(s.get("name", "")).strip().lower() not in id_set
             ]
+            self._explicit_empty_strategies = (len(self._strategies) == 0)
 
             if self._strategies:
                 if str(self._active_strategy_id).strip().lower() in id_set or not any(s.get("strategy_id") == self._active_strategy_id for s in self._strategies):
@@ -14207,13 +14279,41 @@ class StraddleManager:
 
             return filtered
 
-    def get_margin_overview(self, client_id: Optional[str] = None) -> Dict[str, Any]:
-        """Return funds and margin utilization from Kotak Neo or Paper adapter with 2.5s cache."""
+    def get_margin_overview(self, client_id: Optional[str] = None, allow_cached_stale: bool = False) -> Dict[str, Any]:
+        """Return funds and margin utilization from Kotak Neo or Paper adapter with non-blocking stale-while-revalidate."""
         now_ts = time.time()
         cached = getattr(self, "_cached_margin", None)
         cached_ts = getattr(self, "_cached_margin_ts", 0)
         if cached and (now_ts - cached_ts) < 2.5:
             return dict(cached)
+
+        if allow_cached_stale:
+            if not getattr(self, "_margin_refresh_in_flight", False):
+                self._margin_refresh_in_flight = True
+                def _bg_refresh_margin():
+                    try:
+                        self.get_margin_overview(client_id=client_id, allow_cached_stale=False)
+                    except Exception:
+                        pass
+                    finally:
+                        self._margin_refresh_in_flight = False
+                threading.Thread(target=_bg_refresh_margin, daemon=True).start()
+            if cached:
+                return dict(cached)
+            return {
+                "available_cash": 0.0,
+                "available_margin": 0.0,
+                "collateral_margin": 0.0,
+                "payin": 0.0,
+                "used_margin": 0.0,
+                "span_margin": 0.0,
+                "exposure_margin": 0.0,
+                "unavailable_to_trade": 0.0,
+                "total_margin": 0.0,
+                "utilization_pct": 0.0,
+                "client_id": client_id or "Kotak Neo Live",
+                "mode": self._state.get("execution_mode", "LIVE_BROKER"),
+            }
 
         mode = self._state.get("execution_mode", "LIVE_BROKER")
         
@@ -16549,6 +16649,110 @@ class StraddleManager:
             "timestamp": int(now_ts * 1000)
         }
 
+    def _recover_orphan_strategy_for_position(self, bp_sym: str, bp_ikey: str) -> Optional[Dict[str, Any]]:
+        """
+        If an open Kotak Neo position belongs to a strategy recorded in _order_registry or _orderbook
+        that vanished from _strategies (and was NOT explicitly deleted), reconstruct and restore it.
+        """
+        try:
+            matched_sid = ""
+            matched_name = ""
+
+            # 1. Check _order_registry (most recent entries first)
+            for oid_k, reg in reversed(list(getattr(self, "_order_registry", {}).items())):
+                if not isinstance(reg, dict):
+                    continue
+                r_sym = str(reg.get("symbol") or "")
+                if r_sym and _is_same_instrument(r_sym, "", bp_sym, bp_ikey):
+                    matched_sid = str(reg.get("strategy_id") or "").strip()
+                    matched_name = str(reg.get("algo_name") or "").strip()
+                    if matched_sid or matched_name:
+                        break
+
+            # 2. Fallback: Check _orderbook
+            if not matched_sid and not matched_name:
+                for ob_item in reversed(list(getattr(self, "_orderbook", []))):
+                    if not isinstance(ob_item, dict):
+                        continue
+                    o_sym = str(ob_item.get("trading_symbol") or ob_item.get("symbol") or "")
+                    o_ikey = str(ob_item.get("instrument_key") or "")
+                    if (o_sym or o_ikey) and _is_same_instrument(o_sym, o_ikey, bp_sym, bp_ikey):
+                        matched_sid = str(ob_item.get("strategy_id") or "").strip()
+                        matched_name = str(ob_item.get("strategy_name") or ob_item.get("algo_name") or "").strip()
+                        if matched_sid or matched_name:
+                            break
+
+            if not matched_sid and not matched_name:
+                return None
+
+            sid_l = matched_sid.lower()
+            name_l = matched_name.lower()
+            if (sid_l and sid_l in self._deleted_strategy_ids and sid_l not in PROTECTED_STRAT_IDS) or (
+                name_l and name_l in self._deleted_strategy_ids and name_l not in PROTECTED_STRAT_IDS
+            ):
+                return None
+
+            # Return existing if already present
+            for s in self._strategies:
+                if (sid_l and str(s.get("strategy_id", "")).strip().lower() == sid_l) or (
+                    name_l and str(s.get("name", "")).strip().lower() == name_l
+                ):
+                    return s
+
+            # Infer underlying (check longer names first, e.g. CRUDEOILM before CRUDEOIL)
+            sym_u = str(bp_sym or "").upper()
+            inferred_und = "NIFTY"
+            for cand_u in sorted(STRIKE_STEPS.keys(), key=len, reverse=True):
+                if cand_u in sym_u:
+                    inferred_und = cand_u
+                    break
+
+            mcx_set = {"CRUDEOIL", "CRUDEOILM", "NATURALGAS", "NATGASMINI", "GOLD", "GOLDM", "SILVER", "SILVERM", "COPPER"}
+            new_sid = matched_sid or f"strat_{int(time.time() * 1000)}"
+            new_name = matched_name or new_sid
+            recovered = {
+                "strategy_id": new_sid,
+                "name": new_name,
+                "enabled": True,
+                "execution_mode": "LIVE_BROKER",
+                "client_id": "Kotak Neo Live",
+                "schedule_days": ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday"],
+                "underlying": inferred_und,
+                "underlying_price_type": "Spot",
+                "trade_type": "Intraday",
+                "multiplier": 1,
+                "multiplier_type": "MANUAL",
+                "cushion_margin": 15000.0,
+                "start_time": "09:15:56",
+                "end_time": "23:29:50" if inferred_und in mcx_set else "15:29:50",
+                "legs": [],
+                "toggles": {"re_entry_active": True, "dynamic_hedging": False},
+                "advanced": {"sl_order_placement": "Place in advance", "target_order_placement": "Place in advance"},
+                "advanced_settings": {"sl_order_placement": "Place in advance", "target_order_placement": "Place in advance"},
+                "status": "TRADE_ACTIVE",
+                "mtm": 0.0,
+                "entry_error": "-",
+                "exit_errors": "-",
+                "positions": [],
+                "closed_positions": [],
+                "config_updated_at": time.time(),
+            }
+            with _ENGINE_LOCK:
+                self._strategies.append(recovered)
+                self._explicit_empty_strategies = False
+                self._save_strategies()
+            self._log_event(
+                f"[{new_name}] 🛡️ [Orphan Recovery] Auto-restored missing active strategy from Kotak Neo position/order registry ({bp_sym}).",
+                level="WARNING",
+                strategy_name=new_name,
+                strategy_id=new_sid,
+                underlying=inferred_und,
+            )
+            return recovered
+        except Exception as e_rec:
+            logger.warning(f"Note in _recover_orphan_strategy_for_position: {e_rec}")
+            return None
+
     def _reconcile_broker_positions(self, broker: Optional[BaseBrokerAdapter] = None):
         """
         Reconciles live Kotak Neo broker positions with active and matching algorithmic strategies.
@@ -16638,6 +16842,8 @@ class StraddleManager:
                             cand_strat = s
                             break
 
+                    if not cand_strat:
+                        cand_strat = self._recover_orphan_strategy_for_position(bp_sym, bp_ikey)
                     if not cand_strat:
                         continue
 
@@ -18767,7 +18973,11 @@ class StraddleManager:
     # ==========================================================
 
     def get_full_state(self) -> Dict[str, Any]:
-        acquired = _ENGINE_LOCK.acquire(timeout=0.5)
+        acquired = _ENGINE_LOCK.acquire(timeout=1.5)
+        if not acquired:
+            snap = getattr(self, "_last_full_state_snapshot", None)
+            if isinstance(snap, dict):
+                return copy.deepcopy(snap)
         try:
             if not self._strategies:
                 self._load_strategies()
@@ -18835,17 +19045,17 @@ class StraddleManager:
                 except Exception:
                     pass
 
-            return {
+            result = {
                 "engine_status": self._state.get("status", "READY"),
                 "algo_running": self._state.get("algo_running", True),
                 "live_feed_running": self._state.get("live_feed_running", True),
                 "order_api_running": self._state.get("order_api_running", True),
                 "execution_mode": self._state.get("execution_mode", "LIVE_BROKER"),
                 "broker_connected": self.is_broker_connected(),
-                "active_strategy": active_strat,
-                "all_strategies": list(self._strategies),
-                "positions": active_positions,
-                "closed_positions": active_closed,
+                "active_strategy": copy.deepcopy(active_strat) if active_strat else {},
+                "all_strategies": copy.deepcopy(list(self._strategies)),
+                "positions": copy.deepcopy(active_positions),
+                "closed_positions": copy.deepcopy(active_closed),
                 "re_execution_counts": reexec_counts,
                 "group_mtm": self._state.get("group_mtm", 0.0),
                 "total_mtm": self._state.get("total_mtm", 0.0),
@@ -18856,8 +19066,10 @@ class StraddleManager:
                 "underlying_atm_strike": self._state.get("underlying_atm_strike", 22450.0),
                 "last_tick_time": self._state.get("last_tick_time", now_ist_str()),
                 "logs": list(self._state.get("logs", []))[:50],
-                "margin": self.get_margin_overview(),
+                "margin": self.get_margin_overview(allow_cached_stale=True),
             }
+            self._last_full_state_snapshot = result
+            return result
         finally:
             if acquired:
                 _ENGINE_LOCK.release()

@@ -711,8 +711,8 @@ async function pollStraddleCycle() {
 async function fetchStraddleState() {
     try {
         const ctrl = new AbortController();
-        const tid = setTimeout(() => ctrl.abort(), 4500);
-        const resp = await fetch("/api/straddle/state", { signal: ctrl.signal });
+        const tid = setTimeout(() => ctrl.abort(), 8000);
+        const resp = await fetch("/api/straddle/state", { signal: ctrl.signal, cache: "no-store" });
         clearTimeout(tid);
         const data = await resp.json();
         if (data && data.success && data.state) {

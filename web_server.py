@@ -59,7 +59,7 @@ def _sanitize_persistence_files():
                     with open(p_f, "r", encoding="utf-8") as f:
                         d = json.load(f)
                     if isinstance(d, list):
-                        clean = [x for x in d if str(x).lower() not in PROTECTED and not any(p in str(x).lower() for p in ("nifty", "jkl"))]
+                        clean = [x for x in d if str(x or "").strip().lower() not in PROTECTED]
                         with open(p_f, "w", encoding="utf-8") as f:
                             json.dump(clean, f, indent=2)
                 except Exception:
@@ -2251,6 +2251,18 @@ def _execute_safe_git_pull_operation():
                     'test strategy', 'blank custom strategy'
                 }
                 del_ids = set(preset_blacklist) - PROTECTED_STRAT_IDS
+                for df in [Path("/home/ubuntu/straddle_data_persist/straddle_deleted_strategies.json"), config.DATA_DIR / "straddle_deleted_strategies.json"]:
+                    if df.exists():
+                        try:
+                            with open(df, "r", encoding="utf-8") as f_del:
+                                d_del = json.load(f_del)
+                            if isinstance(d_del, list):
+                                for x in d_del:
+                                    sx = str(x or "").strip().lower()
+                                    if sx and sx not in PROTECTED_STRAT_IDS:
+                                        del_ids.add(sx)
+                        except Exception:
+                            pass
 
                 snap_strats = []
                 try:
@@ -2271,6 +2283,17 @@ def _execute_safe_git_pull_operation():
                     except Exception:
                         persist_strats = []
 
+                backup_strats = []
+                backup_p = config.DATA_DIR / "straddle_backups" / "straddle_strategies_latest.json"
+                if backup_p.exists():
+                    try:
+                        with open(backup_p, "r", encoding="utf-8") as f_bk:
+                            loaded_bk = json.load(f_bk)
+                            if isinstance(loaded_bk, list):
+                                backup_strats = loaded_bk
+                    except Exception:
+                        backup_strats = []
+
                 git_strats = []
                 if dest_p.exists():
                     try:
@@ -2280,10 +2303,10 @@ def _execute_safe_git_pull_operation():
                     except Exception:
                         git_strats = []
 
-                # Merge intelligently: persist_strats takes absolute precedence, followed by snap_strats, then git_strats
+                # Merge intelligently: persist_strats -> snap_strats -> backup_strats -> git_strats
                 merged_map = {}
                 name_to_sid = {}
-                for s in persist_strats + snap_strats + git_strats:
+                for s in persist_strats + snap_strats + backup_strats + git_strats:
                     if not isinstance(s, dict): continue
                     sid = str(s.get("strategy_id", "")).strip().lower()
                     sname = str(s.get("name", "")).strip().lower()
