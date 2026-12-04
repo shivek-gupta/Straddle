@@ -1679,9 +1679,9 @@ class KotakNeoBrokerAdapter(BaseBrokerAdapter):
             logger.error(f"[Kotak Neo] Exception fetching positions: {e}")
             return list(self._positions_cache) if self._positions_cache else []
 
-    def get_funds(self) -> Dict[str, Any]:
+    def get_funds(self, force_refresh: bool = False) -> Dict[str, Any]:
         now_ts = time.time()
-        if (now_ts - getattr(self, "_funds_cache_ts", 0.0)) < 2.5:
+        if not force_refresh and (now_ts - getattr(self, "_funds_cache_ts", 0.0)) < 2.5:
             return self._funds_cache if self._funds_cache else {"available_margin": 0.0, "used_margin": 0.0, "net_cash": 0.0}
 
         client = self._get_client()

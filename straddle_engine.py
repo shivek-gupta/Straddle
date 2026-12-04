@@ -1083,13 +1083,21 @@ class StraddleManager:
             try:
                 for s in self._strategies:
                     sid = s.get("strategy_id")
+                    if s.get("status") in ("TERMINATED", "COMPLETED") or s.get("_entry_in_progress") or s.get("_retry_in_progress") or s.get("_manual_reset"):
+                        continue
                     s_pos = s.get("positions", [])
                     has_open = any(p.get("status") == "OPEN" and int(p.get("quantity", 0) or 0) > 0 for p in s_pos)
                     has_err = any(p.get("status") == "ERROR" for p in s_pos)
                     if has_open and has_err:
                         logger.info(f"[Startup Auto-Heal] Strategy '{s.get('name')}' ({sid}) has partially executed positions (1+ open, 1+ error). Automatically recovering remaining legs...")
-                        self._log_event(f"[{s.get('name')}] 🛡️ [Startup Auto-Heal] Partially executed strategy detected (1+ open, 1+ error). Auto-recovering failed/held legs...", level="WARNING")
-                        self.retry_failed_legs(strategy_id=sid)
+                        self._log_event(
+                            f"[{s.get('name')}] 🛡️ [Startup Auto-Heal] Partially executed strategy detected (1+ open, 1+ error). Auto-recovering failed/held legs...",
+                            level="WARNING",
+                            strategy_name=s.get("name"),
+                            strategy_id=sid,
+                            underlying=s.get("underlying"),
+                        )
+                        self.retry_failed_legs(strategy_id=sid, is_auto_heal=True)
                     elif not has_open and has_err and s_pos:
                         # Strategy whose entry orders previously failed purely due to 2FA / session auth before login was complete
                         all_auth_err = all(
@@ -1099,8 +1107,14 @@ class StraddleManager:
                         chk = self.get_strategy_schedule_status(s)
                         if all_auth_err and chk.get("can_enter") and kotak_auth.is_client_trading_ready():
                             logger.info(f"[Startup Auto-Heal] Strategy '{s.get('name')}' ({sid}) previously failed due to 2FA. Broker is now fully authenticated. Auto-recovering strategy entry...")
-                            self._log_event(f"[{s.get('name')}] ⚡ [Startup Auto-Heal] Kotak Neo 2FA established! Automatically placing pending strategy orders...", level="SUCCESS")
-                            self.retry_failed_legs(strategy_id=sid)
+                            self._log_event(
+                                f"[{s.get('name')}] ⚡ [Startup Auto-Heal] Kotak Neo 2FA established! Automatically placing pending strategy orders...",
+                                level="SUCCESS",
+                                strategy_name=s.get("name"),
+                                strategy_id=sid,
+                                underlying=s.get("underlying"),
+                            )
+                            self.retry_failed_legs(strategy_id=sid, is_auto_heal=True)
             except Exception as e_sh:
                 logger.error(f"[Startup Auto-Heal] Exception during auto-recovery: {e_sh}")
 
@@ -1325,6 +1339,10 @@ class StraddleManager:
                 level="INFO",
                 trade_type="PAPER",
                 side=side.upper(),
+                strategy_name=(strat.get("name") if strat else None) or (pos.get("strategy_name") if pos else None),
+                strategy_id=(strat.get("strategy_id") if strat else None) or (pos.get("strategy_id") if pos else None),
+                underlying=(strat.get("underlying") if strat else None) or (pos.get("underlying") if pos else None),
+                details={"symbol": symbol, "action": action_type, "side": side.upper()},
             )
             return benchmark_entry
         except Exception as e_b:
@@ -1368,7 +1386,16 @@ class StraddleManager:
                 "orders": []
             }
 
-        latencies = [b.get("broker_latency_ms", 0.0) for b in history if b.get("broker_latency_ms", 0.0) > 0]
+        # Separate active API order placements from passive OCO fill detections so Avg/Fastest Latency isn't skewed by 0.1ms OCO polling
+        active_latencies = [
+            b.get("broker_latency_ms", 0.0)
+            for b in history
+            if b.get("broker_latency_ms", 0.0) > 0
+            and not str(b.get("action") or "").upper().startswith("OCO_")
+        ]
+        all_latencies = [b.get("broker_latency_ms", 0.0) for b in history if b.get("broker_latency_ms", 0.0) > 0]
+        latencies = active_latencies if active_latencies else all_latencies
+
         slippages_pts = [b.get("slippage_pts", 0.0) for b in history]
         slippages_inr = [b.get("slippage_inr", 0.0) for b in history]
         filled = [b for b in history if b.get("status") == "FILLED"]
@@ -1379,6 +1406,8 @@ class StraddleManager:
         slowest_lat = max(latencies) if latencies else 0.0
         tot_slip_pts = round(sum(slippages_pts), 2)
         tot_slip_inr = round(sum(slippages_inr), 2)
+        gross_slip_pts = round(sum(abs(x) for x in slippages_pts), 2)
+        gross_slip_inr = round(sum(abs(x) for x in slippages_inr), 2)
         avg_slip_pts = round(tot_slip_pts / len(history), 2) if history else 0.0
 
         if avg_lat <= 50:
@@ -1399,6 +1428,8 @@ class StraddleManager:
             "slowest_latency_ms": slowest_lat,
             "total_slippage_pts": tot_slip_pts,
             "total_slippage_inr": tot_slip_inr,
+            "gross_slippage_pts": gross_slip_pts,
+            "gross_slippage_inr": gross_slip_inr,
             "avg_slippage_pts": avg_slip_pts,
             "health_grade": health,
             "orders": history[-200:]
@@ -1848,7 +1879,18 @@ class StraddleManager:
             else:
                 trade_type = "SYSTEM"
 
-        # Auto-detect strategy_name & strategy_id
+        # Auto-detect underlying FIRST so strategy resolution never cross-contaminates across underlyings
+        if not underlying:
+            underlying = str(det.get("underlying") or "").strip()
+        if not underlying:
+            for cand in ("NATGASMINI", "NATURALGAS", "CRUDEOILM", "CRUDEOIL", "SILVERM", "SILVER", "GOLDM", "GOLD", "COPPER", "MIDCPNIFTY", "BANKNIFTY", "FINNIFTY", "BANKEX", "SENSEX", "NIFTY"):
+                if cand in msg_u:
+                    underlying = cand
+                    break
+
+        # Auto-detect strategy_id & strategy_name
+        if not strategy_id:
+            strategy_id = str(det.get("strategy_id") or "").strip()
         if not strategy_name:
             strategy_name = str(det.get("strategy_name") or det.get("algo_name") or det.get("strategy") or "").strip()
         if not strategy_name:
@@ -1858,7 +1900,7 @@ class StraddleManager:
                 "re-entry #4", "re-entry #5", "re-entry", "margin auto-release", "auto-reconciled position",
                 "fail-safe sweep", "order blocked", "lpp auto-clamp", "hedge auto square-off", "hedge exit",
                 "move sl to cost", "basket margin priority", "advance orders blocked", "pre-flight",
-                "paper benchmark", "paper"
+                "paper benchmark", "paper", "auto-heal", "startup auto-heal", "margin guard"
             }
             if m_tag and m_tag.group(1).lower() not in system_tags:
                 strategy_name = m_tag.group(1).strip()
@@ -1866,29 +1908,70 @@ class StraddleManager:
             m_txt = re.search(r"(?:strategy|algorithm|for|into strategy)\s+['\"]([^'\"]+)['\"]", message, re.I)
             if m_txt:
                 strategy_name = m_txt.group(1).strip()
-        if not strategy_name:
-            active_s = self._find_strategy_internal(getattr(self, "_active_strategy_id", None))
-            if active_s:
-                strategy_name = active_s.get("name") or active_s.get("strategy_id") or "nifty"
-            else:
-                strategy_name = "nifty"
 
-        if not strategy_id:
-            strategy_id = str(det.get("strategy_id") or "")
-            if not strategy_id and hasattr(self, "_active_strategy_id"):
-                strategy_id = str(self._active_strategy_id or "")
-
-        # Auto-detect underlying
-        if not underlying:
-            underlying = str(det.get("underlying") or "").strip()
-        if not underlying:
-            for cand in ("NATGASMINI", "NATURALGAS", "CRUDEOILM", "CRUDEOIL", "SILVERM", "SILVER", "GOLDM", "GOLD", "COPPER", "MIDCPNIFTY", "BANKNIFTY", "FINNIFTY", "BANKEX", "SENSEX", "NIFTY"):
-                if cand in msg_u:
-                    underlying = cand
+        # If we have strategy_id but no strategy_name (or vice versa), resolve from self._strategies
+        if strategy_id and not strategy_name:
+            s_obj = self._find_strategy_internal(strategy_id)
+            if s_obj:
+                strategy_name = s_obj.get("name") or strategy_id
+                if not underlying:
+                    underlying = str(s_obj.get("underlying") or "").strip()
+        elif strategy_name and not strategy_id:
+            for s_cand in getattr(self, "_strategies", []) or []:
+                if str(s_cand.get("name") or "").strip().lower() == strategy_name.lower():
+                    strategy_id = str(s_cand.get("strategy_id") or "")
+                    if not underlying:
+                        underlying = str(s_cand.get("underlying") or "").strip()
                     break
+
+        # If still missing strategy_name, try matching by symbol or detected underlying (NEVER cross-contaminate)
+        if not strategy_name:
+            sym_hint = str(det.get("symbol") or det.get("trading_symbol") or "").upper().strip()
+            strats_list = getattr(self, "_strategies", []) or []
+            if sym_hint:
+                for s_cand in strats_list:
+                    if any(str(p.get("symbol") or "").upper().strip() == sym_hint for p in (s_cand.get("positions") or [])):
+                        strategy_name = s_cand.get("name") or s_cand.get("strategy_id") or ""
+                        strategy_id = str(s_cand.get("strategy_id") or "")
+                        if not underlying:
+                            underlying = str(s_cand.get("underlying") or "").strip()
+                        break
+            if not strategy_name and underlying:
+                und_matches = [
+                    s_cand for s_cand in strats_list
+                    if str(s_cand.get("underlying") or "").upper().strip() == underlying.upper().strip()
+                ]
+                if len(und_matches) == 1:
+                    strategy_name = und_matches[0].get("name") or und_matches[0].get("strategy_id") or ""
+                    strategy_id = str(und_matches[0].get("strategy_id") or "")
+                elif len(und_matches) > 1:
+                    running = [s_cand for s_cand in und_matches if s_cand.get("status") in ("TRADE_ACTIVE", "ACTIVE", "RUNNING", "ENTRY_FAILED")]
+                    pick = running[0] if len(running) == 1 else None
+                    if pick:
+                        strategy_name = pick.get("name") or pick.get("strategy_id") or ""
+                        strategy_id = str(pick.get("strategy_id") or "")
+
+        # Only fall back to active_strategy if it is NOT a global system message and underlying matches (or is unknown)
+        if not strategy_name:
+            is_global_sys = trade_type == "SYSTEM" and not any(
+                k in msg_u for k in ("ENTERED", "EXITED", "STOPLOSS", "TARGET", "RE-EXECUTE", "RE-ENTRY", "HEDGE", "ALGOTEST PARITY")
+            )
+            if is_global_sys:
+                strategy_name = "SYSTEM"
+            else:
+                active_s = self._find_strategy_internal(getattr(self, "_active_strategy_id", None))
+                active_und = str(active_s.get("underlying") or "").upper().strip() if active_s else ""
+                if active_s and (not underlying or not active_und or active_und == underlying.upper().strip()):
+                    strategy_name = active_s.get("name") or active_s.get("strategy_id") or "SYSTEM"
+                    if not strategy_id:
+                        strategy_id = str(active_s.get("strategy_id") or "")
+                    if not underlying:
+                        underlying = active_und
+                else:
+                    strategy_name = "SYSTEM"
+
         if not underlying:
-            active_s = self._find_strategy_internal(getattr(self, "_active_strategy_id", None))
-            underlying = (active_s.get("underlying") if active_s else None) or "NIFTY"
+            underlying = "-"
 
         # Auto-detect role & is_associated_hedge
         if role is None:
@@ -1966,22 +2049,25 @@ class StraddleManager:
             else:
                 trigger = ""
 
-        entry = {
-            "timestamp": now_ist_str(),
-            "date": today_ist_str(),
-            "level": level,
-            "message": message,
-            "trade_type": trade_type,
-            "side": side,
-            "strategy_name": strategy_name or "",
-            "strategy_id": strategy_id or "",
-            "underlying": underlying or "",
-            "is_associated_hedge": bool(is_associated_hedge),
-            "role": role or "",
-            "trigger": trigger or "",
-            "details": det,
-        }
         with _LOGS_LOCK:
+            seq = int(getattr(self, "_log_seq_counter", 0)) + 1
+            self._log_seq_counter = seq
+            entry = {
+                "timestamp": now_ist_ms_str(),
+                "date": today_ist_str(),
+                "seq": seq,
+                "level": level,
+                "message": message,
+                "trade_type": trade_type,
+                "side": side,
+                "strategy_name": strategy_name or "",
+                "strategy_id": strategy_id or "",
+                "underlying": underlying or "",
+                "is_associated_hedge": bool(is_associated_hedge),
+                "role": role or "",
+                "trigger": trigger or "",
+                "details": det,
+            }
             logs = self._state.setdefault("logs", [])
             logs.insert(0, entry)
             if len(logs) > 1000:
@@ -2024,7 +2110,7 @@ class StraddleManager:
                 self._logs_persist_lock.release()
         threading.Thread(target=_persist_logs, daemon=True).start()
 
-    def get_logs(self, limit: int = 1000) -> List[Dict[str, Any]]:
+    def get_logs(self, limit: int = 1000, sort_order: str = "desc") -> List[Dict[str, Any]]:
         with _LOGS_LOCK:
             logs = self._state.get("logs", [])
             if not logs and STRADDLE_LOGS_FILE.exists():
@@ -2035,7 +2121,7 @@ class StraddleManager:
                     logs = []
             
             enriched = []
-            for l in logs:
+            for idx, l in enumerate(logs):
                 msg = str(l.get("message") or "")
                 # Deliberately filter out unnecessary focused underlying asset switch logs
                 if "focused underlying switched to" in msg.lower():
@@ -2091,10 +2177,27 @@ class StraddleManager:
                         l_copy["side"] = "SELL"
                     else:
                         l_copy["side"] = ""
+                l_copy["_orig_idx"] = idx
                 enriched.append(l_copy)
-                if len(enriched) >= limit:
-                    break
-            return enriched
+
+            def _log_sort_key(item: Dict[str, Any]):
+                d_str = str(item.get("date") or "")
+                t_raw = str(item.get("timestamp") or "")
+                # Normalize HH:MM:SS -> HH:MM:SS.000 for consistent lexicographical comparison
+                if len(t_raw) == 8 and ":" in t_raw:
+                    t_norm = f"{t_raw}.000"
+                else:
+                    t_norm = t_raw
+                seq_val = int(item.get("seq") or 0)
+                # Fallback tie-breaker when seq is absent (legacy logs): earlier list index = newer when desc
+                orig_idx = int(item.get("_orig_idx") or 0)
+                return (d_str, t_norm, seq_val, -orig_idx)
+
+            is_asc = str(sort_order or "desc").lower() == "asc"
+            enriched.sort(key=_log_sort_key, reverse=not is_asc)
+            for item in enriched:
+                item.pop("_orig_idx", None)
+            return enriched[:limit]
 
     DEFAULT_TELEGRAM_SETTINGS = {
         "enabled": True,
@@ -8928,8 +9031,8 @@ class StraddleManager:
             strat = self.get_strategy(sid)
             if not strat:
                 return {"success": False, "error": "Strategy not found"}
-            if strat.get("_retry_in_progress"):
-                return {"success": False, "error": "Retry already in progress for this strategy"}
+            if strat.get("_retry_in_progress") or strat.get("_entry_in_progress") or strat.get("_exit_in_progress"):
+                return {"success": False, "error": "Execution or retry already in progress for this strategy"}
             if sid and not is_auto_heal:
                 setattr(self, f"_heal_attempts_{sid}", 0)
 
@@ -9057,6 +9160,20 @@ class StraddleManager:
                 )
 
                 if is_hedge_pos:
+                    # Guard against duplicate hedge entry when another thread/auto-heal already opened this hedge
+                    h_opt_chk = str(pos.get("hedge_parent_type") or pos.get("option_type") or "").upper()
+                    with _ENGINE_LOCK:
+                        already_open_hedge = any(
+                            p.get("status") == "OPEN"
+                            and int(p.get("quantity", 0) or 0) > 0
+                            and (bool(p.get("is_associated_hedge")) or str(p.get("id", "")).startswith("hedge_"))
+                            and str(p.get("option_type") or "").upper() == h_opt_chk
+                            for p in strat.get("positions", [])
+                        )
+                        if already_open_hedge:
+                            if pos in strat.get("positions", []):
+                                strat["positions"].remove(pos)
+                            continue
                     # RETRYING A FAILED HEDGE ORDER SPECIFICALLY:
                     # Find associated parent sell leg in strategy configuration
                     parent_leg_id = pos.get("parent_leg_id")
@@ -10669,7 +10786,12 @@ class StraddleManager:
 
         self._log_event(
             f"🎯 [AlgoTest Parity] Benchmark {hh_mm} 1-min candle close locked @ ₹{ref_price:.2f} for {sym} (Entry fill was ₹{ent_p:.2f}). "
-            f"Updated SL to ₹{pos.get('sl_price', 0):.2f}, Target to ₹{pos.get('target_price', 0):.2f}."
+            f"Updated SL to ₹{pos.get('sl_price', 0):.2f}, Target to ₹{pos.get('target_price', 0):.2f}.",
+            strategy_name=strat.get("name"),
+            strategy_id=strat.get("strategy_id"),
+            underlying=pos.get("underlying") or strat.get("underlying"),
+            role="HEDGE" if pos.get("is_associated_hedge") else "MAIN",
+            details={"symbol": sym, "strategy_name": strat.get("name"), "strategy_id": strat.get("strategy_id"), "underlying": pos.get("underlying") or strat.get("underlying")},
         )
         self._send_telegram_alert(
             f"🎯 *[AlgoTest Parity Locked]*\n"
@@ -13007,70 +13129,105 @@ class StraddleManager:
 
                 # -----------------------------------------------------------------
                 # Margin Auto-Release for Re-Execution (T-0s right before entry):
-                # Temporarily cancel resting advance broker orders on other open legs
-                # right before dispatching the new short order to release broker margin
-                # while keeping broker-side SL protection active during the pre-shift window.
+                # Conservative margin pre-check: ONLY skip cancelling resting SL/Target
+                # orders if fresh broker available_margin >= 1.25 * required_margin.
+                # If margin is tight, stale, or unavailable, strictly release margin!
                 # -----------------------------------------------------------------
-                # Margin Auto-Release only applies when placing a SELL re-entry leg (where resting orders block SPAN/exposure margin).
-                # Never strip SL/Target protection from other legs when placing a BUY re-entry!
-                # Pre-fetch live quote BEFORE cancelling resting SL/Target orders to minimize unprotected window
                 re_p, re_q = self._fetch_live_quotes([contract["instrument_key"]])
                 incoming_re_side = str(leg_cfg.get("side") or pos.get("side") or "SELL").upper()
                 auto_release_margin = bool(adv.get("auto_release_margin_reentry", True)) and (incoming_re_side == "SELL")
                 unblocked_items = []
+                margin_check_skipped_release = False
 
-                if auto_release_margin and mode == "LIVE_BROKER" and self.is_broker_connected():
+                def _execute_margin_release(reason_prefix: str = ""):
+                    rel_items = []
                     with _ENGINE_LOCK:
                         for p_cand in strat.get("positions", []):
                             if p_cand.get("status") == "OPEN" and p_cand.get("id") != pos.get("id") and not p_cand.get("is_associated_hedge"):
                                 sl_oid = p_cand.get("sl_broker_order_id")
                                 tgt_oid = p_cand.get("target_broker_order_id")
                                 if sl_oid or tgt_oid:
-                                    unblocked_items.append({
+                                    rel_items.append({
                                         "pos": p_cand,
                                         "sl_order_id": sl_oid,
                                         "tgt_order_id": tgt_oid,
                                     })
                                     p_cand["_margin_relief_in_progress"] = True
+                    if not rel_items:
+                        return []
+                    cancel_futs = []
+                    total_sl_slices = 0
+                    total_tgt_slices = 0
+                    for item in rel_items:
+                        p_cand = item["pos"]
+                        ignored_list = p_cand.setdefault("_ignored_cancelled_oids", [])
+                        if item["sl_order_id"]:
+                            s_oids = [o.strip() for o in str(item["sl_order_id"]).split(",") if o.strip()]
+                            total_sl_slices += len(s_oids)
+                            for s_oid in s_oids:
+                                if s_oid not in ignored_list:
+                                    ignored_list.append(s_oid)
+                                cancel_futs.append((p_cand, "SL", s_oid, _PERSISTENT_LEG_POOL.submit(broker.cancel_order, s_oid)))
+                        if item["tgt_order_id"]:
+                            t_oids = [o.strip() for o in str(item["tgt_order_id"]).split(",") if o.strip()]
+                            total_tgt_slices += len(t_oids)
+                            for t_oid in t_oids:
+                                if t_oid not in ignored_list:
+                                    ignored_list.append(t_oid)
+                                cancel_futs.append((p_cand, "TARGET", t_oid, _PERSISTENT_LEG_POOL.submit(broker.cancel_order, t_oid)))
+                        if len(ignored_list) > 20:
+                            del ignored_list[:-20]
 
-                    if unblocked_items:
-                        cancel_futs = []
-                        total_sl_slices = 0
-                        total_tgt_slices = 0
-                        for item in unblocked_items:
-                            p_cand = item["pos"]
-                            ignored_list = p_cand.setdefault("_ignored_cancelled_oids", [])
-                            if item["sl_order_id"]:
-                                s_oids = [o.strip() for o in str(item["sl_order_id"]).split(",") if o.strip()]
-                                total_sl_slices += len(s_oids)
-                                for s_oid in s_oids:
-                                    if s_oid not in ignored_list:
-                                        ignored_list.append(s_oid)
-                                    cancel_futs.append((p_cand, "SL", s_oid, _PERSISTENT_LEG_POOL.submit(broker.cancel_order, s_oid)))
-                            if item["tgt_order_id"]:
-                                t_oids = [o.strip() for o in str(item["tgt_order_id"]).split(",") if o.strip()]
-                                total_tgt_slices += len(t_oids)
-                                for t_oid in t_oids:
-                                    if t_oid not in ignored_list:
-                                        ignored_list.append(t_oid)
-                                    cancel_futs.append((p_cand, "TARGET", t_oid, _PERSISTENT_LEG_POOL.submit(broker.cancel_order, t_oid)))
-                            if len(ignored_list) > 20:
-                                del ignored_list[:-20]
+                    self._log_event(
+                        f"[Margin Auto-Release] {reason_prefix}⚡ Releasing broker margin for Re-entry by cancelling ALL resting advance orders across {len(rel_items)} open position(s) ({total_sl_slices} SL slices, {total_tgt_slices} Target slices)...",
+                        level="INFO",
+                        strategy_name=strat.get("name"),
+                        strategy_id=strat.get("strategy_id"),
+                        underlying=strat.get("underlying"),
+                    )
+                    for p_cand, o_type, raw_oid, fut in cancel_futs:
+                        try:
+                            c_res = fut.result(timeout=6.0)
+                            logger.info(f"[Margin Auto-Release] Cancelled broker {o_type} {raw_oid} for {p_cand.get('symbol')}: {c_res}")
+                        except Exception as e_c:
+                            logger.warning(f"[Margin Auto-Release] Error cancelling {o_type} {raw_oid}: {e_c}")
+                        if o_type == "SL":
+                            p_cand["sl_broker_order_id"] = None
+                        else:
+                            p_cand["target_broker_order_id"] = None
+                    return rel_items
 
-                        self._log_event(
-                            f"[Margin Auto-Release] ⚡ Releasing broker margin for Re-entry by cancelling ALL resting advance orders across {len(unblocked_items)} open position(s) ({total_sl_slices} SL slices, {total_tgt_slices} Target slices)...",
-                            level="INFO"
-                        )
-                        for p_cand, o_type, raw_oid, fut in cancel_futs:
-                            try:
-                                c_res = fut.result(timeout=6.0)
-                                logger.info(f"[Margin Auto-Release] Cancelled broker {o_type} {raw_oid} for {p_cand.get('symbol')}: {c_res}")
-                            except Exception as e_c:
-                                logger.warning(f"[Margin Auto-Release] Error cancelling {o_type} {raw_oid}: {e_c}")
-                            if o_type == "SL":
-                                p_cand["sl_broker_order_id"] = None
-                            else:
-                                p_cand["target_broker_order_id"] = None
+                if auto_release_margin and mode == "LIVE_BROKER" and self.is_broker_connected():
+                    need_release = True
+                    reason_tag = ""
+                    try:
+                        total_lots = int(leg_cfg.get("lots", 1))
+                        total_qty_chk = total_lots * mult
+                        funds_res = broker.get_funds(force_refresh=True) if hasattr(broker, "get_funds") else {}
+                        avail_m = float((funds_res or {}).get("available_margin") or 0.0)
+                        req_m = 0.0
+                        if hasattr(broker, "get_margin_required"):
+                            m_res = broker.get_margin_required(
+                                symbol=contract.get("trading_symbol", ""),
+                                instrument_key=contract.get("instrument_key", ""),
+                                transaction_type="SELL",
+                                quantity=total_qty_chk,
+                                product=adv.get("product", "NRML"),
+                            )
+                            if isinstance(m_res, dict) and m_res.get("success"):
+                                req_m = float(m_res.get("margin_required") or 0.0)
+                        if avail_m > 0.0 and req_m > 0.0 and avail_m >= (req_m * 1.25):
+                            need_release = False
+                            margin_check_skipped_release = True
+                            logger.info(f"[Margin Auto-Release] Sufficient free margin (Avail: ₹{avail_m:,.0f} >= 1.25x Req: ₹{req_m * 1.25:,.0f}); keeping resting SL/Target orders active.")
+                        else:
+                            reason_tag = f"(Avail: ₹{avail_m:,.0f}, Req: ₹{req_m:,.0f}) "
+                    except Exception as e_mchk:
+                        logger.warning(f"[Margin Auto-Release] Margin pre-check failed ({e_mchk}); strictly releasing margin.")
+                        need_release = True
+
+                    if need_release:
+                        unblocked_items = _execute_margin_release(reason_tag)
 
                 new_pos = None
                 clean_opt = (opt_type or ("CE" if "CE" in str(pos.get("symbol", "")).upper() else "PE")).upper()
@@ -13089,6 +13246,26 @@ class StraddleManager:
                         is_re_entry=True,
                         entry_reason=re_reason_str
                     )
+                    # Reactive Margin Auto-Release fallback if pre-check skipped cancellation and broker rejected for margin
+                    if (
+                        margin_check_skipped_release
+                        and (not new_pos or new_pos.get("status") != "OPEN")
+                        and self._is_margin_error((new_pos or {}).get("error") or strat.get("last_error") or "")
+                    ):
+                        unblocked_items = _execute_margin_release("(Reactive Fallback) ")
+                        if unblocked_items:
+                            re_p, re_q = self._fetch_live_quotes([contract["instrument_key"]])
+                            new_pos = self._place_leg_entry_order(
+                                leg_cfg,
+                                contract,
+                                mult,
+                                broker,
+                                adv,
+                                strategy=strat,
+                                prefetched_quotes=(re_p, re_q),
+                                is_re_entry=True,
+                                entry_reason=re_reason_str
+                            )
                     if new_pos:
                         new_pos["re_execute_leg_type"] = clean_opt
                         new_pos["re_execute_trigger"] = clean_trig
@@ -13116,7 +13293,10 @@ class StraddleManager:
                             time.sleep(0.05)
                             self._log_event(
                                 f"[Margin Auto-Release] Re-entry dispatched. Re-placing advance SL & Target orders on broker for all legs and all slices ({len(unblocked_items)} position(s))...",
-                                level="INFO"
+                                level="INFO",
+                                strategy_name=strat.get("name"),
+                                strategy_id=strat.get("strategy_id"),
+                                underlying=strat.get("underlying"),
                             )
                             # Retry up to 5 times with progressive backoff to ensure 100% placement with broker across all slices
                             backoffs = [0.4, 0.8, 1.2, 2.0, 3.0]
@@ -13143,7 +13323,13 @@ class StraddleManager:
                                             if not p_cand.get("target_broker_order_id") or not p_cand.get("target_all_slices_placed", True):
                                                 all_placed = False
                                 if all_placed:
-                                    self._log_event(f"[Margin Auto-Release] ✅ All advance SL & Target orders successfully restored on broker.", level="SUCCESS")
+                                    self._log_event(
+                                        f"[Margin Auto-Release] ✅ All advance SL & Target orders successfully restored on broker.",
+                                        level="SUCCESS",
+                                        strategy_name=strat.get("name"),
+                                        strategy_id=strat.get("strategy_id"),
+                                        underlying=strat.get("underlying"),
+                                    )
                                     break
                                 time.sleep(wait_s)
 
@@ -17002,13 +17188,13 @@ class StraddleManager:
                         r_pnl = round((sell_avg - buy_avg) * qty, 2)
 
                     if is_hedge:
-                        reason = f"HEDGE EXITED (₹{exit_p:.2f})"
+                        reason = f"HEDGE RECONCILED EXIT (₹{exit_p:.2f})"
                     elif r_pnl > 0:
-                        reason = f"TARGET BOOKED (₹{exit_p:.2f})"
+                        reason = f"RECONCILED EXIT (+₹{r_pnl:.2f} @ ₹{exit_p:.2f})"
                     elif r_pnl < 0:
-                        reason = f"SL BOOKED (₹{exit_p:.2f})"
+                        reason = f"RECONCILED EXIT (-₹{abs(r_pnl):.2f} @ ₹{exit_p:.2f})"
                     else:
-                        reason = f"SL/TARGET BOOKED (₹{exit_p:.2f})"
+                        reason = f"RECONCILED EXIT (₹{exit_p:.2f})"
 
                     synth_closed = {
                         "id": f"closed_reconciled_{bp_ikey or int(time.time()*1000)}",

@@ -305,7 +305,8 @@ def api_straddle_logs():
     try:
         mgr = get_straddle_manager()
         limit = int(request.args.get("limit", 1000))
-        logs = mgr.get_logs(limit=limit)
+        sort_order = request.args.get("sort", "desc").lower()
+        logs = mgr.get_logs(limit=limit, sort_order=sort_order)
         # Ensure no focused underlying asset switch logs slip through
         logs = [l for l in logs if "focused underlying switched to" not in str(l.get("message") or "").lower()]
         resp = jsonify({"success": True, "logs": logs})
@@ -354,7 +355,7 @@ def _parse_audit_log_record(log: dict, active_strategy: str = "nifty", default_u
         if m_txt:
             strat_name = m_txt.group(1).strip()
     if not strat_name or strat_name == "-":
-        strat_name = active_strategy or "nifty"
+        strat_name = "SYSTEM"
 
     # 3. Underlying Asset
     und = str(log.get("underlying") or "").strip()
@@ -366,7 +367,7 @@ def _parse_audit_log_record(log: dict, active_strategy: str = "nifty", default_u
                 und = cand
                 break
     if not und or und == "-":
-        und = default_underlying or "NIFTY"
+        und = "-"
 
     # 4. Leg Role (MAIN vs HEDGE)
     role = str(log.get("role") or "").upper().strip()
@@ -501,9 +502,16 @@ def _parse_audit_log_record(log: dict, active_strategy: str = "nifty", default_u
 def api_straddle_download_audit_logs():
     """Generates and downloads a beautifully styled Excel (.xlsx) file or UTF-8 BOM CSV containing all audit logs."""
     mgr = get_straddle_manager()
-    raw_logs = mgr.get_logs(limit=int(request.args.get("limit", 5000)))
+    sort_order = request.args.get("sort", "desc").lower()
+    raw_logs = mgr.get_logs(limit=int(request.args.get("limit", 5000)), sort_order=sort_order)
     logs = [l for l in raw_logs if "focused underlying switched to" not in str(l.get("message") or "").lower()]
     req_format = request.args.get("format", "xlsx").lower()
+    strat_filter = str(request.args.get("strategy") or "").strip()
+    if strat_filter and strat_filter.upper() != "ALL":
+        logs = [
+            l for l in logs
+            if str(l.get("strategy_name") or "").strip().lower() == strat_filter.lower()
+        ]
 
     # Determine default active strategy name and underlying for context
     active_strat = mgr.get_strategy(mgr._active_strategy_id) if hasattr(mgr, "_active_strategy_id") else None

@@ -14253,8 +14253,7 @@ function _parseAuditLogBadges(l) {
         if (m) stratName = m[1].trim();
     }
     if (!stratName || stratName === "-") {
-        const activeS = (window._straddleState && (window._straddleState.activeStrategy || (window._straddleState.state && window._straddleState.state.activeStrategy)));
-        stratName = (activeS ? (activeS.name || activeS.strategy_id) : "") || "nifty";
+        stratName = "SYSTEM";
     }
     let stratBadge = "";
     if (stratName && stratName !== "-") {
@@ -14270,7 +14269,7 @@ function _parseAuditLogBadges(l) {
         }
     }
     if (!und || und === "-") {
-        und = "NIFTY";
+        und = "-";
     }
     let undBadge = "";
     if (und && und !== "-") {
