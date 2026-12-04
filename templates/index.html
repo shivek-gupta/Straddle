@@ -6717,8 +6717,22 @@
         }
 
         if ("serviceWorker" in navigator) {
+            navigator.serviceWorker.addEventListener("message", (event) => {
+                if (event.data && event.data.type === "STRADDLE_PUSH_SOUND") {
+                    try {
+                        if (window.StraddleSound && typeof window.StraddleSound.play === "function") {
+                            const cat = String(event.data.category || "order");
+                            let sndType = "order";
+                            if (cat === "errors") sndType = "error";
+                            else if (cat === "sl_target_hits") sndType = "target";
+                            else if (cat === "unexpected_cancellations" || cat === "margin_safety") sndType = "warning";
+                            window.StraddleSound.play(sndType, true);
+                        }
+                    } catch (_) { }
+                }
+            });
             window.addEventListener("load", () => {
-                navigator.serviceWorker.register("/sw.js?v=2.2")
+                navigator.serviceWorker.register("/sw.js?v=2.3")
                     .then((reg) => {
                         window._straddleSwReg = reg;
                         console.log("[PWA] Service Worker registered, scope:", reg.scope);

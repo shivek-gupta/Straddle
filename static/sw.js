@@ -1,5 +1,5 @@
 // Straddle Pro — Progressive Web App (PWA) Service Worker with Background Web Push
-const CACHE_NAME = 'straddle-pro-pwa-v2.2';
+const CACHE_NAME = 'straddle-pro-pwa-v2.3';
 
 self.addEventListener('install', (event) => {
   self.skipWaiting();
@@ -71,6 +71,7 @@ self.addEventListener('push', (event) => {
     badge: payload.badge || '/static/icons/icon-192.png',
     tag: payload.tag || 'straddle-alert',
     renotify: true,
+    silent: false,
     vibrate: [200, 100, 200],
     requireInteraction: !!payload.requireInteraction,
     data: {
@@ -84,7 +85,17 @@ self.addEventListener('push', (event) => {
   };
 
   event.waitUntil(
-    self.registration.showNotification(payload.title || '⚡ Straddle Pro', options)
+    Promise.all([
+      self.registration.showNotification(payload.title || '⚡ Straddle Pro', options),
+      self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((clientList) => {
+        for (const client of clientList) {
+          client.postMessage({
+            type: 'STRADDLE_PUSH_SOUND',
+            category: payload.category || 'order',
+          });
+        }
+      }),
+    ])
   );
 });
 
