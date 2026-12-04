@@ -2389,31 +2389,37 @@ def init_services():
                 app.config["HTTPS_BOOTSTRAP_STATUS"] = {"state": "installing"}
                 logger.info("[HTTPS Bootstrap] Port 443 not listening. Configuring Caddy + sslip.io HTTPS proxy...")
                 setup_cmd = r"""
-set -e
 if ! command -v caddy >/dev/null 2>&1; then
   ARCH=$(uname -m)
   if [ "$ARCH" = "aarch64" ] || [ "$ARCH" = "arm64" ]; then CADDY_ARCH="arm64"; else CADDY_ARCH="amd64"; fi
-  curl -sSL "https://caddyserver.com/api/download?os=linux&arch=${CADDY_ARCH}" -o /tmp/caddy_bin
+  curl -sSL "https://caddyserver.com/api/download?os=linux&arch=${CADDY_ARCH}" -o /tmp/caddy_bin || exit 1
   chmod +x /tmp/caddy_bin
-  sudo -n mv /tmp/caddy_bin /usr/local/bin/caddy
-  sudo -n setcap 'cap_net_bind_service=+ep' /usr/local/bin/caddy 2>/dev/null || true
+  sudo -n mv /tmp/caddy_bin /usr/local/bin/caddy || exit 1
 fi
 CADDY_BIN=$(command -v caddy)
 PUB_IP=$(curl -s --max-time 4 https://api.ipify.org || echo "140.238.255.30")
 SSLIP_HOST="$(echo "$PUB_IP" | tr '.' '-').sslip.io"
-sudo -n mkdir -p /etc/caddy /var/lib/caddy
+sudo -n mkdir -p /etc/caddy /var/lib/caddy /root/.local/share/caddy
 printf "%s {\n    reverse_proxy 127.0.0.1:5001\n}\n" "$SSLIP_HOST" | sudo -n tee /etc/caddy/Caddyfile >/dev/null
-if [ ! -f /etc/systemd/system/caddy.service ] && [ ! -f /lib/systemd/system/caddy.service ]; then
-  printf "[Unit]\nDescription=Caddy\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\nType=notify\nExecStart=%s run --environ --config /etc/caddy/Caddyfile\nExecReload=%s reload --config /etc/caddy/Caddyfile --force\nRestart=on-failure\nTimeoutStopSec=5s\nAmbientCapabilities=CAP_NET_BIND_SERVICE\n\n[Install]\nWantedBy=multi-user.target\n" "$CADDY_BIN" "$CADDY_BIN" | sudo -n tee /etc/systemd/system/caddy.service >/dev/null
-  sudo -n systemctl daemon-reload
-fi
+printf "[Unit]\nDescription=Caddy\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\nType=simple\nEnvironment=HOME=/root\nEnvironment=XDG_DATA_HOME=/var/lib/caddy\nExecStart=%s run --environ --config /etc/caddy/Caddyfile\nExecReload=%s reload --config /etc/caddy/Caddyfile --force\nRestart=on-failure\nLimitNOFILE=1048576\n\n[Install]\nWantedBy=multi-user.target\n" "$CADDY_BIN" "$CADDY_BIN" | sudo -n tee /etc/systemd/system/caddy.service >/dev/null
+sudo -n systemctl daemon-reload
 sudo -n iptables -C INPUT -p tcp --dport 80 -j ACCEPT 2>/dev/null || sudo -n iptables -I INPUT 1 -p tcp --dport 80 -j ACCEPT 2>/dev/null || true
 sudo -n iptables -C INPUT -p tcp --dport 443 -j ACCEPT 2>/dev/null || sudo -n iptables -I INPUT 1 -p tcp --dport 443 -j ACCEPT 2>/dev/null || true
 sudo -n netfilter-persistent save 2>/dev/null || true
 sudo -n ufw allow 80/tcp 2>/dev/null || true
 sudo -n ufw allow 443/tcp 2>/dev/null || true
 sudo -n systemctl enable caddy 2>/dev/null || true
-sudo -n systemctl restart caddy
+if ! sudo -n systemctl restart caddy; then
+  sudo -n journalctl -u caddy.service -n 25 --no-pager || true
+  sudo -n ss -tulpn | grep -E ':80 |:443 ' || true
+  exit 1
+fi
+sleep 2
+if ! sudo -n systemctl is-active --quiet caddy; then
+  sudo -n journalctl -u caddy.service -n 25 --no-pager || true
+  sudo -n ss -tulpn | grep -E ':80 |:443 ' || true
+  exit 1
+fi
 echo "READY:$SSLIP_HOST"
 """
                 res = subprocess.run(["bash", "-c", setup_cmd], capture_output=True, text=True, timeout=180)
