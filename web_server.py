@@ -116,6 +116,10 @@ def add_cache_headers(response):
     if path == "/manifest.json" or path.startswith("/static/icons/"):
         response.headers["Cache-Control"] = "public, max-age=86400"
         return response
+    if path == "/sw.js":
+        response.headers["Cache-Control"] = "no-cache"
+        response.headers["Service-Worker-Allowed"] = "/"
+        return response
     response.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
     response.headers["Pragma"] = "no-cache"
     response.headers["Expires"] = "0"

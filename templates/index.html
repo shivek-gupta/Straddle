@@ -6563,7 +6563,7 @@
         window._deferredPwaPrompt = null;
         if ("serviceWorker" in navigator) {
             window.addEventListener("load", () => {
-                navigator.serviceWorker.register("/sw.js?v=2.0")
+                navigator.serviceWorker.register("/sw.js?v=2.1")
                     .then((reg) => console.log("[PWA] Service Worker registered, scope:", reg.scope))
                     .catch((err) => console.log("[PWA] Service Worker note:", err));
             });
