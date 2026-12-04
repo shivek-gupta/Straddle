@@ -7528,37 +7528,53 @@ class StraddleManager:
                     err_msg = failed_buys[0].get("error_message") or failed_buys[0].get("error") or (
                         "Buy hedge placement failed" if sell_legs else "Main Buy leg placement failed"
                     )
-                    strat["entry_error"] = (f"Hedge Buy Order Failed: {err_msg}" if sell_legs else f"Buy Order Failed: {err_msg}")
-                    strat["status"] = "ENTRY_FAILED"
-                    strat["enabled"] = False
-                    # Preserve unplaced sell legs as ERROR so they appear in UI and can be retried cleanly!
-                    for s_item in sell_legs:
-                        s_cfg = s_item["cfg"]
-                        s_contract = s_item["contract"]
-                        if not any(p.get("id") == s_cfg.get("id") and not p.get("is_associated_hedge") for p in new_positions):
-                            new_positions.append({
-                                "id": s_cfg.get("id"),
-                                "symbol": s_contract.get("trading_symbol"),
-                                "instrument_key": s_contract.get("instrument_key"),
-                                "side": s_cfg.get("side", "Sell").upper(),
-                                "product": s_cfg.get("product", "NRML"),
-                                "lots": int(s_cfg.get("lots", 1)),
-                                "strike_price": float(s_contract.get("strike_price", 0.0)),
-                                "option_type": s_cfg.get("option_type", "CE"),
-                                "status": "ERROR",
-                                "error": f"Sell leg held: prerequisite hedge order failed ({err_msg})",
-                                "error_message": f"Prerequisite hedge failed ({err_msg})",
-                                "action": s_cfg.get("action", "Square off leg"),
-                                "underlying": und,
-                                "expiry": s_cfg.get("expiry", "Weekly"),
-                            })
-                    strat["positions"] = new_positions
+                    with _ENGINE_LOCK:
+                        strat["entry_error"] = (f"Hedge Buy Order Failed: {err_msg}" if sell_legs else f"Buy Order Failed: {err_msg}")
+                        strat["status"] = "ENTRY_FAILED"
+                        strat["enabled"] = False
+                        # Preserve unplaced sell legs as ERROR so they appear in UI and can be retried cleanly!
+                        for s_item in sell_legs:
+                            s_cfg = s_item["cfg"]
+                            s_contract = s_item["contract"]
+                            if not any(p.get("id") == s_cfg.get("id") and not p.get("is_associated_hedge") for p in new_positions):
+                                new_positions.append({
+                                    "id": s_cfg.get("id"),
+                                    "symbol": s_contract.get("trading_symbol"),
+                                    "instrument_key": s_contract.get("instrument_key"),
+                                    "side": s_cfg.get("side", "Sell").upper(),
+                                    "product": s_cfg.get("product", "NRML"),
+                                    "lots": int(s_cfg.get("lots", 1)),
+                                    "strike_price": float(s_contract.get("strike_price", 0.0)),
+                                    "option_type": s_cfg.get("option_type", "CE"),
+                                    "status": "ERROR",
+                                    "error": f"Sell leg held: prerequisite hedge order failed ({err_msg})",
+                                    "error_message": f"Prerequisite hedge failed ({err_msg})",
+                                    "action": s_cfg.get("action", "Square off leg"),
+                                    "underlying": und,
+                                    "expiry": s_cfg.get("expiry", "Weekly"),
+                                })
+                        strat["positions"] = new_positions
+                        if self._active_strategy_id == strat.get("strategy_id"):
+                            self._state["positions"] = new_positions
+                            self._state["status"] = "ENTRY_FAILED"
+                        self._save_strategies()
+                        self._save_state()
                     if sell_legs:
-                        self._log_event(f"[{strat.get('name')}] Cancelled Sell entry: Buy hedge order failed ({err_msg})", level="ERROR")
+                        self._log_event(
+                            f"[{strat.get('name')}] Cancelled Sell entry: Buy hedge order failed ({err_msg})",
+                            level="ERROR",
+                            strategy_name=strat.get("name"),
+                            strategy_id=strat.get("strategy_id"),
+                            underlying=und,
+                        )
                     else:
-                        self._log_event(f"[{strat.get('name')}] Main Buy leg entry failed ({err_msg})", level="ERROR")
-                    self._save_strategies()
-                    self._save_state()
+                        self._log_event(
+                            f"[{strat.get('name')}] Main Buy leg entry failed ({err_msg})",
+                            level="ERROR",
+                            strategy_name=strat.get("name"),
+                            strategy_id=strat.get("strategy_id"),
+                            underlying=und,
+                        )
                     return
 
                 # Wait for all Buy orders to be confirmed FILLED before punching Sell orders
@@ -7621,13 +7637,15 @@ class StraddleManager:
                     except Exception as e_rf:
                         logger.debug(f"Fresh quote refresh before short sell legs notice: {e_rf}")
 
-                def _exec_sell_item(s_item):
+                def _exec_sell_item(s_idx, s_item):
                     try:
+                        if s_idx > 0 and mode.upper() in ("LIVE", "LIVE_BROKER", "KOTAK"):
+                            time.sleep(min(0.12, s_idx * 0.04))
                         res_s = _place_single(s_item)
                         if (not res_s or res_s.get("status") == "ERROR") and mode.upper() in ("LIVE", "LIVE_BROKER", "KOTAK"):
                             err_txt = (res_s.get("error_message") or res_s.get("error") or "").lower() if res_s else ""
                             if any(k in err_txt for k in ("core", "try again", "lock", "concurrency", "timeout", "timed out")):
-                                self._log_event(f"[{strat.get('name')}] Transient broker error on sell leg ({err_txt}). Pausing 0.15s and auto-retrying...", level="WARNING")
+                                self._log_event(f"[{strat.get('name')}] Transient broker error on sell leg ({err_txt}). Pausing 0.15s and auto-retrying...", level="WARNING", strategy_name=strat.get("name"), strategy_id=strat.get("strategy_id"), underlying=und)
                                 time.sleep(0.05)
                                 res_s = _place_single(s_item)
                         return res_s
@@ -7651,7 +7669,7 @@ class StraddleManager:
                             "expiry": s_cfg.get("expiry", "Weekly"),
                         }
 
-                s_futs = [_PERSISTENT_LEG_POOL.submit(_exec_sell_item, s_item) for s_item in sell_legs]
+                s_futs = [_PERSISTENT_LEG_POOL.submit(_exec_sell_item, s_idx, s_item) for s_idx, s_item in enumerate(sell_legs)]
                 sell_results = [f.result() for f in s_futs]
                 for res_s in sell_results:
                     if res_s:
@@ -8081,18 +8099,53 @@ class StraddleManager:
         # Live Broker fill synchronization and hedge guard
         placed_oid = str(order_res.get("order_id") or "")
         if order_res.get("success") and exec_mode == "LIVE_BROKER" and placed_oid and not placed_oid.startswith("PAPER_") and not placed_oid.startswith("ORD_"):
-            # Generous timeout for live Kotak Neo fills: 8.0s for BUY hedges, 12.0s for main SELL legs
-            timeout_sec = 8.0 if is_buy_hedge else 12.0
+            # For BUY hedges, poll fast (2.5s) and chase-modify with fresh Ask if resting open before giving up
+            timeout_sec = 2.5 if is_buy_hedge else 12.0
             fill_res = broker.wait_for_order_fill(placed_oid, timeout_sec=timeout_sec, poll_interval_sec=0.025)
             t_fill_perf = time.perf_counter()
 
-            fill_err_lower = str(fill_res.get("error") or "").lower()
-            is_timeout = (
-                fill_res.get("status") == "TIMEOUT"
-                or "timed out" in fill_err_lower
-                or "timeout" in fill_err_lower
-                or "time out" in fill_err_lower
-            )
+            def _is_resting_timeout(f_res: Dict[str, Any]) -> bool:
+                if not isinstance(f_res, dict) or f_res.get("filled"):
+                    return False
+                f_st = str(f_res.get("status") or "").upper()
+                f_err = str(f_res.get("error") or "").lower()
+                return (
+                    f_st in ("TIMEOUT", "OPEN")
+                    or bool(f_res.get("is_open"))
+                    or bool(f_res.get("timed_out"))
+                    or "timed out" in f_err
+                    or "timeout" in f_err
+                    or "time out" in f_err
+                    or "resting open" in f_err
+                )
+
+            if is_buy_hedge and _is_resting_timeout(fill_res):
+                last_limit = float(limit_price or 0.0)
+                for chase_step in range(1, 3):
+                    try:
+                        _, fresh_q_map = self._fetch_live_quotes([contract["instrument_key"]])
+                        fq = fresh_q_map.get(contract["instrument_key"], {})
+                        f_ask = float(fq.get("ask") or fq.get("last_price") or fq.get("ltp") or 0.0)
+                        if f_ask > 0:
+                            c_buf = 0.30 if f_ask < 5.0 else (0.60 if f_ask < 20.0 else max(1.00, min(3.00, f_ask * 0.03)))
+                            c_buf *= (1.0 + 0.5 * chase_step)
+                            raw_chase = f_ask + c_buf
+                            hi_rng = float(fq.get("high_price_range") or fq.get("upper_circuit_limit") or 0.0)
+                            if hi_rng > 0 and raw_chase >= hi_rng:
+                                raw_chase = max(0.05, hi_rng - 0.05)
+                            chase_limit = round_to_tick(max(0.05, raw_chase), symbol=contract.get("trading_symbol", ""), instrument_key=contract.get("instrument_key", ""))
+                            if chase_limit > last_limit:
+                                logger.info(f"[Hedge Chase #{chase_step}] {contract['trading_symbol']} order {placed_oid} still open @ ₹{last_limit:.2f}; modifying limit to ₹{chase_limit:.2f} (Ask ₹{f_ask:.2f})...")
+                                broker.modify_order(placed_oid, price=chase_limit, order_type="LIMIT")
+                                last_limit = chase_limit
+                    except Exception as e_ch:
+                        logger.debug(f"[Hedge Chase #{chase_step}] Note: {e_ch}")
+                    fill_res = broker.wait_for_order_fill(placed_oid, timeout_sec=2.5, poll_interval_sec=0.025)
+                    t_fill_perf = time.perf_counter()
+                    if fill_res.get("filled") or not _is_resting_timeout(fill_res):
+                        break
+
+            is_timeout = _is_resting_timeout(fill_res)
 
             if fill_res.get("filled"):
                 actual_traded_price = float(fill_res.get("price") or 0.0)
@@ -8197,15 +8250,33 @@ class StraddleManager:
                 except Exception:
                     pass
                 if not fill_res.get("filled"):
-                    logger.warning(f"[Hedge Fill Guard] Hedge order {placed_oid} for {contract['trading_symbol']} did not fill within {timeout_sec}s. Cancelling resting order to protect capital.")
+                    logger.warning(f"[Hedge Fill Guard] Hedge order {placed_oid} for {contract['trading_symbol']} did not fill after chase. Cancelling resting order to protect capital.")
                     try:
                         c_res = broker.cancel_order(placed_oid)
                         logger.info(f"[Hedge Fill Guard] Cancelled resting hedge order {placed_oid}: {c_res}")
                     except Exception as e_c:
                         logger.warning(f"[Hedge Fill Guard] Error cancelling resting hedge order: {e_c}")
-                    order_res["success"] = False
-                    order_res["status"] = "CANCELLED"
-                    order_res["error"] = f"Hedge BUY order {placed_oid} for {contract['trading_symbol']} timed out without exchange fill. Cancelled to prevent inverted trade."
+                    # Verify final status after cancel (in case order filled during cancel race)
+                    race_filled = False
+                    try:
+                        time.sleep(0.20)
+                        post_c = broker.get_order_status(placed_oid)
+                        if isinstance(post_c, dict):
+                            pc_st = str(post_c.get("status", "")).upper()
+                            if post_c.get("filled") or "COMP" in pc_st or "TRAD" in pc_st:
+                                actual_traded_price = float(post_c.get("price") or post_c.get("average_price") or 0.0)
+                                order_res["price"] = actual_traded_price if actual_traded_price > 0 else (limit_price or 0.0)
+                                order_res["status"] = "COMPLETE"
+                                order_res["success"] = True
+                                order_res.pop("error", None)
+                                fill_res = {"filled": True, "price": order_res["price"], "status": "COMPLETE"}
+                                race_filled = True
+                    except Exception:
+                        pass
+                    if not race_filled:
+                        order_res["success"] = False
+                        order_res["status"] = "CANCELLED"
+                        order_res["error"] = f"Hedge BUY order {placed_oid} for {contract['trading_symbol']} rested open without fill and was cancelled."
             else:
                 # Main Leg timed out waiting for fill:
                 # The order was successfully ACCEPTED by the broker/exchange with ID placed_oid.
@@ -8282,11 +8353,33 @@ class StraddleManager:
                 except Exception as e_bmk:
                     logger.warning(f"Error recording rejected entry benchmark: {e_bmk}")
             threading.Thread(target=_bg_rej_benchmark, daemon=True).start()
-            self._log_event(f"Order REJECTED on broker for {contract['trading_symbol']}: {err_msg}", level="ERROR", details=order_res)
-            
-            order_cat = "Re-Entry" if is_re_entry else ("Entry" if side in ("SELL", "BUY") else "Hedge")
             strat_name = strategy.get("name") if strategy else (leg_cfg.get("underlying", "NIFTY") + " Straddle")
             strat_id = strategy.get("strategy_id") if strategy else leg_cfg.get("strategy_id")
+            is_rej_hedge = bool(leg_cfg.get("is_associated_hedge")) or str(leg_cfg.get("id", "")).startswith("hedge_")
+            rej_details = dict(order_res) if isinstance(order_res, dict) else {}
+            rej_details.update({
+                "strategy_id": strat_id,
+                "strategy_name": strat_name,
+                "underlying": und_name,
+                "symbol": contract.get("trading_symbol", ""),
+                "side": side,
+                "role": "HEDGE" if is_rej_hedge else "MAIN",
+                "is_associated_hedge": is_rej_hedge,
+            })
+            self._log_event(
+                f"Order REJECTED on broker for {contract['trading_symbol']}: {err_msg}",
+                level="ERROR",
+                details=rej_details,
+                trade_type="PAPER" if exec_mode == "PAPER" else "LIVE",
+                side=side,
+                strategy_name=strat_name,
+                strategy_id=strat_id,
+                underlying=und_name,
+                is_associated_hedge=is_rej_hedge,
+                role="HEDGE" if is_rej_hedge else "MAIN",
+            )
+            
+            order_cat = "Re-Entry" if is_re_entry else ("Entry" if side in ("SELL", "BUY") else "Hedge")
 
             # Record failed order into Orderbook so it immediately appears with exact rejection reason
             self._register_order_attribution(
@@ -8835,10 +8928,12 @@ class StraddleManager:
             strat = self.get_strategy(sid)
             if not strat:
                 return {"success": False, "error": "Strategy not found"}
+            if strat.get("_retry_in_progress"):
+                return {"success": False, "error": "Retry already in progress for this strategy"}
             if sid and not is_auto_heal:
                 setattr(self, f"_heal_attempts_{sid}", 0)
 
-            positions = strat.get("positions", [])
+            positions = list(strat.get("positions", []))
             has_filter = bool(leg_ids and len(leg_ids) > 0) or (leg_indices is not None and len(leg_indices) > 0)
             error_targets = []
             for idx, p in enumerate(positions):
@@ -8871,7 +8966,18 @@ class StraddleManager:
                     # If no existing error records and no specific leg filter, trigger fresh entry
                     return self.start_algo(sid, force_fresh=False)
 
+            strat["_retry_in_progress"] = True
             mode = strat.get("execution_mode") or self._state.get("execution_mode", "LIVE_BROKER")
+            adv = {}
+            if isinstance(strat.get("advanced"), dict):
+                adv.update(strat["advanced"])
+            if isinstance(strat.get("advanced_settings"), dict):
+                adv.update(strat["advanced_settings"])
+            mult = self.get_effective_multiplier(strat)
+            und = strat.get("underlying", "NIFTY")
+            legs_cfg = list(strat.get("legs", []))
+
+        try:
             broker = get_broker_adapter(mode)
 
             if mode == "LIVE_BROKER":
@@ -8888,15 +8994,6 @@ class StraddleManager:
                 if cli is None or not kotak_auth.is_client_trading_ready(cli):
                     auth_err = kotak_auth.get_last_auth_error() or "Kotak Neo authentication failed (2FA incomplete). Please check credentials in Settings."
                     return {"success": False, "error": auth_err}
-
-            adv = {}
-            if isinstance(strat.get("advanced"), dict):
-                adv.update(strat["advanced"])
-            if isinstance(strat.get("advanced_settings"), dict):
-                adv.update(strat["advanced_settings"])
-            mult = self.get_effective_multiplier(strat)
-            und = strat.get("underlying", "NIFTY")
-            legs_cfg = strat.get("legs", [])
 
             retried_success = []
             retried_failed = []
@@ -9103,7 +9200,9 @@ class StraddleManager:
                                             pending_short_tasks.append((other_idx, other_cfg, o_contract, "Short Entry (Prerequisite Hedge Secured)"))
 
                         if pending_short_tasks:
-                            def _place_waiting_short(task_item):
+                            def _place_waiting_short(task_idx, task_item):
+                                if task_idx > 0 and mode == "LIVE_BROKER":
+                                    time.sleep(min(0.12, task_idx * 0.05))
                                 t_idx, t_cfg, t_con, t_reason = task_item
                                 t_pos = self._place_leg_entry_order(
                                     t_cfg, t_con, mult, broker, adv,
@@ -9111,9 +9210,14 @@ class StraddleManager:
                                 )
                                 return t_idx, t_pos
 
-                            s_futs = [_PERSISTENT_LEG_POOL.submit(_place_waiting_short, ti) for ti in pending_short_tasks]
+                            s_futs = [_PERSISTENT_LEG_POOL.submit(_place_waiting_short, ti_i, ti) for ti_i, ti in enumerate(pending_short_tasks)]
                             for sf in s_futs:
-                                t_idx, t_pos = sf.result()
+                                try:
+                                    t_idx, t_pos = sf.result()
+                                except Exception as e_sf:
+                                    logger.error(f"[{strat.get('name')}] Exception in _place_waiting_short: {e_sf}", exc_info=True)
+                                    retried_failed.append(("Short Leg", str(e_sf)))
+                                    continue
                                 if t_pos:
                                     if t_idx is not None and 0 <= t_idx < len(positions):
                                         positions[t_idx] = t_pos
@@ -9121,7 +9225,13 @@ class StraddleManager:
                                         positions.append(t_pos)
                                     if t_pos.get("status") == "OPEN":
                                         retried_success.append(f"{t_pos.get('symbol')} (Short)")
-                                        self._log_event(f"[{strat.get('name')}] Short leg placed successfully: {t_pos.get('symbol')}", level="SUCCESS")
+                                        self._log_event(
+                                            f"[{strat.get('name')}] Short leg placed successfully: {t_pos.get('symbol')}",
+                                            level="SUCCESS",
+                                            strategy_name=strat.get("name"),
+                                            strategy_id=sid,
+                                            underlying=und,
+                                        )
                                     else:
                                         retried_failed.append((t_pos.get("symbol", "Short Leg"), t_pos.get("error", "Short entry failed")))
                     else:
@@ -9337,31 +9447,32 @@ class StraddleManager:
                             else:
                                 retried_failed.append((m_pos.get("symbol", "Leg"), m_pos.get("error", "Placement failed")))
 
-            has_error_left = any(p.get("status") == "ERROR" for p in positions)
-            if not has_error_left:
-                strat["entry_error"] = "-"
-                strat["last_error"] = None
-                strat["repair_needed"] = False
-                strat["status"] = "TRADE_ACTIVE"
-                strat["enabled"] = True
-            else:
-                strat["status"] = "TRADE_ACTIVE" if any(p.get("status") == "OPEN" for p in positions) else "ENTRY_FAILED"
-                err_p = next((p for p in positions if p.get("status") == "ERROR"), None)
-                if err_p:
-                    strat["entry_error"] = err_p.get("error_message") or err_p.get("error") or "Order placement rejected"
+            with _ENGINE_LOCK:
+                has_error_left = any(p.get("status") == "ERROR" for p in positions)
+                if not has_error_left:
+                    strat["entry_error"] = "-"
+                    strat["last_error"] = None
+                    strat["repair_needed"] = False
+                    strat["status"] = "TRADE_ACTIVE"
+                    strat["enabled"] = True
+                else:
+                    strat["status"] = "TRADE_ACTIVE" if any(p.get("status") == "OPEN" for p in positions) else "ENTRY_FAILED"
+                    err_p = next((p for p in positions if p.get("status") == "ERROR"), None)
+                    if err_p:
+                        strat["entry_error"] = err_p.get("error_message") or err_p.get("error") or "Order placement rejected"
 
-            strat["positions"] = positions
-            if self._active_strategy_id == sid:
-                self._state["positions"] = positions
-                self._state["status"] = strat["status"]
+                strat["positions"] = positions
+                if self._active_strategy_id == sid:
+                    self._state["positions"] = positions
+                    self._state["status"] = strat["status"]
 
-            if retried_failed:
-                has_margin = any(self._is_margin_error(err) for _, err in retried_failed)
-                if has_margin:
-                    self._trigger_margin_auto_exit(strat, broker, source="Manual Retry")
+                if retried_failed:
+                    has_margin = any(self._is_margin_error(err) for _, err in retried_failed)
+                    if has_margin:
+                        self._trigger_margin_auto_exit(strat, broker, source="Manual Retry")
 
-            self._save_strategies()
-            self._save_state()
+                self._save_strategies()
+                self._save_state()
 
             return {
                 "success": len(retried_success) > 0,
@@ -9370,6 +9481,9 @@ class StraddleManager:
                 "has_error_left": has_error_left,
                 "strategy": strat
             }
+        finally:
+            with _ENGINE_LOCK:
+                strat["_retry_in_progress"] = False
 
     def rectify_failed_leg(
         self,
@@ -9416,19 +9530,20 @@ class StraddleManager:
             if not retry_immediately:
                 return {"success": True, "message": "Leg configuration saved successfully", "strategy": strat}
 
-            # Now retry this leg
             target_indices = [target_idx] if target_idx is not None else ([leg_index] if leg_index is not None else None)
-            retry_res = self.retry_failed_legs(
-                strategy_id=sid,
-                leg_ids=[leg_id] if leg_id else None,
-                leg_indices=target_indices
-            )
-            return {
-                "success": True,
-                "message": "Leg rectified and retry triggered successfully",
-                "strategy": strat,
-                "retry_result": retry_res
-            }
+
+        # Call retry_failed_legs OUTSIDE _ENGINE_LOCK to prevent thread-pool deadlock
+        retry_res = self.retry_failed_legs(
+            strategy_id=sid,
+            leg_ids=[leg_id] if leg_id else None,
+            leg_indices=target_indices
+        )
+        return {
+            "success": True,
+            "message": "Leg rectified and retry triggered successfully",
+            "strategy": strat,
+            "retry_result": retry_res
+        }
 
     def dismiss_error_leg(
         self,
@@ -16271,13 +16386,16 @@ class StraddleManager:
                         s_und = str(s.get("underlying") or "NIFTY").upper()
                         if s_und not in bp_sym.upper() and not bp_sym.upper().startswith(s_und):
                             continue
-                        if s.get("_manual_reset") or s.get("_entry_in_progress") or s.get("_re_entry_in_progress") or s.get("_exit_in_progress") or s.get("status") in ("STOPPED", "READY", "TERMINATED") or not s.get("enabled"):
+                        if s.get("_manual_reset") or s.get("_entry_in_progress") or s.get("_retry_in_progress") or s.get("_re_entry_in_progress") or s.get("_exit_in_progress") or s.get("status") in ("STOPPED", "READY", "TERMINATED"):
+                            continue
+                        has_open_in_s = any(p.get("status") == "OPEN" and int(p.get("quantity", 0) or 0) > 0 for p in s.get("positions", []))
+                        if not s.get("enabled") and not (s.get("status") == "ENTRY_FAILED" and has_open_in_s):
                             continue
                         if (time.time() - float(s.get("_last_re_entry_ts") or 0.0)) < 12.0:
                             continue
                         if str(bp_ikey) in s.get("_reset_ignored_keys", []) or str(bp_sym) in s.get("_reset_ignored_keys", []):
                             continue
-                        if s.get("strategy_id") == self._active_strategy_id or s.get("enabled") or s.get("status") in ("TRADE_ACTIVE", "RUNNING"):
+                        if s.get("strategy_id") == self._active_strategy_id or s.get("enabled") or s.get("status") in ("TRADE_ACTIVE", "RUNNING", "ENTRY_FAILED"):
                             cand_strat = s
                             break
 
@@ -16413,16 +16531,28 @@ class StraddleManager:
                         }
 
                         with _ENGINE_LOCK:
-                            cand_strat.setdefault("positions", []).append(auto_pos)
+                            cand_pos = cand_strat.setdefault("positions", [])
+                            # Replace any stale ERROR placeholder for the same (option_type, side, is_associated_hedge)
+                            replaced_err = False
+                            for e_i, ep in enumerate(cand_pos):
+                                if ep.get("status") == "ERROR" and (ep.get("option_type") or "").upper() == opt_type and str(ep.get("side") or "").upper() == side and bool(ep.get("is_associated_hedge")) == is_hedge:
+                                    cand_pos[e_i] = auto_pos
+                                    replaced_err = True
+                                    break
+                            if not replaced_err:
+                                cand_pos.append(auto_pos)
                             if is_hedge:
-                                for sp in cand_strat.get("positions", []):
+                                for sp in cand_pos:
                                     if sp.get("status") in ("OPEN", "LIVE OPEN") and (sp.get("option_type") or "").upper() == opt_type and str(sp.get("side", "")).upper() == "SELL":
                                         sp["associated_hedge_id"] = auto_pos["id"]
                                         sp["has_associated_hedge"] = True
                             if self._active_strategy_id == cand_strat.get("strategy_id"):
-                                self._state["positions"] = list(cand_strat.get("positions", []))
+                                self._state["positions"] = list(cand_pos)
+                            has_rem_err = any(p.get("status") == "ERROR" for p in cand_pos)
                             cand_strat["status"] = "TRADE_ACTIVE"
-                            cand_strat["entry_error"] = "-"
+                            if not has_rem_err:
+                                cand_strat["entry_error"] = "-"
+                                cand_strat["repair_needed"] = False
                             self._save_strategies()
                             self._save_state(force=True)
 
@@ -17055,6 +17185,8 @@ class StraddleManager:
         # Auto-Heal Partially Executed Strategies (e.g. 1+ open legs with remaining error legs)
         if mode == "LIVE_BROKER" and not self._stop_event.is_set():
             for s in self._strategies:
+                if s.get("_entry_in_progress") or s.get("_retry_in_progress") or s.get("_exit_in_progress") or s.get("_manual_reset"):
+                    continue
                 s_pos = s.get("positions", [])
                 has_open_leg = any(p.get("status") == "OPEN" and int(p.get("quantity", 0) or 0) > 0 for p in s_pos)
                 has_err_leg = any(p.get("status") == "ERROR" for p in s_pos)

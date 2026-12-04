@@ -1391,7 +1391,7 @@ class KotakNeoBrokerAdapter(BaseBrokerAdapter):
                         if not (it.get("nOrdNo") or it.get("order_id") or it.get("ordNo"))
                         or str(it.get("nOrdNo") or it.get("order_id") or it.get("ordNo") or "").strip() == oid_str
                     ]
-                    traded_it = next((it for it in matched_items if str(it.get("ordSt", "")).lower() in ("traded", "complete")), None)
+                    traded_it = next((it for it in matched_items if any(w in str(it.get("ordSt", "")).lower() for w in ("trad", "complete", "fill")) and "unfill" not in str(it.get("ordSt", "")).lower()), None)
                     if traded_it:
                         avg_p = float(traded_it.get("avgPrc", traded_it.get("prc", 0.0)) or 0.0)
                         f_qty = int(traded_it.get("fldQty", traded_it.get("qty", 0)) or 0)
@@ -1431,9 +1431,9 @@ class KotakNeoBrokerAdapter(BaseBrokerAdapter):
             step_sleep = base_poll if poll_count <= 3 else (0.05 if poll_count <= 7 else (0.10 if poll_count <= 12 else 0.15))
             time.sleep(max(base_poll, step_sleep))
 
-        # Fallback check against active broker order report
+        # Fallback check against active broker order report (force=True to avoid stale cache)
         try:
-            ob = self.get_order_book()
+            ob = self.get_order_book(force=True)
             for o in ob:
                 if str(o.get("order_id")) == oid_str:
                     st = str(o.get("status", "")).upper()
@@ -1456,6 +1456,8 @@ class KotakNeoBrokerAdapter(BaseBrokerAdapter):
                         return {
                             "filled": False,
                             "status": "OPEN",
+                            "is_open": True,
+                            "timed_out": True,
                             "order_id": oid_str,
                             "price": float(o.get("price") or 0.0),
                             "error": "Order resting open on exchange",
