@@ -47,14 +47,20 @@ _LAST_AUTH_ERROR: str = ""
 
 _WARMUP_THREAD_STARTED = False
 _WARMUP_LOCK = threading.Lock()
+_LAST_WARMUP_TS: float = 0.0
 
 
-def warm_up_connection(client: Optional[NeoAPI] = None) -> bool:
+def warm_up_connection(client: Optional[NeoAPI] = None, force: bool = False) -> bool:
     """
     Pre-warms the HTTP/2 TCP connection and TLS session to Kotak Neo OMS gateway.
     Eliminates cold-start connection penalties (DNS + TCP SYN/ACK + TLS 1.3 handshake),
     reducing subsequent order dispatch latency down to the physical RTT minimum (<25ms).
+    Skips redundant network HEAD calls if already warmed within the last 2.5 seconds.
     """
+    global _LAST_WARMUP_TS
+    now_ts = time.time()
+    if not force and (now_ts - _LAST_WARMUP_TS) < 2.5:
+        return True
     try:
         c = client or _ACTIVE_CLIENT
         if c is None or not hasattr(c, "api_client") or not hasattr(c.api_client, "rest_client"):
@@ -71,9 +77,10 @@ def warm_up_connection(client: Optional[NeoAPI] = None) -> bool:
                             urls.append(clean_u)
             for u in urls:
                 try:
-                    session.head(u, timeout=httpx.Timeout(1.2))
+                    session.head(u, timeout=httpx.Timeout(0.6))
                 except Exception:
                     pass
+            _LAST_WARMUP_TS = time.time()
             return True
     except Exception as e:
         logger.debug(f"[Kotak Auth] Connection warm-up notice: {e}")

@@ -637,6 +637,7 @@ class KotakNeoBrokerAdapter(BaseBrokerAdapter):
             unique_tag = None
 
         t_order_call_start = time.perf_counter()
+        dispatch_epoch = time.time()
         try:
             _KOTAK_ORDER_LIMITER.acquire()
             res = client.place_order(
@@ -767,6 +768,28 @@ class KotakNeoBrokerAdapter(BaseBrokerAdapter):
                     "gateway timeout", "internal server error", "503", "504"
                 ))
                 if is_transient_core and retry_depth < 3:
+                    # Idempotency guard: verify with order book before retrying ambiguous core/timeout errors
+                    existing = self._find_already_placed_order(
+                        canonical_symbol=canonical_symbol,
+                        transaction_type=transaction_type,
+                        quantity=int(quantity),
+                        unique_tag=unique_tag,
+                        dispatch_epoch=dispatch_epoch,
+                    )
+                    if existing:
+                        logger.warning(
+                            f"[Kotak Neo] Ambiguous core error ('{err_msg}'), but order #{existing.get('order_id')} already exists on broker. Skipping duplicate retry."
+                        )
+                        return {
+                            "success": True,
+                            "status": existing.get("status", "OPEN"),
+                            "order_id": str(existing.get("order_id")),
+                            "price": float(existing.get("average_price") or existing.get("price") or 0.0),
+                            "quantity": int(quantity),
+                            "ack_ms": order_call_ack_ms,
+                            "broker_sent_time": broker_sent_ist,
+                            "recovered_from_ob": True,
+                        }
                     backoff = 0.15 * (retry_depth + 1)
                     logger.warning(
                         f"[Kotak Neo] Transient broker core error: '{err_msg}'. "
@@ -919,6 +942,29 @@ class KotakNeoBrokerAdapter(BaseBrokerAdapter):
                 "connection reset", "broken pipe", "connectionterminated",
                 "goaway", "last_stream_id", "remoteprotocolerror", "rate limit", "429"
             )) and retry_depth < 3:
+                # Idempotency guard: if the HTTP response timed out/dropped after the exchange accepted the order,
+                # recover the existing order from the order book instead of placing a duplicate order!
+                existing = self._find_already_placed_order(
+                    canonical_symbol=canonical_symbol,
+                    transaction_type=transaction_type,
+                    quantity=int(quantity),
+                    unique_tag=unique_tag,
+                    dispatch_epoch=dispatch_epoch,
+                )
+                if existing:
+                    logger.warning(
+                        f"[Kotak Neo] Exception ('{err_str}') occurred after order #{existing.get('order_id')} was accepted by broker. Recovering order instead of retrying duplicate."
+                    )
+                    return {
+                        "success": True,
+                        "status": existing.get("status", "OPEN"),
+                        "order_id": str(existing.get("order_id")),
+                        "price": float(existing.get("average_price") or existing.get("price") or 0.0),
+                        "quantity": int(quantity),
+                        "ack_ms": round((time.perf_counter() - t_order_call_start) * 1000.0, 1),
+                        "broker_sent_time": _now_ist_ms_str(),
+                        "recovered_from_ob": True,
+                    }
                 is_conn_drop = any(k in err_str.lower() for k in ("connectionterminated", "goaway", "last_stream_id", "remoteprotocolerror", "connection reset", "broken pipe"))
                 backoff = 0.20 * (retry_depth + 1)
                 _KOTAK_ORDER_LIMITER.backoff(backoff)
@@ -948,6 +994,59 @@ class KotakNeoBrokerAdapter(BaseBrokerAdapter):
                     instrument_key=instrument_key
                 )
             return {"success": False, "error": err_str}
+
+    def _find_already_placed_order(
+        self,
+        canonical_symbol: str,
+        transaction_type: str,
+        quantity: int,
+        unique_tag: Optional[str] = None,
+        dispatch_epoch: float = 0.0,
+    ) -> Optional[Dict[str, Any]]:
+        """Check live broker order book to see if an ambiguous/timed-out order was already accepted."""
+        try:
+            ob = self.get_order_book(force=True) or []
+            if not ob:
+                return None
+            target_tt = "BUY" if str(transaction_type).upper().startswith("B") else "SELL"
+            target_sym = str(canonical_symbol or "").strip().upper()
+            target_qty = int(quantity or 0)
+
+            # 1. Exact tag match (strongest possible idempotency key)
+            if unique_tag:
+                for o in ob:
+                    if str(o.get("tag") or "").strip() == str(unique_tag).strip():
+                        if o.get("status") in ("COMPLETE", "OPEN", "TRIGGER PENDING"):
+                            return o
+
+            # 2. Match by symbol + side + quantity + recent timestamp (within 15s of dispatch)
+            now_ist_dt = datetime.fromtimestamp(dispatch_epoch or time.time())
+            for o in ob:
+                if o.get("status") not in ("COMPLETE", "OPEN", "TRIGGER PENDING"):
+                    continue
+                if str(o.get("trading_symbol") or "").strip().upper() != target_sym:
+                    continue
+                if str(o.get("transaction_type") or "").strip().upper() != target_tt:
+                    continue
+                if int(o.get("quantity") or 0) != target_qty:
+                    continue
+                ts_str = str(o.get("order_timestamp") or "").strip()
+                # Extract HH:MM:SS from formats like "07-Dec-2026 09:16:57" or "09:16:57"
+                m_hms = re.search(r"(\d{2}:\d{2}:\d{2})", ts_str)
+                if m_hms and dispatch_epoch > 0:
+                    try:
+                        hh, mm, ss = map(int, m_hms.group(1).split(":"))
+                        from datetime import timezone, timedelta
+                        ist_tz = timezone(timedelta(hours=5, minutes=30))
+                        ord_dt = datetime.now(ist_tz).replace(hour=hh, minute=mm, second=ss, microsecond=0)
+                        if (ord_dt.timestamp() - dispatch_epoch) >= -8.0:
+                            return o
+                    except Exception:
+                        pass
+            return None
+        except Exception as e_f:
+            logger.debug(f"[Kotak Neo] _find_already_placed_order notice: {e_f}")
+            return None
 
     def place_order(
         self,
@@ -1343,8 +1442,9 @@ class KotakNeoBrokerAdapter(BaseBrokerAdapter):
             child_val = 0.0
             all_filled = True
             first_err = None
-            for cid in child_ids:
-                res_c = self.wait_for_order_fill(cid, timeout_sec=timeout_sec, poll_interval_sec=poll_interval_sec)
+            futs = [_ORDER_THREAD_POOL.submit(self.wait_for_order_fill, cid, timeout_sec, poll_interval_sec) for cid in child_ids]
+            for fut in futs:
+                res_c = fut.result()
                 if res_c.get("filled"):
                     q = int(res_c.get("filled_quantity") or 0)
                     p = float(res_c.get("price") or 0.0)
@@ -1366,23 +1466,59 @@ class KotakNeoBrokerAdapter(BaseBrokerAdapter):
             }
 
         start_t = time.time()
-        base_poll = max(0.025, float(poll_interval_sec or 0.025))
+        # Rate-limit-safe floor (80ms) to avoid Kotak 100025/429 during parallel leg fills
+        base_poll = max(0.08, float(poll_interval_sec or 0.08))
         poll_count = 0
         logger.debug(f"[Kotak Neo] Polling order {oid_str} until FILLED (timeout={timeout_sec}s, base_poll={base_poll}s)...")
 
+        def _check_ob_for_oid(force_ob: bool) -> Optional[Dict[str, Any]]:
+            try:
+                ob = self.get_order_book(force=force_ob)
+                for o in ob:
+                    if str(o.get("order_id")) == oid_str:
+                        st = str(o.get("status", "")).upper()
+                        if "COMP" in st or "TRAD" in st:
+                            return {
+                                "filled": True,
+                                "status": "COMPLETE",
+                                "order_id": oid_str,
+                                "price": float(o.get("average_price") or o.get("price") or 0.0),
+                                "filled_quantity": int(o.get("filled_quantity") or o.get("quantity") or 0),
+                                "exchange_filled_time": o.get("order_timestamp") or _now_ist_ms_str(),
+                            }
+                        elif "REJ" in st or "CAN" in st:
+                            return {
+                                "filled": False,
+                                "status": st,
+                                "order_id": oid_str,
+                                "error": o.get("status_message") or "Order rejected/cancelled",
+                            }
+            except Exception:
+                pass
+            return None
+
         while time.time() - start_t < timeout_sec:
             poll_count += 1
+            rate_limited = False
             try:
                 hist = client.order_history(order_id=oid_str)
-                items = []
-                if isinstance(hist, dict):
-                    d = hist.get("data")
-                    if isinstance(d, list):
-                        items = d
-                    elif isinstance(d, dict):
-                        items = d.get("data", []) if isinstance(d.get("data"), list) else [d]
-                elif isinstance(hist, list):
-                    items = hist
+                if isinstance(hist, dict) and (
+                    hist.get("stCode") in (100025, 429)
+                    or "rate limit" in str(hist).lower()
+                    or "too many request" in str(hist).lower()
+                ):
+                    rate_limited = True
+                    items = []
+                else:
+                    items = []
+                    if isinstance(hist, dict):
+                        d = hist.get("data")
+                        if isinstance(d, list):
+                            items = d
+                        elif isinstance(d, dict):
+                            items = d.get("data", []) if isinstance(d.get("data"), list) else [d]
+                    elif isinstance(hist, list):
+                        items = hist
 
                 if items and isinstance(items, list):
                     # Filter strictly by target order_id to prevent matching previous trades
@@ -1395,7 +1531,7 @@ class KotakNeoBrokerAdapter(BaseBrokerAdapter):
                     if traded_it:
                         avg_p = float(traded_it.get("avgPrc", traded_it.get("prc", 0.0)) or 0.0)
                         f_qty = int(traded_it.get("fldQty", traded_it.get("qty", 0)) or 0)
-                        fill_ist = _now_ist_ms_str()
+                        fill_ist = str(traded_it.get("exchTm") or traded_it.get("ordDtTm") or "").strip() or _now_ist_ms_str()
                         logger.info(f"[Kotak Neo] Order {oid_str} confirmed FILLED: avg_price={avg_p}, qty={f_qty}")
                         return {
                             "filled": True,
@@ -1425,10 +1561,21 @@ class KotakNeoBrokerAdapter(BaseBrokerAdapter):
                                 "data": canc_it,
                             }
             except Exception as e:
+                if "429" in str(e) or "rate limit" in str(e).lower():
+                    rate_limited = True
                 logger.debug(f"[Kotak Neo] Exception checking order {oid_str} history: {e}")
 
-            # Adaptive polling: ultra-fast 25ms for first 3 checks, then 50ms, 100ms, 150ms
-            step_sleep = base_poll if poll_count <= 3 else (0.05 if poll_count <= 7 else (0.10 if poll_count <= 12 else 0.15))
+            # Cross-check shared order book every 4th poll or immediately if order_history was rate-limited
+            if rate_limited or (poll_count % 4 == 0):
+                ob_hit = _check_ob_for_oid(force_ob=(not rate_limited))
+                if ob_hit:
+                    return ob_hit
+
+            # Rate-limit-safe adaptive polling: 80ms -> 150ms -> 250ms -> 400ms
+            if rate_limited:
+                step_sleep = 0.45
+            else:
+                step_sleep = base_poll if poll_count <= 3 else (0.15 if poll_count <= 7 else (0.25 if poll_count <= 12 else 0.40))
             time.sleep(max(base_poll, step_sleep))
 
         # Fallback check against active broker order report (force=True to avoid stale cache)

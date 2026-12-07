@@ -1060,6 +1060,7 @@ class StraddleManager:
         self._stop_event = threading.Event()
         self._worker_thread: Optional[threading.Thread] = None
         self._spot_thread: Optional[threading.Thread] = None
+        self._reconcile_thread: Optional[threading.Thread] = None
 
         self._init_storage()
         self._load_deleted_strategies()
@@ -7678,10 +7679,29 @@ class StraddleManager:
                         res_p = _place_single(b_item)
                         if (not res_p or res_p.get("status") == "ERROR") and mode.upper() in ("LIVE", "LIVE_BROKER", "KOTAK"):
                             err_txt = (res_p.get("error_message") or res_p.get("error") or "").lower() if res_p else ""
-                            if any(k in err_txt for k in ("core", "try again", "lock", "concurrency", "timeout", "timed out")):
-                                self._log_event(f"[{strat.get('name')}] Transient broker error on hedge ({err_txt}). Pausing 0.15s and auto-retrying hedge placement...", level="WARNING")
-                                time.sleep(0.05)
-                                res_p = _place_single(b_item)
+                            # Never retry if a real broker order_id was already created (unless cancelled)
+                            has_real_oid = bool(
+                                res_p and res_p.get("order_id")
+                                and not str(res_p.get("order_id")).startswith(("ORD_", "PAPER_", "261008000"))
+                                and "cancelled" not in err_txt and "rejected" not in err_txt
+                            )
+                            if not has_real_oid and any(k in err_txt for k in ("core", "try again", "lock", "concurrency", "timeout", "timed out")):
+                                # Verify order book before retrying so we never fire duplicate hedge orders
+                                already_on_broker = False
+                                try:
+                                    b_sym = b_item["contract"].get("trading_symbol", "")
+                                    b_ikey = b_item["contract"].get("instrument_key", "")
+                                    ob_chk = broker.get_order_book(force=True) or []
+                                    for ob_o in ob_chk:
+                                        if _is_same_instrument(ob_o.get("trading_symbol"), ob_o.get("instrument_token"), b_sym, b_ikey) and str(ob_o.get("transaction_type", "")).upper() == "BUY" and ob_o.get("status") in ("COMPLETE", "OPEN"):
+                                            already_on_broker = True
+                                            break
+                                except Exception:
+                                    pass
+                                if not already_on_broker:
+                                    self._log_event(f"[{strat.get('name')}] Transient broker error on hedge ({err_txt}). Pausing 0.15s and auto-retrying hedge placement...", level="WARNING")
+                                    time.sleep(0.15)
+                                    res_p = _place_single(b_item)
                         return res_p
                     except Exception as e_b:
                         logger.error(f"[{strat.get('name')}] Exception placing buy leg {b_item['contract'].get('trading_symbol')}: {e_b}", exc_info=True)
@@ -7767,10 +7787,15 @@ class StraddleManager:
                         )
                     return
 
-                # Wait for all Buy orders to be confirmed FILLED before punching Sell orders
+                # Wait ONLY for Buy orders not already confirmed filled inside _place_leg_entry_order
                 buy_oids = []
                 for pos in buy_results:
-                    if pos and pos.get("order_id") and not str(pos.get("order_id")).startswith("ORD_") and not str(pos.get("order_id")).startswith("PAPER_"):
+                    if not pos or pos.get("status") == "ERROR":
+                        continue
+                    already_confirmed = (not pos.get("pending_fill")) and float(pos.get("avg_ent_price") or 0.0) > 0 and pos.get("status") == "OPEN"
+                    if already_confirmed:
+                        continue
+                    if pos.get("order_id") and not str(pos.get("order_id")).startswith("ORD_") and not str(pos.get("order_id")).startswith("PAPER_"):
                         buy_oids.append(str(pos.get("order_id")))
                         if pos.get("child_order_ids"):
                             for ch_oid in pos["child_order_ids"]:
@@ -7780,8 +7805,7 @@ class StraddleManager:
                 if buy_oids and mode.upper() in ("LIVE", "LIVE_BROKER", "KOTAK"):
                     all_buys_filled = True
                     unfilled_reasons = []
-                    # Adaptive 25ms polling for ultra-fast confirmation of filled hedge orders
-                    v_futs = {_PERSISTENT_LEG_POOL.submit(broker.wait_for_order_fill, oid, 8.0, 0.025): oid for oid in buy_oids}
+                    v_futs = {_PERSISTENT_LEG_POOL.submit(broker.wait_for_order_fill, oid, 8.0, 0.08): oid for oid in buy_oids}
                     for fut in concurrent.futures.as_completed(v_futs):
                         res = fut.result()
                         if not res.get("filled"):
@@ -7834,10 +7858,29 @@ class StraddleManager:
                         res_s = _place_single(s_item)
                         if (not res_s or res_s.get("status") == "ERROR") and mode.upper() in ("LIVE", "LIVE_BROKER", "KOTAK"):
                             err_txt = (res_s.get("error_message") or res_s.get("error") or "").lower() if res_s else ""
-                            if any(k in err_txt for k in ("core", "try again", "lock", "concurrency", "timeout", "timed out")):
-                                self._log_event(f"[{strat.get('name')}] Transient broker error on sell leg ({err_txt}). Pausing 0.15s and auto-retrying...", level="WARNING", strategy_name=strat.get("name"), strategy_id=strat.get("strategy_id"), underlying=und)
-                                time.sleep(0.05)
-                                res_s = _place_single(s_item)
+                            has_real_oid = bool(
+                                res_s and res_s.get("order_id")
+                                and not str(res_s.get("order_id")).startswith(("ORD_", "PAPER_", "261008000"))
+                                and "cancelled" not in err_txt and "rejected" not in err_txt
+                            )
+                            if not has_real_oid and any(k in err_txt for k in ("core", "try again", "lock", "concurrency", "timeout", "timed out")):
+                                # Verify order book/positions before retrying so we never fire duplicate short orders
+                                already_on_broker = False
+                                try:
+                                    s_sym = s_item["contract"].get("trading_symbol", "")
+                                    s_ikey = s_item["contract"].get("instrument_key", "")
+                                    s_side = str(s_item["cfg"].get("side", "Sell")).upper()
+                                    ob_chk = broker.get_order_book(force=True) or []
+                                    for ob_o in ob_chk:
+                                        if _is_same_instrument(ob_o.get("trading_symbol"), ob_o.get("instrument_token"), s_sym, s_ikey) and str(ob_o.get("transaction_type", "")).upper() == s_side and ob_o.get("status") in ("COMPLETE", "OPEN"):
+                                            already_on_broker = True
+                                            break
+                                except Exception:
+                                    pass
+                                if not already_on_broker:
+                                    self._log_event(f"[{strat.get('name')}] Transient broker error on sell leg ({err_txt}). Pausing 0.15s and auto-retrying...", level="WARNING", strategy_name=strat.get("name"), strategy_id=strat.get("strategy_id"), underlying=und)
+                                    time.sleep(0.15)
+                                    res_s = _place_single(s_item)
                         return res_s
                     except Exception as e_s:
                         logger.error(f"[{strat.get('name')}] Exception placing sell leg {s_item['contract'].get('trading_symbol')}: {e_s}", exc_info=True)
@@ -8501,7 +8544,9 @@ class StraddleManager:
                     if limit_price and limit_price > 0:
                         order_res["price"] = limit_price
 
-        entry_time = now_ist_str()
+        raw_exch_tm = str(order_res.get("exchange_filled_time") or order_res.get("broker_sent_time") or "").strip()
+        m_hms = re.search(r"(\d{2}:\d{2}:\d{2})", raw_exch_tm)
+        entry_time = m_hms.group(1) if m_hms else now_ist_str()
 
         tgt_type = leg_cfg.get("target_type", "None")
         tgt_val = float(leg_cfg.get("target_value", 0.0))
@@ -9187,6 +9232,12 @@ class StraddleManager:
 
             retried_success = []
             retried_failed = []
+            live_broker_positions_cache = None
+            if mode == "LIVE_BROKER":
+                try:
+                    live_broker_positions_cache = broker.get_positions(force=True) or []
+                except Exception:
+                    live_broker_positions_cache = []
 
             for idx, pos in error_targets:
                 # 1. If it is an OPEN position whose advance order (SL or Target) was cancelled or missing:
@@ -9239,12 +9290,91 @@ class StraddleManager:
                         retried_failed.append((pos.get("symbol", "Leg"), pos.get("error", "Exit failed")))
                     continue
 
-                # Otherwise it failed on Entry -> Retry Entry!
+                # Otherwise it failed on Entry -> Check if position already exists on LIVE broker first (prevents duplicate orders!)
                 is_hedge_pos = bool(
                     pos.get("is_associated_hedge")
                     or str(pos.get("id", "")).startswith("hedge_")
                     or pos.get("parent_leg_id")
                 )
+                if mode == "LIVE_BROKER" and live_broker_positions_cache:
+                    pos_opt = str(pos.get("hedge_parent_type") or pos.get("option_type") or "").upper()
+                    pos_side = str(pos.get("side") or ("BUY" if is_hedge_pos else "SELL")).upper()
+                    pos_sym = str(pos.get("symbol") or "").upper()
+                    pos_ikey = str(pos.get("instrument_key") or "")
+                    matched_bp = None
+                    for bp in live_broker_positions_cache:
+                        bp_qty = int(bp.get("net_qty") or bp.get("quantity") or 0)
+                        if bp_qty == 0:
+                            continue
+                        bp_side = "BUY" if bp_qty > 0 else "SELL"
+                        if bp_side != pos_side:
+                            continue
+                        bp_sym = str(bp.get("trading_symbol") or bp.get("symbol") or "")
+                        bp_ikey = str(bp.get("instrument_key") or bp.get("instrument_token") or "")
+                        bp_opt = "PE" if "PE" in bp_sym.upper() else ("CE" if "CE" in bp_sym.upper() else "")
+                        if pos_opt and bp_opt and bp_opt != pos_opt:
+                            continue
+                        if und.upper() not in bp_sym.upper() and not _is_same_instrument(pos_sym, pos_ikey, bp_sym, bp_ikey):
+                            continue
+                        # Ensure this broker position is not already tracked as OPEN in strat["positions"]
+                        already_tracked = any(
+                            p.get("status") == "OPEN" and _is_same_instrument(p.get("symbol"), p.get("instrument_key"), bp_sym, bp_ikey)
+                            for p in positions
+                        )
+                        if not already_tracked:
+                            matched_bp = bp
+                            break
+                    if matched_bp:
+                        bp_sym = str(matched_bp.get("trading_symbol") or matched_bp.get("symbol") or "")
+                        bp_ikey = str(matched_bp.get("instrument_key") or matched_bp.get("instrument_token") or "")
+                        bp_qty = abs(int(matched_bp.get("net_qty") or matched_bp.get("quantity") or 0))
+                        bp_avg = float(matched_bp.get("avg_price") or matched_bp.get("average_price") or matched_bp.get("sell_avg") or matched_bp.get("buy_avg") or matched_bp.get("ltp") or 0.0)
+                        bp_ltp = float(matched_bp.get("ltp") or matched_bp.get("last_price") or bp_avg)
+                        leg_cfg_m = next((l for l in legs_cfg if l.get("id") == pos.get("id")), None)
+                        if not leg_cfg_m and not is_hedge_pos:
+                            leg_cfg_m = next((l for l in legs_cfg if str(l.get("option_type", "")).upper() == pos_opt and str(l.get("side", "Sell")).upper() == pos_side), None)
+                        t_type = (leg_cfg_m or {}).get("target_type") or pos.get("target_type") or "None"
+                        t_val = float((leg_cfg_m or {}).get("target_value") or pos.get("target_value") or 0.0)
+                        s_type = (leg_cfg_m or {}).get("sl_type") or pos.get("sl_type") or "None"
+                        s_val = float((leg_cfg_m or {}).get("sl_value") or pos.get("sl_value") or 0.0)
+                        calc_t = 0.0
+                        if not is_hedge_pos and t_val > 0 and bp_avg > 0:
+                            calc_t = round_to_tick(bp_avg * (1.0 - t_val / 100.0) if pos_side == "SELL" else bp_avg * (1.0 + t_val / 100.0)) if "%" in str(t_type) else round_to_tick(bp_avg - t_val if pos_side == "SELL" else bp_avg + t_val)
+                        calc_s = 0.0
+                        if not is_hedge_pos and s_val > 0 and bp_avg > 0:
+                            calc_s = round_to_tick(bp_avg * (1.0 + s_val / 100.0) if pos_side == "SELL" else bp_avg * (1.0 - s_val / 100.0)) if "%" in str(s_type) else round_to_tick(bp_avg + s_val if pos_side == "SELL" else bp_avg - s_val)
+                        recovered_pos = dict(pos)
+                        recovered_pos.update({
+                            "status": "OPEN",
+                            "symbol": format_trading_symbol_display(bp_sym),
+                            "trading_symbol": bp_sym,
+                            "instrument_key": bp_ikey or pos_ikey,
+                            "quantity": bp_qty,
+                            "entry_qty": bp_qty,
+                            "avg_ent_price": bp_avg,
+                            "reference_price": bp_avg,
+                            "entry_time": now_ist_str(),
+                            "_entry_epoch_ts": time.time(),
+                            "ltp": bp_ltp,
+                            "target_type": "None" if is_hedge_pos else t_type,
+                            "target_value": 0.0 if is_hedge_pos else t_val,
+                            "target_price": 0.0 if is_hedge_pos else calc_t,
+                            "sl_type": "None" if is_hedge_pos else s_type,
+                            "sl_value": 0.0 if is_hedge_pos else s_val,
+                            "sl_price": 0.0 if is_hedge_pos else calc_s,
+                            "is_adopted": False,
+                            "repair_needed": False,
+                            "entry_reason": f"Initial Strategy Entry (Hedge {pos_opt})" if is_hedge_pos else "Initial Strategy Entry",
+                        })
+                        recovered_pos.pop("error", None)
+                        recovered_pos.pop("error_message", None)
+                        positions[idx] = recovered_pos
+                        retried_success.append(f"{recovered_pos.get('symbol')} (Recovered Open Broker Position)")
+                        self._log_event(
+                            f"[{strat.get('name')}] 🛡️ Recovered existing live broker position {bp_sym} ({bp_qty} Qty @ ₹{bp_avg:.2f}) instead of placing duplicate order.",
+                            level="SUCCESS"
+                        )
+                        continue
 
                 if is_hedge_pos:
                     # Guard against duplicate hedge entry when another thread/auto-heal already opened this hedge
@@ -16868,6 +16998,7 @@ class StraddleManager:
 
                         real_ent = bp_day_avg
                         real_oid = ""
+                        real_entry_time = ""
                         try:
                             try:
                                 ob = broker.get_order_book(force=True) or []
@@ -16882,25 +17013,53 @@ class StraddleManager:
                                     p_fill = float(o.get("average_price") or o.get("price") or 0.0)
                                     if p_fill > 0:
                                         real_ent = p_fill
+                                    m_hms = re.search(r"(\d{2}:\d{2}:\d{2})", str(o.get("order_timestamp") or ""))
+                                    if m_hms:
+                                        real_entry_time = m_hms.group(1)
                                     break
                         except Exception:
                             pass
 
-                        tgt_val = 25.0
-                        sl_val = 25.0
-                        for l in cand_strat.get("legs", []):
-                            if str(l.get("option_type", "")).upper() == opt_type:
-                                tgt_val = float(l.get("target_value") or 25.0)
-                                sl_val = float(l.get("sl_value") or 25.0)
-                                break
-
-                        calc_tgt = round_to_tick(real_ent * (1.0 - tgt_val / 100.0) if side == "SELL" else real_ent * (1.0 + tgt_val / 100.0))
-                        calc_sl = round_to_tick(real_ent * (1.0 + sl_val / 100.0) if side == "SELL" else real_ent * (1.0 - sl_val / 100.0))
-                        leg_mtm = round((ltp - real_ent) * abs(net_qty) if side == "BUY" else (real_ent - ltp) * abs(net_qty), 2)
-                        pnl_pct = round(((ltp - real_ent) / real_ent) * 100.0, 2) if side == "BUY" else round(((real_ent - ltp) / real_ent) * 100.0, 2)
-
                         is_hedge = (side == "BUY" and any(str(l.get("side", "")).upper() == "SELL" for l in cand_strat.get("legs", [])))
                         matching_short = next((l for l in cand_strat.get("legs", []) if str(l.get("option_type", "")).upper() == opt_type and str(l.get("side", "")).upper() == "SELL"), None)
+                        matching_leg = matching_short if is_hedge else next((l for l in cand_strat.get("legs", []) if str(l.get("option_type", "")).upper() == opt_type and str(l.get("side", "")).upper() == side), None)
+
+                        tgt_type = "None"
+                        tgt_val = 0.0
+                        sl_type = "None"
+                        sl_val = 0.0
+                        tgt_place = "Keep with self"
+                        sl_place = "Keep with self"
+                        tgt_re_type = "RE EXECUTE"
+                        tgt_re_cnt = 0
+                        sl_re_type = "RE EXECUTE"
+                        sl_re_cnt = 0
+                        tsl_p = 0.0
+                        tsl_t = 0.0
+                        leg_action = "Square off leg"
+                        if not is_hedge and matching_leg:
+                            tgt_type = str(matching_leg.get("target_type") or "TGT: %")
+                            tgt_val = float(matching_leg.get("target_value") or 0.0)
+                            sl_type = str(matching_leg.get("sl_type") or "SL: %")
+                            sl_val = float(matching_leg.get("sl_value") or 0.0)
+                            tgt_place = str(matching_leg.get("target_order_placement") or "Keep with self")
+                            sl_place = str(matching_leg.get("sl_order_placement") or "Keep with self")
+                            tgt_re_type = str(matching_leg.get("target_re_execute_type") or "RE EXECUTE")
+                            tgt_re_cnt = int(matching_leg.get("target_re_execute_count") or 0)
+                            sl_re_type = str(matching_leg.get("sl_re_execute_type") or "RE EXECUTE")
+                            sl_re_cnt = int(matching_leg.get("sl_re_execute_count") or 0)
+                            tsl_p = float(matching_leg.get("tsl_profit_pts") or 0.0)
+                            tsl_t = float(matching_leg.get("tsl_trail_pts") or 0.0)
+                            leg_action = str(matching_leg.get("action") or "Square off leg")
+
+                        calc_tgt = 0.0
+                        if not is_hedge and tgt_val > 0 and real_ent > 0:
+                            calc_tgt = round_to_tick(real_ent * (1.0 - tgt_val / 100.0) if side == "SELL" else real_ent * (1.0 + tgt_val / 100.0)) if "%" in tgt_type else round_to_tick(real_ent - tgt_val if side == "SELL" else real_ent + tgt_val)
+                        calc_sl = 0.0
+                        if not is_hedge and sl_val > 0 and real_ent > 0:
+                            calc_sl = round_to_tick(real_ent * (1.0 + sl_val / 100.0) if side == "SELL" else real_ent * (1.0 - sl_val / 100.0)) if "%" in sl_type else round_to_tick(real_ent + sl_val if side == "SELL" else real_ent - sl_val)
+                        leg_mtm = round((ltp - real_ent) * abs(net_qty) if side == "BUY" else (real_ent - ltp) * abs(net_qty), 2)
+                        pnl_pct = round(((ltp - real_ent) / real_ent) * 100.0, 2) if side == "BUY" else round(((real_ent - ltp) / real_ent) * 100.0, 2)
 
                         cand_counts = self.get_strategy_reexecution_counts(cand_strat)
                         closed_opt_legs = [
@@ -16925,11 +17084,22 @@ class StraddleManager:
                         else:
                             entry_r = f"Initial Strategy Entry (Hedge {opt_type})" if is_hedge else "Initial Strategy Entry"
 
+                        is_own_strategy_leg = bool(matching_leg) and (cand_strat.get("last_trade_date") == today_ist_str() or bool(cand_strat.get("enabled")))
+                        if is_re:
+                            gen_id = f"leg_re_{int(time.time()*1000)}"
+                        elif is_own_strategy_leg and not is_hedge and matching_leg.get("id"):
+                            existing_open_ids = {p.get("id") for p in cand_strat.get("positions", []) if p.get("status") == "OPEN"}
+                            gen_id = matching_leg["id"] if matching_leg["id"] not in existing_open_ids else f"leg_rec_{int(time.time()*1000)}"
+                        elif is_own_strategy_leg and is_hedge and matching_short and matching_short.get("id"):
+                            gen_id = f"hedge_{matching_short['id']}"
+                        else:
+                            gen_id = f"leg_adopted_{int(time.time()*1000)}"
+
                         reconciled_und = normalize_underlying_code(cand_strat.get("underlying") or disp_bp_sym)
                         fallback_lot = int(DEFAULT_LOT_SIZES.get(reconciled_und, 1))
                         eff_lot_size = int(bp.get("lot_size") or fallback_lot)
                         auto_pos = {
-                            "id": f"leg_re_{int(time.time()*1000)}" if is_re else f"leg_adopted_{int(time.time()*1000)}",
+                            "id": gen_id,
                             "status": "OPEN",
                             "side": side,
                             "product": bp.get("product", "NRML"),
@@ -16944,17 +17114,26 @@ class StraddleManager:
                             "entry_qty": abs(net_qty),
                             "avg_ent_price": real_ent,
                             "reference_price": real_ent,
-                            "entry_time": now_ist_str(),
+                            "entry_time": real_entry_time or now_ist_str(),
                             "_entry_epoch_ts": time.time(),
-                            "target_type": "None" if is_hedge else "TGT: %",
-                            "target_type_label": "-" if is_hedge else f"TGT: {tgt_val:.0f}%",
+                            "target_type": "None" if is_hedge else tgt_type,
+                            "target_type_label": "-" if is_hedge else (f"TGT: {tgt_val:.0f}%" if "%" in tgt_type else f"TGT: {tgt_val:.1f} pts"),
                             "target_value": 0.0 if is_hedge else tgt_val,
                             "target_price": 0.0 if is_hedge else calc_tgt,
-                            "sl_type": "None" if is_hedge else "SL: -%",
-                            "sl_type_label": "-" if is_hedge else f"SL: -{sl_val:.0f}%",
+                            "sl_type": "None" if is_hedge else sl_type,
+                            "sl_type_label": "-" if is_hedge else (f"SL: -{sl_val:.0f}%" if "%" in sl_type else f"SL: -{sl_val:.1f} pts"),
                             "sl_value": 0.0 if is_hedge else sl_val,
                             "sl_price": 0.0 if is_hedge else calc_sl,
-                            "original_sl_label": "-" if is_hedge else f"ORIGINAL SL: -{sl_val:.0f}%",
+                            "target_order_placement": "Keep with self" if is_hedge else tgt_place,
+                            "sl_order_placement": "Keep with self" if is_hedge else sl_place,
+                            "target_re_execute_type": "NONE" if is_hedge else tgt_re_type,
+                            "target_re_execute_count": 0 if is_hedge else tgt_re_cnt,
+                            "sl_re_execute_type": "NONE" if is_hedge else sl_re_type,
+                            "sl_re_execute_count": 0 if is_hedge else sl_re_cnt,
+                            "tsl_profit_pts": 0.0 if is_hedge else tsl_p,
+                            "tsl_trail_pts": 0.0 if is_hedge else tsl_t,
+                            "action": "Square off leg" if is_hedge else leg_action,
+                            "original_sl_label": "-" if is_hedge else (f"ORIGINAL SL: -{sl_val:.0f}%" if "%" in sl_type else ""),
                             "original_sl_price": 0.0 if is_hedge else calc_sl,
                             "ltp": ltp,
                             "mtm": leg_mtm,
@@ -16965,7 +17144,7 @@ class StraddleManager:
                             "re_execute_leg_type": opt_type if is_re else "",
                             "re_execute_trigger": re_trig if is_re else "",
                             "is_re_entry": is_re,
-                            "is_adopted": False if is_re else (not is_hedge),
+                            "is_adopted": False if (is_re or is_hedge or is_own_strategy_leg) else True,
                             "is_associated_hedge": is_hedge,
                             "parent_leg_id": matching_short.get("id") if (is_hedge and matching_short) else "",
                             "hedge_parent_type": opt_type if is_hedge else "",
@@ -17509,6 +17688,43 @@ class StraddleManager:
         if self._spot_thread is None or not self._spot_thread.is_alive():
             self._spot_thread = threading.Thread(target=self._spot_feed_loop, daemon=True)
             self._spot_thread.start()
+        if self._reconcile_thread is None or not self._reconcile_thread.is_alive():
+            self._reconcile_thread = threading.Thread(target=self._reconcile_loop, daemon=True, name="StraddleReconcileLoop")
+            self._reconcile_thread.start()
+
+    def _reconcile_loop(self):
+        """Dedicated background loop for broker position reconciliation, order book cache sync, and orphan hedge cleanup.
+        Runs completely independent of _runner_loop so slow broker REST calls NEVER delay 09:15:01 strategy starts or SL/Target checks."""
+        logger.info("Straddle Engine background reconciliation loop started.")
+        while not self._stop_event.is_set():
+            try:
+                now_ts = time.time()
+                mode = self._state.get("execution_mode", "LIVE_BROKER")
+                broker = get_broker_adapter(mode)
+                if mode == "LIVE_BROKER" and (now_ts - getattr(self, "_last_reconcile_ts", 0)) > 1.2:
+                    self._last_reconcile_ts = now_ts
+                    self._reconcile_broker_positions(broker)
+
+                if self._state.get("algo_running") and self._state.get("status") not in ("TERMINATED", "STOPPED"):
+                    if (now_ts - getattr(self, "_last_orphan_hedge_check_ts", 0)) > 2.0:
+                        self._last_orphan_hedge_check_ts = now_ts
+                        self._cleanup_orphan_hedges(broker)
+
+                if mode == "LIVE_BROKER" and (now_ts - getattr(self, "_last_ob_sync_ts", 0.0) >= 1.0):
+                    has_adv = any(
+                        (p.get("sl_broker_order_id") or p.get("target_broker_order_id"))
+                        for s in list(self._strategies)
+                        for p in s.get("positions", [])
+                        if p.get("status") == "OPEN"
+                    )
+                    if has_adv:
+                        self._last_ob_sync_ts = now_ts
+                        ob = broker.get_order_book()
+                        if isinstance(ob, list):
+                            self._ob_cache = {str(o.get("order_id")): o for o in ob if o.get("order_id")}
+            except Exception as e_rec:
+                logger.debug(f"Reconcile loop notice: {e_rec}")
+            time.sleep(0.5)
 
     def _spot_feed_loop(self):
         logger.info("Straddle Engine background spot ticker loop started (single-asset focused daemon).")
@@ -17614,18 +17830,7 @@ class StraddleManager:
     def _evaluate_cycle(self):
         mode = self._state.get("execution_mode", "LIVE_BROKER")
         broker = get_broker_adapter(mode)
-
-        # Reconcile any open & closed positions from Kotak Neo broker with active strategies (throttled to 1s)
         now_ts = time.time()
-        if mode == "LIVE_BROKER" and (now_ts - getattr(self, "_last_reconcile_ts", 0)) > 1.0:
-            self._last_reconcile_ts = now_ts
-            self._reconcile_broker_positions(broker)
-
-        # Periodic orphan hedge cleanup (every 2 seconds) - strictly only when algo is actively running
-        if self._state.get("algo_running") and self._state.get("status") not in ("TERMINATED", "STOPPED"):
-            if (now_ts - getattr(self, "_last_orphan_hedge_check_ts", 0)) > 2.0:
-                self._last_orphan_hedge_check_ts = now_ts
-                self._cleanup_orphan_hedges(broker)
 
         # Auto-Heal Partially Executed Strategies (e.g. 1+ open legs with remaining error legs)
         if mode == "LIVE_BROKER" and not self._stop_event.is_set():
@@ -17976,23 +18181,21 @@ class StraddleManager:
                                                 p_w["_last_adv_tgt_retry_ts"] = now_w
                                                 threading.Thread(target=self._place_advance_target_order, args=(broker, p_w, 0, True), daemon=True).start()
 
-                # Periodic Broker Order Book Sync (once every 1.0s) for non-blocking reconciliation of resting SL & Target orders
-                has_active_adv_orders = any(
-                    (p.get("sl_broker_order_id") or p.get("target_broker_order_id"))
-                    for p in strat_positions
-                    if p.get("status") == "OPEN"
-                )
-                now_ob_ts = time.time()
-                if has_active_adv_orders and (now_ob_ts - getattr(self, "_last_ob_sync_ts", 0.0) >= 1.0):
-                    self._last_ob_sync_ts = now_ob_ts
-                    try:
-                        if mode == "PAPER_TRADING" and hasattr(broker, "check_order_triggers"):
+                # Paper trading trigger check (in-memory, zero network latency). Live broker OB sync runs in _reconcile_loop.
+                if mode == "PAPER_TRADING" and hasattr(broker, "check_order_triggers"):
+                    has_active_adv_orders = any(
+                        (p.get("sl_broker_order_id") or p.get("target_broker_order_id"))
+                        for p in strat_positions
+                        if p.get("status") == "OPEN"
+                    )
+                    if has_active_adv_orders:
+                        try:
                             broker.check_order_triggers(live_q_map)
-                        ob = broker.get_order_book()
-                        if isinstance(ob, list):
-                            self._ob_cache = {str(o.get("order_id")): o for o in ob if o.get("order_id")}
-                    except Exception as e_ob:
-                        logger.debug(f"Error fetching order book for reconciliation: {e_ob}")
+                            ob = broker.get_order_book()
+                            if isinstance(ob, list):
+                                self._ob_cache = {str(o.get("order_id")): o for o in ob if o.get("order_id")}
+                        except Exception as e_ob:
+                            logger.debug(f"Error fetching paper order book: {e_ob}")
 
                 for pos in strat_positions:
                     ikey = pos.get("instrument_key", "")
