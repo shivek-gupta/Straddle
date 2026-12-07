@@ -10801,7 +10801,7 @@ class StraddleManager:
         else:
             bar = bars[hh_mm]
             # Do not overwrite exchange-verified historical bar close for past minutes
-            if bar.get("source") != "exchange":
+            if bar.get("source") not in ("upstox_exchange", "kotak_exchange", "exchange"):
                 bar["high"] = max(float(bar.get("high", ltp)), float(ltp))
                 bar["low"] = min(float(bar.get("low", ltp)), float(ltp))
                 bar["close"] = float(ltp)
@@ -10835,7 +10835,7 @@ class StraddleManager:
             }
         else:
             bar = bars[hh_mm]
-            if bar.get("source") != "exchange":
+            if bar.get("source") not in ("upstox_exchange", "kotak_exchange", "exchange"):
                 bar["high"] = max(float(bar.get("high", spot_price)), float(spot_price))
                 bar["low"] = min(float(bar.get("low", spot_price)), float(spot_price))
                 bar["close"] = float(spot_price)
@@ -10845,8 +10845,10 @@ class StraddleManager:
             for old_k in sorted(bars.keys())[:-240]:
                 bars.pop(old_k, None)
 
-    def _backfill_intraday_1m_candles(self, instrument_key: str, contract_meta: Optional[Dict[str, Any]] = None) -> int:
-        """Backfill authentic 1-minute OHLC bars for today from Kotak Neo / Upstox intraday API."""
+    def _backfill_intraday_1m_candles(self, instrument_key: str, contract_meta: Optional[Dict[str, Any]] = None, force: bool = False) -> int:
+        """Backfill authentic 1-minute OHLC bars for today.
+        Prefers Upstox Exchange 1-min tick-accurate OHLC (matches TradingView/AlgoTest/NSE charts)
+        and supplements with Kotak Neo 1-min historical bars for MCX or brand-new minutes."""
         norm_keys = self._resolve_candle_keys(instrument_key, contract_meta)
         if not norm_keys:
             return 0
@@ -10854,7 +10856,7 @@ class StraddleManager:
         if not hasattr(self, "_candle_backfill_ts"):
             self._candle_backfill_ts: Dict[str, float] = {}
         now_ts = time.time()
-        if (now_ts - self._candle_backfill_ts.get(primary_key, 0.0)) < 10.0:
+        if not force and (now_ts - self._candle_backfill_ts.get(primary_key, 0.0)) < 3.0:
             return 0
         self._candle_backfill_ts[primary_key] = now_ts
 
@@ -10863,7 +10865,42 @@ class StraddleManager:
         bars = self._minute_candles.setdefault(primary_key, {})
         added = 0
 
-        # 1. Try Kotak Neo historical_data(1min)
+        # 1. Primary Exchange-Accurate Source: Upstox public intraday 1-min API (NSE_FO / BSE_FO / NSE_INDEX / BSE_INDEX)
+        upstox_key = next((k for k in norm_keys if "|" in k and k.split("|")[0].upper() in ("NSE_FO", "BSE_FO", "NSE_INDEX", "BSE_INDEX")), None)
+        if not upstox_key and primary_key.isdigit():
+            upstox_key = f"NSE_FO|{primary_key}"
+        if upstox_key:
+            try:
+                import requests
+                url = f"https://api.upstox.com/v2/historical-candle/intraday/{upstox_key}/1minute"
+                r = requests.get(url, headers={"Accept": "application/json", "User-Agent": "Mozilla/5.0"}, timeout=3.5)
+                if r.status_code == 200:
+                    raw_c = (r.json().get("data") or {}).get("candles") or []
+                    for c in raw_c:
+                        if not isinstance(c, (list, tuple)) or len(c) < 5:
+                            continue
+                        m_hm = re.search(r"T(\d{2}:\d{2})", str(c[0]))
+                        if not m_hm:
+                            continue
+                        hm = m_hm.group(1)
+                        c_val = float(c[4] or 0.0)
+                        if c_val <= 0:
+                            continue
+                        bars[hm] = {
+                            "open": float(c[1] or c_val),
+                            "high": float(c[2] or c_val),
+                            "low": float(c[3] or c_val),
+                            "close": c_val,
+                            "ltp": c_val,
+                            "volume": int(c[5]) if len(c) > 5 and c[5] is not None else 0,
+                            "closed": hm < now_hm,
+                            "source": "upstox_exchange",
+                        }
+                        added += 1
+            except Exception as e_uh:
+                logger.debug(f"Upstox 1m candle backfill note for {upstox_key}: {e_uh}")
+
+        # 2. Secondary / MCX Source: Kotak Neo historical_data(1min) for any minutes not yet covered by Upstox
         try:
             mode = self._state.get("execution_mode", "LIVE_BROKER")
             broker = get_broker_adapter(mode)
@@ -10875,6 +10912,9 @@ class StraddleManager:
                     if not m_hm:
                         continue
                     hm = m_hm.group(1)
+                    # Do not overwrite settled Upstox exchange bars with Kotak snapshot bars
+                    if isinstance(bars.get(hm), dict) and bars[hm].get("source") == "upstox_exchange":
+                        continue
                     c_val = float(rb.get("close") or 0.0)
                     if c_val <= 0:
                         continue
@@ -10886,47 +10926,11 @@ class StraddleManager:
                         "ltp": c_val,
                         "volume": int(rb.get("volume") or 0),
                         "closed": hm < now_hm,
-                        "source": "exchange",
+                        "source": "kotak_exchange",
                     }
                     added += 1
         except Exception as e_kh:
             logger.debug(f"Kotak 1m candle backfill note for {primary_key}: {e_kh}")
-
-        # 2. Fallback to Upstox public intraday 1-min candle API if Kotak returned nothing
-        if added == 0:
-            upstox_key = next((k for k in norm_keys if "|" in k and k.split("|")[0].upper() in ("NSE_FO", "BSE_FO", "MCX_FO", "NSE_INDEX", "BSE_INDEX")), None)
-            if not upstox_key and primary_key.isdigit():
-                upstox_key = f"NSE_FO|{primary_key}"
-            if upstox_key:
-                try:
-                    import requests
-                    url = f"https://api.upstox.com/v2/historical-candle/intraday/{upstox_key}/1minute"
-                    r = requests.get(url, headers={"Accept": "application/json", "User-Agent": "Mozilla/5.0"}, timeout=3.0)
-                    if r.status_code == 200:
-                        raw_c = (r.json().get("data") or {}).get("candles") or []
-                        for c in raw_c:
-                            if not isinstance(c, (list, tuple)) or len(c) < 5:
-                                continue
-                            m_hm = re.search(r"T(\d{2}:\d{2})", str(c[0]))
-                            if not m_hm:
-                                continue
-                            hm = m_hm.group(1)
-                            c_val = float(c[4] or 0.0)
-                            if c_val <= 0:
-                                continue
-                            bars[hm] = {
-                                "open": float(c[1] or c_val),
-                                "high": float(c[2] or c_val),
-                                "low": float(c[3] or c_val),
-                                "close": c_val,
-                                "ltp": c_val,
-                                "volume": int(c[5]) if len(c) > 5 and c[5] is not None else 0,
-                                "closed": hm < now_hm,
-                                "source": "exchange",
-                            }
-                            added += 1
-                except Exception as e_uh:
-                    logger.debug(f"Upstox 1m candle backfill note for {upstox_key}: {e_uh}")
 
         return added
 
@@ -10937,6 +10941,7 @@ class StraddleManager:
         contract_meta: Optional[Dict[str, Any]] = None,
         require_closed: bool = False,
         allow_backfill: bool = True,
+        force_backfill: bool = False,
     ) -> Optional[Dict[str, Any]]:
         """Return full 1-minute OHLC bar for instrument_key at HH:MM (with normalized keys & historical backfill)."""
         if not hh_mm:
@@ -10955,10 +10960,10 @@ class StraddleManager:
             return None
 
         bar = _find_in_cache()
-        # Backfill from exchange if bar is missing OR if a past minute only has sparse live ticks
-        needs_exchange = (bar is None) or (hh_mm < now_hm and bar.get("source") != "exchange")
+        # Backfill from exchange if bar is missing OR not yet finalized from Upstox exchange feed
+        needs_exchange = force_backfill or (bar is None) or (hh_mm < now_hm and bar.get("source") not in ("upstox_exchange", "exchange"))
         if allow_backfill and needs_exchange and hh_mm <= now_hm:
-            self._backfill_intraday_1m_candles(norm_keys[0], contract_meta=contract_meta)
+            self._backfill_intraday_1m_candles(norm_keys[0], contract_meta=contract_meta, force=force_backfill)
             bar2 = _find_in_cache()
             if bar2 is not None:
                 bar = bar2
@@ -11201,6 +11206,10 @@ class StraddleManager:
         pos["benchmark_pending"] = False
         pos["interim_protection_active"] = False
         pos["benchmark_applied_at"] = now_ist_str()
+        is_settled_exch = bool(ohlc and ohlc.get("source") == "upstox_exchange")
+        pos["_candle_finalize_pending"] = not is_settled_exch
+        pos["_candle_finalize_attempts"] = 0
+        pos["_candle_locked_epoch"] = time.time()
 
         self._recalculate_pos_sl_target(strat, pos, broker, ref_price)
 
@@ -11236,6 +11245,61 @@ class StraddleManager:
         )
         self._save_strategies()
         self._save_state(force=True)
+
+    def _reconcile_finalized_candle_ref(self, strat: Dict[str, Any], pos: Dict[str, Any], broker: BaseBrokerAdapter):
+        """Re-verify newly locked 1m candle reference price against finalized exchange OHLC after settlement lag."""
+        try:
+            hh_mm = str(pos.get("reference_candle_time") or pos.get("benchmark_time") or "")[:5]
+            inst_k = pos.get("instrument_key") or (pos.get("contract") or {}).get("instrument_key") or pos.get("token") or ""
+            if not hh_mm or not inst_k:
+                pos["_candle_finalize_pending"] = False
+                return
+
+            attempts = int(pos.get("_candle_finalize_attempts") or 0) + 1
+            pos["_candle_finalize_attempts"] = attempts
+
+            # Fetch outside _ENGINE_LOCK
+            ohlc = self.get_minute_candle_ohlc(
+                inst_k, hh_mm, contract_meta=pos.get("contract"), require_closed=False, allow_backfill=True, force_backfill=True
+            )
+            if ohlc and ohlc.get("source") in ("upstox_exchange", "kotak_exchange", "exchange"):
+                c_field = str(pos.get("reference_candle_field") or "close").lower()
+                if c_field == "mid":
+                    final_p = round((float(ohlc["high"]) + float(ohlc["low"])) / 2.0, 2)
+                elif c_field == "hlc3":
+                    final_p = round((float(ohlc["high"]) + float(ohlc["low"]) + float(ohlc["close"])) / 3.0, 2)
+                else:
+                    final_p = float(ohlc.get(c_field) or ohlc.get("close") or 0.0)
+
+                if final_p > 0:
+                    with _ENGINE_LOCK:
+                        if pos.get("status") != "OPEN":
+                            pos["_candle_finalize_pending"] = False
+                            return
+                        prev_p = float(pos.get("reference_price") or 0.0)
+                        pos["reference_candle_ohlc"] = ohlc
+                        if hh_mm == str(pos.get("entry_time") or "")[:5]:
+                            pos["entry_candle_close"] = float(ohlc["close"])
+                        if abs(final_p - prev_p) >= 0.05:
+                            pos["reference_price"] = final_p
+                            self._recalculate_pos_sl_target(strat, pos, broker, final_p)
+                            self._log_event(
+                                f"🎯 [Candle Finalized] {hh_mm} 1m {c_field} reconciled to ₹{final_p:.2f} "
+                                f"({ohlc.get('source')}; interim was ₹{prev_p:.2f}) for {pos.get('symbol')}. "
+                                f"SL: ₹{pos.get('sl_price', 0):.2f}, Target: ₹{pos.get('target_price', 0):.2f}.",
+                                level="INFO",
+                            )
+                        self._save_strategies()
+                        self._save_state(force=True)
+
+                if ohlc.get("source") == "upstox_exchange" or attempts >= 2:
+                    pos["_candle_finalize_pending"] = False
+            elif attempts >= 2:
+                pos["_candle_finalize_pending"] = False
+        except Exception as e_rf:
+            logger.debug(f"Candle finalization notice: {e_rf}")
+            if int(pos.get("_candle_finalize_attempts") or 0) >= 2:
+                pos["_candle_finalize_pending"] = False
 
     def set_leg_reference_price(
         self,
@@ -11504,7 +11568,7 @@ class StraddleManager:
         # Backfill outside _ENGINE_LOCK so web requests never block the engine
         norm_keys = self._resolve_candle_keys(inst_k, contract_meta)
         if norm_keys:
-            self._backfill_intraday_1m_candles(norm_keys[0], contract_meta=contract_meta)
+            self._backfill_intraday_1m_candles(norm_keys[0], contract_meta=contract_meta, force=True)
 
         merged_bars: Dict[str, Dict[str, Any]] = {}
         for nk in norm_keys:
@@ -18020,6 +18084,17 @@ class StraddleManager:
                         ob = broker.get_order_book()
                         if isinstance(ob, list):
                             self._ob_cache = {str(o.get("order_id")): o for o in ob if o.get("order_id")}
+
+                # Post-close candle finalization: exchange 1m bars settle 5-16s after :00.
+                # Reconcile any newly locked candle reference against finalized Upstox/Kotak OHLC.
+                for s_f in list(self._strategies):
+                    for p_f in list(s_f.get("positions", [])):
+                        if p_f.get("status") == "OPEN" and p_f.get("_candle_finalize_pending"):
+                            locked_ep = float(p_f.get("_candle_locked_epoch") or 0.0)
+                            attempts = int(p_f.get("_candle_finalize_attempts") or 0)
+                            wait_req = 6.0 if attempts == 0 else 16.0
+                            if (now_ts - locked_ep) >= wait_req:
+                                self._reconcile_finalized_candle_ref(s_f, p_f, broker)
             except Exception as e_rec:
                 logger.debug(f"Reconcile loop notice: {e_rec}")
             time.sleep(0.5)

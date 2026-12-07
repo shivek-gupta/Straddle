@@ -5611,9 +5611,11 @@ function renderCandleRefTable() {
     tbody.innerHTML = bars.map(b => {
         const isSel = b.time === selT;
         const isEntry = b.time === entryMin;
-        const srcBadge = b.source === "exchange"
-            ? `<span style="color:#34d399; font-weight:700; font-size:10px;">EXCH</span>`
-            : `<span style="color:#f59e0b; font-weight:700; font-size:10px;">TICK</span>`;
+        const srcBadge = b.source === "upstox_exchange"
+            ? `<span style="color:#34d399; font-weight:700; font-size:10px;">UPSTOX</span>`
+            : (b.source === "kotak_exchange" || b.source === "exchange"
+                ? `<span style="color:#38bdf8; font-weight:700; font-size:10px;">KOTAK</span>`
+                : `<span style="color:#f59e0b; font-weight:700; font-size:10px;">TICK</span>`);
         const rowBg = isSel ? "background:rgba(56,189,248,0.18);" : (isEntry ? "background:rgba(16,185,129,0.08);" : "");
         return `
             <tr onclick="selectCandleRefRow('${b.time}')" style="cursor:pointer; border-bottom:1px solid rgba(148,163,184,0.1); text-align:right; ${rowBg}">
@@ -6811,9 +6813,10 @@ function renderStraddlePositions(positions, groupMtm, totalMtm) {
                 const ohlcInfo = pos.reference_candle_ohlc ? ` | 1m OHLC: O ₹${Number(pos.reference_candle_ohlc.open).toFixed(2)}, H ₹${Number(pos.reference_candle_ohlc.high).toFixed(2)}, L ₹${Number(pos.reference_candle_ohlc.low).toFixed(2)}, C ₹${Number(pos.reference_candle_ohlc.close).toFixed(2)} (${pos.reference_candle_ohlc.source === 'exchange' ? 'Exchange Verified' : 'Live Tick'})` : "";
                 const devPts = curAvgPrice > 0 ? (curRefPrice - curAvgPrice) : 0;
                 const devStr = curAvgPrice > 0 ? ` (${devPts >= 0 ? '+' : ''}${devPts.toFixed(2)} pts vs Fill ₹${curAvgPrice.toFixed(2)})` : "";
+                const finSuffix = pos._candle_finalize_pending ? ' ⏳' : '';
                 refPriceBadgeHtml = `
                         <div id="live_ref_badge_${idx}" style="margin-top:2px;">
-                            <span style="font-size:9.5px; color:#38bdf8; font-weight:800; background:rgba(56,189,248,0.15); border:1px solid rgba(56,189,248,0.35); border-radius:3px; padding:1px 4px; display:inline-block; cursor:pointer;" onclick="openCandleRefPickerModal('${stratId}', '${pos.id || ''}', ${idx}, 'SPECIFIC_TIME')" title="Target & SL calculated from ${modeTag} ₹${curRefPrice.toFixed(2)}${devStr}${ohlcInfo}. Click to inspect 1-min candles.">🎯 ${modeTag}: ₹${curRefPrice.toFixed(2)}</span>
+                            <span style="font-size:9.5px; color:#38bdf8; font-weight:800; background:rgba(56,189,248,0.15); border:1px solid rgba(56,189,248,0.35); border-radius:3px; padding:1px 4px; display:inline-block; cursor:pointer;" onclick="openCandleRefPickerModal('${stratId}', '${pos.id || ''}', ${idx}, 'SPECIFIC_TIME')" title="Target & SL calculated from ${modeTag} ₹${curRefPrice.toFixed(2)}${devStr}${ohlcInfo}. Click to inspect 1-min candles.">🎯 ${modeTag}: ₹${curRefPrice.toFixed(2)}${finSuffix}</span>
                         </div>
                     `;
             } else {
