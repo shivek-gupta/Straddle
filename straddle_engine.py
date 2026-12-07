@@ -10743,13 +10743,47 @@ class StraddleManager:
                 self._save_state()
             self._save_state()
 
+    def _resolve_candle_keys(self, instrument_key: str, contract_meta: Optional[Dict[str, Any]] = None) -> List[str]:
+        """Return all normalized lookup keys for an instrument so tick cache & historical backfill never mismatch."""
+        cands = []
+        raw_vals = [instrument_key]
+        if isinstance(contract_meta, dict):
+            raw_vals.extend([
+                contract_meta.get("instrument_key"),
+                contract_meta.get("token"),
+                contract_meta.get("trading_symbol"),
+            ])
+        for v in raw_vals:
+            s = str(v or "").strip()
+            if not s:
+                continue
+            if s not in cands:
+                cands.append(s)
+            if "|" in s:
+                tok = s.split("|")[-1].strip()
+                if tok and tok not in cands:
+                    cands.append(tok)
+                alt = s.replace("|", ":")
+                if alt not in cands:
+                    cands.append(alt)
+            elif ":" in s:
+                tok = s.split(":")[-1].strip()
+                if tok and tok not in cands:
+                    cands.append(tok)
+                alt = s.replace(":", "|")
+                if alt not in cands:
+                    cands.append(alt)
+        return cands
+
     def record_live_minute_tick(self, instrument_key: str, ltp: float):
         """Record live tick into 1-minute OHLC bar cache for instant zero-delay candle close lookup."""
         if not instrument_key or ltp <= 0:
             return
         now_t = now_ist()
         hh_mm = now_t.strftime("%H:%M")
-        bars = self._minute_candles.setdefault(instrument_key, {})
+        norm_keys = self._resolve_candle_keys(instrument_key)
+        primary_key = norm_keys[0] if norm_keys else instrument_key
+        bars = self._minute_candles.setdefault(primary_key, {})
         for prev_hm, prev_bar in list(bars.items()):
             if prev_hm < hh_mm and isinstance(prev_bar, dict):
                 prev_bar["closed"] = True
@@ -10762,17 +10796,189 @@ class StraddleManager:
                 "ltp": float(ltp),
                 "ts": time.time(),
                 "closed": False,
+                "source": "live_tick",
             }
         else:
             bar = bars[hh_mm]
-            bar["high"] = max(float(bar.get("high", ltp)), float(ltp))
-            bar["low"] = min(float(bar.get("low", ltp)), float(ltp))
-            bar["close"] = float(ltp)
-            bar["ltp"] = float(ltp)
-            bar["ts"] = time.time()
-        if len(bars) > 120:
-            for old_k in sorted(bars.keys())[:-120]:
+            # Do not overwrite exchange-verified historical bar close for past minutes
+            if bar.get("source") != "exchange":
+                bar["high"] = max(float(bar.get("high", ltp)), float(ltp))
+                bar["low"] = min(float(bar.get("low", ltp)), float(ltp))
+                bar["close"] = float(ltp)
+                bar["ltp"] = float(ltp)
+                bar["ts"] = time.time()
+        if len(bars) > 240:
+            for old_k in sorted(bars.keys())[:-240]:
                 bars.pop(old_k, None)
+
+    def record_live_spot_minute_tick(self, underlying: str, spot_price: float):
+        """Record live underlying spot tick into 1-minute OHLC bar cache."""
+        und = str(underlying or "NIFTY").upper().replace(" ", "")
+        if not und or spot_price <= 0:
+            return
+        now_t = now_ist()
+        hh_mm = now_t.strftime("%H:%M")
+        bars = self._spot_minute_candles.setdefault(und, {})
+        for prev_hm, prev_bar in list(bars.items()):
+            if prev_hm < hh_mm and isinstance(prev_bar, dict):
+                prev_bar["closed"] = True
+        if hh_mm not in bars:
+            bars[hh_mm] = {
+                "open": float(spot_price),
+                "high": float(spot_price),
+                "low": float(spot_price),
+                "close": float(spot_price),
+                "ltp": float(spot_price),
+                "ts": time.time(),
+                "closed": False,
+                "source": "live_tick",
+            }
+        else:
+            bar = bars[hh_mm]
+            if bar.get("source") != "exchange":
+                bar["high"] = max(float(bar.get("high", spot_price)), float(spot_price))
+                bar["low"] = min(float(bar.get("low", spot_price)), float(spot_price))
+                bar["close"] = float(spot_price)
+                bar["ltp"] = float(spot_price)
+                bar["ts"] = time.time()
+        if len(bars) > 240:
+            for old_k in sorted(bars.keys())[:-240]:
+                bars.pop(old_k, None)
+
+    def _backfill_intraday_1m_candles(self, instrument_key: str, contract_meta: Optional[Dict[str, Any]] = None) -> int:
+        """Backfill authentic 1-minute OHLC bars for today from Kotak Neo / Upstox intraday API."""
+        norm_keys = self._resolve_candle_keys(instrument_key, contract_meta)
+        if not norm_keys:
+            return 0
+        primary_key = norm_keys[0]
+        if not hasattr(self, "_candle_backfill_ts"):
+            self._candle_backfill_ts: Dict[str, float] = {}
+        now_ts = time.time()
+        if (now_ts - self._candle_backfill_ts.get(primary_key, 0.0)) < 10.0:
+            return 0
+        self._candle_backfill_ts[primary_key] = now_ts
+
+        today_s = today_ist_str()
+        now_hm = now_ist().strftime("%H:%M")
+        bars = self._minute_candles.setdefault(primary_key, {})
+        added = 0
+
+        # 1. Try Kotak Neo historical_data(1min)
+        try:
+            mode = self._state.get("execution_mode", "LIVE_BROKER")
+            broker = get_broker_adapter(mode)
+            if hasattr(broker, "get_historical_candles"):
+                raw_bars = broker.get_historical_candles(primary_key, interval="1min", from_date=today_s, to_date=today_s) or []
+                for rb in raw_bars:
+                    t_str = str(rb.get("time") or "")
+                    m_hm = re.search(r"(\d{2}:\d{2})", t_str)
+                    if not m_hm:
+                        continue
+                    hm = m_hm.group(1)
+                    c_val = float(rb.get("close") or 0.0)
+                    if c_val <= 0:
+                        continue
+                    bars[hm] = {
+                        "open": float(rb.get("open") or c_val),
+                        "high": float(rb.get("high") or c_val),
+                        "low": float(rb.get("low") or c_val),
+                        "close": c_val,
+                        "ltp": c_val,
+                        "volume": int(rb.get("volume") or 0),
+                        "closed": hm < now_hm,
+                        "source": "exchange",
+                    }
+                    added += 1
+        except Exception as e_kh:
+            logger.debug(f"Kotak 1m candle backfill note for {primary_key}: {e_kh}")
+
+        # 2. Fallback to Upstox public intraday 1-min candle API if Kotak returned nothing
+        if added == 0:
+            upstox_key = next((k for k in norm_keys if "|" in k and k.split("|")[0].upper() in ("NSE_FO", "BSE_FO", "MCX_FO", "NSE_INDEX", "BSE_INDEX")), None)
+            if not upstox_key and primary_key.isdigit():
+                upstox_key = f"NSE_FO|{primary_key}"
+            if upstox_key:
+                try:
+                    import requests
+                    url = f"https://api.upstox.com/v2/historical-candle/intraday/{upstox_key}/1minute"
+                    r = requests.get(url, headers={"Accept": "application/json", "User-Agent": "Mozilla/5.0"}, timeout=3.0)
+                    if r.status_code == 200:
+                        raw_c = (r.json().get("data") or {}).get("candles") or []
+                        for c in raw_c:
+                            if not isinstance(c, (list, tuple)) or len(c) < 5:
+                                continue
+                            m_hm = re.search(r"T(\d{2}:\d{2})", str(c[0]))
+                            if not m_hm:
+                                continue
+                            hm = m_hm.group(1)
+                            c_val = float(c[4] or 0.0)
+                            if c_val <= 0:
+                                continue
+                            bars[hm] = {
+                                "open": float(c[1] or c_val),
+                                "high": float(c[2] or c_val),
+                                "low": float(c[3] or c_val),
+                                "close": c_val,
+                                "ltp": c_val,
+                                "volume": int(c[5]) if len(c) > 5 and c[5] is not None else 0,
+                                "closed": hm < now_hm,
+                                "source": "exchange",
+                            }
+                            added += 1
+                except Exception as e_uh:
+                    logger.debug(f"Upstox 1m candle backfill note for {upstox_key}: {e_uh}")
+
+        return added
+
+    def get_minute_candle_ohlc(
+        self,
+        instrument_key: str,
+        hh_mm: str,
+        contract_meta: Optional[Dict[str, Any]] = None,
+        require_closed: bool = False,
+        allow_backfill: bool = True,
+    ) -> Optional[Dict[str, Any]]:
+        """Return full 1-minute OHLC bar for instrument_key at HH:MM (with normalized keys & historical backfill)."""
+        if not hh_mm:
+            return None
+        hh_mm = str(hh_mm).strip()[:5]
+        norm_keys = self._resolve_candle_keys(instrument_key, contract_meta)
+        if not norm_keys:
+            return None
+        now_hm = now_ist().strftime("%H:%M")
+
+        def _find_in_cache() -> Optional[Dict[str, Any]]:
+            for nk in norm_keys:
+                bars = self._minute_candles.get(nk)
+                if isinstance(bars, dict) and isinstance(bars.get(hh_mm), dict):
+                    return bars[hh_mm]
+            return None
+
+        bar = _find_in_cache()
+        # Backfill from exchange if bar is missing OR if a past minute only has sparse live ticks
+        needs_exchange = (bar is None) or (hh_mm < now_hm and bar.get("source") != "exchange")
+        if allow_backfill and needs_exchange and hh_mm <= now_hm:
+            self._backfill_intraday_1m_candles(norm_keys[0], contract_meta=contract_meta)
+            bar2 = _find_in_cache()
+            if bar2 is not None:
+                bar = bar2
+
+        if isinstance(bar, dict):
+            is_closed = bool(bar.get("closed")) or (now_hm > hh_mm)
+            if require_closed and not is_closed:
+                return None
+            c_val = float(bar.get("close") or bar.get("ltp") or 0.0)
+            if c_val > 0:
+                return {
+                    "open": float(bar.get("open") or c_val),
+                    "high": float(bar.get("high") or c_val),
+                    "low": float(bar.get("low") or c_val),
+                    "close": c_val,
+                    "volume": int(bar.get("volume") or 0),
+                    "closed": is_closed,
+                    "source": bar.get("source", "live_tick"),
+                }
+        return None
 
     def get_minute_candle_close(
         self,
@@ -10780,44 +10986,49 @@ class StraddleManager:
         hh_mm: str,
         contract_meta: Optional[Dict[str, Any]] = None,
         require_closed: bool = False,
+        allow_backfill: bool = True,
     ) -> Optional[float]:
-        """Return the 1-minute candle close for instrument_key at HH:MM from live tick cache."""
-        if not instrument_key or not hh_mm:
-            return None
-        bars = self._minute_candles.get(instrument_key, {})
-        bar = bars.get(hh_mm)
-        if isinstance(bar, dict):
-            now_hm = now_ist().strftime("%H:%M")
-            is_closed = bool(bar.get("closed")) or (now_hm > hh_mm)
-            if require_closed and not is_closed:
-                return None
-            val = float(bar.get("close") or bar.get("ltp") or 0.0)
-            if val > 0:
-                return val
-        return None
+        """Return the 1-minute candle close for instrument_key at HH:MM."""
+        ohlc = self.get_minute_candle_ohlc(
+            instrument_key, hh_mm, contract_meta=contract_meta, require_closed=require_closed, allow_backfill=allow_backfill
+        )
+        return float(ohlc["close"]) if ohlc and ohlc.get("close", 0) > 0 else None
 
     def get_minute_candle_open(
         self,
         instrument_key: str,
         hh_mm: str,
         contract_meta: Optional[Dict[str, Any]] = None,
+        allow_backfill: bool = True,
     ) -> Optional[float]:
-        """Return the 1-minute candle open for instrument_key at HH:MM from live tick cache."""
-        if not instrument_key or not hh_mm:
-            return None
-        bars = self._minute_candles.get(instrument_key, {})
-        bar = bars.get(hh_mm)
-        if isinstance(bar, dict):
-            val = float(bar.get("open") or bar.get("ltp") or 0.0)
-            if val > 0:
-                return val
-        return None
+        """Return the 1-minute candle open for instrument_key at HH:MM."""
+        ohlc = self.get_minute_candle_ohlc(
+            instrument_key, hh_mm, contract_meta=contract_meta, require_closed=False, allow_backfill=allow_backfill
+        )
+        return float(ohlc["open"]) if ohlc and ohlc.get("open", 0) > 0 else None
 
     def _get_underlying_minute_close(self, underlying: str, hh_mm: str) -> Optional[float]:
-        """Return the 1-minute candle close for an underlying index/commodity, falling back to current spot."""
-        und = str(underlying or "NIFTY").upper()
+        """Return the 1-minute candle close for an underlying index/commodity, backfilling from intraday API if needed."""
+        und = str(underlying or "NIFTY").upper().replace(" ", "")
+        hh_mm = str(hh_mm or "").strip()[:5]
         bars = self._spot_minute_candles.get(und, {})
-        bar = bars.get(hh_mm)
+        bar = bars.get(hh_mm) if hh_mm else None
+        if isinstance(bar, dict) and bar.get("source") == "exchange":
+            val = float(bar.get("close") or 0.0)
+            if val > 0:
+                return val
+
+        # Backfill underlying 1m candles from Upstox intraday API if missing or non-exchange
+        fk = UNDERLYING_KEYS.get(und)
+        if fk and hh_mm:
+            self._backfill_intraday_1m_candles(fk)
+            fk_bars = self._minute_candles.get(fk, {})
+            if isinstance(fk_bars.get(hh_mm), dict):
+                c_v = float(fk_bars[hh_mm].get("close") or 0.0)
+                if c_v > 0:
+                    self._spot_minute_candles.setdefault(und, {})[hh_mm] = dict(fk_bars[hh_mm])
+                    return c_v
+
         if isinstance(bar, dict):
             val = float(bar.get("close") or bar.get("ltp") or 0.0)
             if val > 0:
@@ -10960,9 +11171,10 @@ class StraddleManager:
         sym = pos.get("symbol", "")
         ent_p = float(pos.get("avg_ent_price", 0.0) or 0.0)
 
-        c_close = self.get_minute_candle_close(inst_k, hh_mm, contract_meta=pos.get("contract"), require_closed=False)
-        if c_close is not None and c_close > 0:
-            ref_price = c_close
+        ohlc = self.get_minute_candle_ohlc(inst_k, hh_mm, contract_meta=pos.get("contract"), require_closed=False)
+        if ohlc and float(ohlc.get("close") or 0.0) > 0:
+            ref_price = float(ohlc["close"])
+            pos["reference_candle_ohlc"] = ohlc
         else:
             ref_price = round(float(current_ltp or pos.get("avg_ent_price") or 100.0), 2)
 
@@ -10984,6 +11196,8 @@ class StraddleManager:
 
         pos["reference_price"] = ref_price
         pos["reference_candle_time"] = hh_mm
+        if hh_mm == str(pos.get("entry_time") or "")[:5]:
+            pos["entry_candle_close"] = ref_price
         pos["benchmark_pending"] = False
         pos["interim_protection_active"] = False
         pos["benchmark_applied_at"] = now_ist_str()
@@ -11031,6 +11245,7 @@ class StraddleManager:
         reference_mode: str = "AVERAGE_ENTRY",
         custom_price: Optional[float] = None,
         benchmark_time: Optional[str] = None,
+        candle_field: str = "close",
     ) -> Dict[str, Any]:
         """Dynamically change reference price basis for a live leg and recalculate Target/SL."""
         with _ENGINE_LOCK:
@@ -11067,53 +11282,70 @@ class StraddleManager:
             broker = get_broker_adapter(mode)
 
             ref_m = (reference_mode or "AVERAGE_ENTRY").upper()
+            c_field = str(candle_field or "close").lower().strip()
+            if c_field not in ("open", "high", "low", "close", "mid", "hlc3"):
+                c_field = "close"
+            inst_k = pos.get("instrument_key") or (pos.get("contract") or {}).get("instrument_key") or (pos.get("contract") or {}).get("token") or pos.get("token") or ""
+            ent_t = str(pos.get("entry_time") or "09:15:00")
+            ent_hh_mm = ent_t[:5]
+            now_hm = now_ist_str()[:5]
             msg_detail = ""
 
+            def _extract_ohlc_val(ohlc_bar: Dict[str, Any], fld: str) -> float:
+                if fld == "mid":
+                    return round((float(ohlc_bar["high"]) + float(ohlc_bar["low"])) / 2.0, 2)
+                if fld == "hlc3":
+                    return round((float(ohlc_bar["high"]) + float(ohlc_bar["low"]) + float(ohlc_bar["close"])) / 3.0, 2)
+                return float(ohlc_bar.get(fld) or ohlc_bar.get("close") or 0.0)
+
+            field_label = {"open": "Open", "high": "High", "low": "Low", "close": "Close", "mid": "Mid (H+L)/2", "hlc3": "Pivot (HLC/3)"}.get(c_field, "Close")
+
             if ref_m in ("PREV_CANDLE_CLOSE", "PREV_CANDLE", "T-1"):
-                ent_t = str(pos.get("entry_time") or "09:37:00")
-                ent_hh_mm = ent_t[:5]
                 try:
                     prev_dt = datetime.strptime(ent_hh_mm, "%H:%M") - timedelta(minutes=1)
                     prev_hh_mm = prev_dt.strftime("%H:%M")
                 except Exception:
                     prev_hh_mm = (now_ist() - timedelta(minutes=1)).strftime("%H:%M")
-                inst_k = pos.get("instrument_key") or (pos.get("contract") or {}).get("instrument_key") or (pos.get("contract") or {}).get("token") or pos.get("token") or ""
-                c_prev = self.get_minute_candle_close(inst_k, prev_hh_mm, contract_meta=pos.get("contract"), require_closed=False)
-                if c_prev is not None and c_prev > 0:
-                    ref_price = c_prev
-                else:
-                    ref_price = float(pos.get("avg_ent_price") or 0.0)
+                ohlc = self.get_minute_candle_ohlc(inst_k, prev_hh_mm, contract_meta=pos.get("contract"), require_closed=False)
+                if not ohlc or _extract_ohlc_val(ohlc, c_field) <= 0:
+                    return {"success": False, "error": f"1-min candle data unavailable for T-1 minute ({prev_hh_mm})."}
+                ref_price = _extract_ohlc_val(ohlc, c_field)
                 pos["reference_price"] = ref_price
                 pos["reference_price_mode"] = "PREV_CANDLE_CLOSE"
                 pos["reference_candle_time"] = prev_hh_mm
+                pos["reference_candle_field"] = c_field
+                pos["reference_candle_ohlc"] = ohlc
                 pos["benchmark_pending"] = False
                 pos["interim_protection_active"] = False
-                msg_detail = f"T-1 Candle Close ({prev_hh_mm} @ ₹{ref_price:.2f})"
+                msg_detail = f"T-1 Candle {field_label} ({prev_hh_mm} @ ₹{ref_price:.2f})"
 
-            elif ref_m in ("ENTRY_CANDLE_OPEN", "CANDLE_OPEN", "OPEN"):
-                ent_t = str(pos.get("entry_time") or "09:37:00")
-                ent_hh_mm = ent_t[:5]
-                inst_k = pos.get("instrument_key") or (pos.get("contract") or {}).get("instrument_key") or (pos.get("contract") or {}).get("token") or pos.get("token") or ""
-                c_open = self.get_minute_candle_open(inst_k, ent_hh_mm, contract_meta=pos.get("contract"))
-                if c_open is not None and c_open > 0:
-                    ref_price = c_open
-                else:
-                    ref_price = float(pos.get("avg_ent_price") or 0.0)
+            elif ref_m in ("ENTRY_CANDLE_OPEN", "CANDLE_OPEN", "OPEN", "ENTRY_CANDLE_HIGH", "ENTRY_CANDLE_LOW", "ENTRY_CANDLE_MID", "ENTRY_CANDLE_HLC3"):
+                sub_f = "open" if "OPEN" in ref_m else ("high" if "HIGH" in ref_m else ("low" if "LOW" in ref_m else ("mid" if "MID" in ref_m else ("hlc3" if "HLC3" in ref_m else c_field))))
+                ohlc = self.get_minute_candle_ohlc(inst_k, ent_hh_mm, contract_meta=pos.get("contract"), require_closed=False)
+                if not ohlc or _extract_ohlc_val(ohlc, sub_f) <= 0:
+                    return {"success": False, "error": f"1-min candle data unavailable for entry minute ({ent_hh_mm})."}
+                ref_price = _extract_ohlc_val(ohlc, sub_f)
+                sub_lbl = {"open": "Open", "high": "High", "low": "Low", "close": "Close", "mid": "Mid (H+L)/2", "hlc3": "Pivot (HLC/3)"}.get(sub_f, "Open")
                 pos["reference_price"] = ref_price
-                pos["reference_price_mode"] = "ENTRY_CANDLE_OPEN"
+                pos["reference_price_mode"] = ref_m if ref_m.startswith("ENTRY_CANDLE_") else "ENTRY_CANDLE_OPEN"
                 pos["reference_candle_time"] = ent_hh_mm
+                pos["reference_candle_field"] = sub_f
+                pos["reference_candle_ohlc"] = ohlc
+                if ohlc.get("closed") and ohlc.get("close", 0) > 0:
+                    pos["entry_candle_close"] = float(ohlc["close"])
                 pos["benchmark_pending"] = False
                 pos["interim_protection_active"] = False
-                msg_detail = f"Entry Candle Open ({ent_hh_mm} @ ₹{ref_price:.2f})"
+                msg_detail = f"Entry Candle {sub_lbl} ({ent_hh_mm} @ ₹{ref_price:.2f})"
 
             elif ref_m in ("UNDERLYING_CLOSE", "SPOT_CLOSE", "INDEX_CLOSE"):
-                ent_t = str(pos.get("entry_time") or "09:37:00")
-                ent_hh_mm = ent_t[:5]
                 spot_close = self._get_underlying_minute_close(strat.get("underlying") or "NIFTY", ent_hh_mm)
-                ref_price = spot_close if (spot_close and spot_close > 0) else float(pos.get("avg_ent_price") or 0.0)
+                if not spot_close or spot_close <= 0:
+                    return {"success": False, "error": f"Underlying spot candle unavailable for {ent_hh_mm}."}
+                ref_price = spot_close
                 pos["reference_price"] = ref_price
                 pos["reference_price_mode"] = "UNDERLYING_CLOSE"
                 pos["reference_candle_time"] = ent_hh_mm
+                pos["reference_candle_field"] = "close"
                 pos["benchmark_pending"] = False
                 pos["interim_protection_active"] = False
                 msg_detail = f"Underlying Spot Close ({ent_hh_mm} @ ₹{ref_price:.2f})"
@@ -11123,35 +11355,26 @@ class StraddleManager:
                 pos["reference_price"] = ref_price
                 pos["reference_price_mode"] = "ENTRY_PRICE"
                 pos["reference_candle_time"] = None
+                pos["reference_candle_field"] = None
                 pos["benchmark_pending"] = False
                 pos["interim_protection_active"] = False
                 msg_detail = f"Actual Traded Fill Price (₹{ref_price:.2f})"
 
             elif ref_m in ("ENTRY_CANDLE_CLOSE", "ENTRY_CANDLE"):
-                ent_t = str(pos.get("entry_time") or "09:37:00")
-                ent_hh_mm = ent_t[:5]
-                inst_k = pos.get("instrument_key") or (pos.get("contract") or {}).get("instrument_key") or (pos.get("contract") or {}).get("token") or pos.get("token") or ""
-                c_close = self.get_minute_candle_close(inst_k, ent_hh_mm, contract_meta=pos.get("contract"))
-                now_hm = now_ist_str()[:5]
-                if c_close is not None and c_close > 0:
-                    ref_price = c_close
+                ohlc = self.get_minute_candle_ohlc(inst_k, ent_hh_mm, contract_meta=pos.get("contract"), require_closed=False)
+                if now_hm > ent_hh_mm:
+                    if not ohlc or _extract_ohlc_val(ohlc, c_field) <= 0:
+                        return {"success": False, "error": f"1-min candle data unavailable for entry minute ({ent_hh_mm}). Try again in a moment or use Custom Price."}
+                    ref_price = _extract_ohlc_val(ohlc, c_field)
                     pos["reference_price"] = ref_price
-                    pos["entry_candle_close"] = c_close
+                    pos["entry_candle_close"] = float(ohlc["close"])
                     pos["reference_price_mode"] = "ENTRY_CANDLE_CLOSE"
                     pos["reference_candle_time"] = ent_hh_mm
+                    pos["reference_candle_field"] = c_field
+                    pos["reference_candle_ohlc"] = ohlc
                     pos["benchmark_pending"] = False
                     pos["interim_protection_active"] = False
-                    msg_detail = f"Entry Candle Close ({ent_hh_mm} @ ₹{ref_price:.2f})"
-                elif now_hm > ent_hh_mm:
-                    # Minute candle has already closed; use fill price or LTP as fallback
-                    ref_price = float(pos.get("avg_ent_price") or pos.get("ltp") or 0.0)
-                    pos["reference_price"] = ref_price
-                    pos["entry_candle_close"] = ref_price
-                    pos["reference_price_mode"] = "ENTRY_CANDLE_CLOSE"
-                    pos["reference_candle_time"] = ent_hh_mm
-                    pos["benchmark_pending"] = False
-                    pos["interim_protection_active"] = False
-                    msg_detail = f"Entry Candle Close ({ent_hh_mm} @ ₹{ref_price:.2f})"
+                    msg_detail = f"Entry Candle {field_label} ({ent_hh_mm} @ ₹{ref_price:.2f})"
                 else:
                     ref_price = float(pos.get("avg_ent_price") or 0.0)
                     pos["reference_price"] = ref_price
@@ -11165,36 +11388,31 @@ class StraddleManager:
             elif ref_m in ("SPECIFIC_TIME", "BENCHMARK", "SPECIFIC_CANDLE_TIME", "CANDLE_TIME"):
                 bm_t = str(benchmark_time or pos.get("benchmark_time") or "09:16:00").strip()
                 hh_mm = bm_t[:5]
-                now_hm = now_ist_str()[:5]
-                inst_k = pos.get("instrument_key") or (pos.get("contract") or {}).get("instrument_key") or (pos.get("contract") or {}).get("token") or pos.get("token") or ""
+                if not re.match(r"^\d{2}:\d{2}$", hh_mm):
+                    return {"success": False, "error": f"Invalid candle time '{bm_t}'. Expected HH:MM (e.g. 09:41)."}
 
-                # If the minute has already closed (now_hm > hh_mm):
                 if now_hm > hh_mm:
-                    c_close = self.get_minute_candle_close(inst_k, hh_mm, contract_meta=pos.get("contract"))
-                    if c_close is not None and c_close > 0:
-                        ref_price = c_close
-                        pos["reference_price"] = ref_price
-                        pos["reference_candle_close"] = ref_price
-                        pos["reference_price_mode"] = "SPECIFIC_TIME"
-                        pos["reference_candle_time"] = hh_mm
-                        pos["benchmark_time"] = bm_t
-                        pos["benchmark_pending"] = False
-                        pos["interim_protection_active"] = False
-                        msg_detail = f"1-Min Candle Close ({hh_mm} @ ₹{ref_price:.2f})"
-                    else:
-                        ref_price = float(pos.get("ltp") or pos.get("avg_ent_price") or 0.0)
-                        pos["reference_price"] = ref_price
-                        pos["reference_candle_close"] = ref_price
-                        pos["reference_price_mode"] = "SPECIFIC_TIME"
-                        pos["reference_candle_time"] = hh_mm
-                        pos["benchmark_time"] = bm_t
-                        pos["benchmark_pending"] = False
-                        pos["interim_protection_active"] = False
-                        msg_detail = f"1-Min Candle ({hh_mm}) @ ₹{ref_price:.2f}"
+                    ohlc = self.get_minute_candle_ohlc(inst_k, hh_mm, contract_meta=pos.get("contract"), require_closed=False)
+                    if not ohlc or _extract_ohlc_val(ohlc, c_field) <= 0:
+                        return {"success": False, "error": f"1-min candle data unavailable for {hh_mm}. Verify the market was open at {hh_mm} or use Custom Price."}
+                    ref_price = _extract_ohlc_val(ohlc, c_field)
+                    pos["reference_price"] = ref_price
+                    pos["reference_candle_close"] = float(ohlc["close"])
+                    if hh_mm == ent_hh_mm:
+                        pos["entry_candle_close"] = float(ohlc["close"])
+                    pos["reference_price_mode"] = "SPECIFIC_TIME"
+                    pos["reference_candle_time"] = hh_mm
+                    pos["reference_candle_field"] = c_field
+                    pos["reference_candle_ohlc"] = ohlc
+                    pos["benchmark_time"] = bm_t
+                    pos["benchmark_pending"] = False
+                    pos["interim_protection_active"] = False
+                    msg_detail = f"1-Min Candle {field_label} ({hh_mm} @ ₹{ref_price:.2f})"
                 else:
                     ref_price = float(pos.get("reference_price") or pos.get("avg_ent_price") or 0.0)
                     pos["reference_price_mode"] = "SPECIFIC_TIME"
                     pos["reference_candle_time"] = hh_mm
+                    pos["reference_candle_field"] = c_field
                     pos["benchmark_time"] = bm_t
                     pos["benchmark_pending"] = True
                     pos["interim_protection_active"] = True
@@ -11205,6 +11423,7 @@ class StraddleManager:
                 pos["reference_price"] = ref_price
                 pos["reference_price_mode"] = "CURRENT_LTP"
                 pos["reference_candle_time"] = None
+                pos["reference_candle_field"] = None
                 pos["benchmark_pending"] = False
                 pos["interim_protection_active"] = False
                 msg_detail = f"Current LTP (₹{ref_price:.2f})"
@@ -11216,6 +11435,7 @@ class StraddleManager:
                 pos["reference_price"] = ref_price
                 pos["reference_price_mode"] = "CUSTOM"
                 pos["reference_candle_time"] = None
+                pos["reference_candle_field"] = None
                 pos["benchmark_pending"] = False
                 pos["interim_protection_active"] = False
                 msg_detail = f"Custom Price (₹{ref_price:.2f})"
@@ -11238,12 +11458,90 @@ class StraddleManager:
                 "reference_price": pos.get("reference_price"),
                 "reference_price_mode": pos.get("reference_price_mode"),
                 "reference_candle_time": pos.get("reference_candle_time"),
+                "reference_candle_field": pos.get("reference_candle_field"),
+                "reference_candle_ohlc": pos.get("reference_candle_ohlc"),
                 "entry_candle_close": pos.get("entry_candle_close"),
                 "target_price": pos.get("target_price"),
                 "sl_price": pos.get("sl_price"),
                 "benchmark_pending": pos.get("benchmark_pending"),
                 "message": f"Reference price updated to {msg_detail}"
             }
+
+    def get_leg_candle_inspector(
+        self,
+        strategy_id: Optional[str] = None,
+        leg_id: Optional[str] = None,
+        leg_index: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Return today's 1-minute OHLC bars for a live leg so the Candle Inspector UI can display accurate candles."""
+        with _ENGINE_LOCK:
+            strat = self.get_strategy(strategy_id)
+            if not strat:
+                return {"success": False, "error": f"Strategy {strategy_id} not found"}
+            positions = strat.get("positions", [])
+            pos = None
+            if leg_index is not None and 0 <= int(leg_index) < len(positions):
+                cand = positions[int(leg_index)]
+                if not leg_id or cand.get("id") == leg_id or cand.get("status") == "OPEN":
+                    pos = cand
+            if not pos and leg_id:
+                pos = next((p for p in positions if p.get("id") == leg_id), None)
+            if not pos:
+                return {"success": False, "error": "Position not found"}
+
+            inst_k = pos.get("instrument_key") or (pos.get("contract") or {}).get("instrument_key") or pos.get("token") or ""
+            contract_meta = pos.get("contract")
+            sym = pos.get("symbol", "")
+            entry_time = str(pos.get("entry_time") or "")
+            avg_ent = float(pos.get("avg_ent_price") or 0.0)
+            side = str(pos.get("side") or "SELL").upper()
+            tgt_val = float(pos.get("target_value") or 0.0)
+            tgt_type = str(pos.get("target_type") or "%")
+            sl_val = float(pos.get("sl_value") or 0.0)
+            sl_type = str(pos.get("sl_type") or "%")
+            cur_ref = float(pos.get("reference_price") or avg_ent)
+
+        # Backfill outside _ENGINE_LOCK so web requests never block the engine
+        norm_keys = self._resolve_candle_keys(inst_k, contract_meta)
+        if norm_keys:
+            self._backfill_intraday_1m_candles(norm_keys[0], contract_meta=contract_meta)
+
+        merged_bars: Dict[str, Dict[str, Any]] = {}
+        for nk in norm_keys:
+            for hm, b in (self._minute_candles.get(nk) or {}).items():
+                if isinstance(b, dict) and float(b.get("close") or 0.0) > 0:
+                    existing = merged_bars.get(hm)
+                    if not existing or (b.get("source") == "exchange" and existing.get("source") != "exchange"):
+                        merged_bars[hm] = b
+
+        bars_list = []
+        for hm in sorted(merged_bars.keys(), reverse=True)[:60]:
+            b = merged_bars[hm]
+            bars_list.append({
+                "time": hm,
+                "open": round(float(b.get("open") or b.get("close") or 0.0), 2),
+                "high": round(float(b.get("high") or b.get("close") or 0.0), 2),
+                "low": round(float(b.get("low") or b.get("close") or 0.0), 2),
+                "close": round(float(b.get("close") or 0.0), 2),
+                "volume": int(b.get("volume") or 0),
+                "closed": bool(b.get("closed")),
+                "source": b.get("source", "live_tick"),
+            })
+
+        return {
+            "success": True,
+            "symbol": sym,
+            "instrument_key": inst_k,
+            "entry_time": entry_time,
+            "avg_ent_price": avg_ent,
+            "current_ref_price": cur_ref,
+            "side": side,
+            "target_value": tgt_val,
+            "target_type": tgt_type,
+            "sl_value": sl_val,
+            "sl_type": sl_type,
+            "bars": bars_list,
+        }
 
     def set_leg_order_placement(
         self,
@@ -17762,6 +18060,7 @@ class StraddleManager:
                                     with _SPOT_FETCH_LOCK:
                                         _SPOT_CACHE[und] = p
                                         _LAST_SPOT_FETCH_TS[und] = now_ts
+                                    self.record_live_spot_minute_tick(und, p)
                                     break
                 except Exception as ex_b:
                     logger.debug(f"Focused spot loop broker note: {ex_b}")
@@ -17777,6 +18076,7 @@ class StraddleManager:
                                 with _SPOT_FETCH_LOCK:
                                     _SPOT_CACHE[und] = p
                                     _LAST_SPOT_FETCH_TS[und] = now_ts
+                                self.record_live_spot_minute_tick(und, p)
 
                 # Sync active underlying spot into state
                 cur_und = active_und

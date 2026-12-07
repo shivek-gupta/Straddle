@@ -1278,7 +1278,7 @@ def api_straddle_set_leg_placement():
 
 @app.route("/api/straddle/set_leg_reference_price", methods=["POST"])
 def api_straddle_set_leg_reference_price():
-    """Dynamically set the reference price basis (Avg Entry, Current LTP, Custom, or Specific Time) for a live leg."""
+    """Dynamically set the reference price basis (Avg Entry, Current LTP, Custom, or Specific Time/OHLC) for a live leg."""
     try:
         data = request.get_json(silent=True) or {}
         sid = data.get("strategy_id")
@@ -1287,6 +1287,7 @@ def api_straddle_set_leg_reference_price():
         ref_mode = data.get("reference_mode", "AVERAGE_ENTRY")
         custom_pr = data.get("custom_price")
         bm_time = data.get("benchmark_time")
+        candle_field = data.get("candle_field", "close")
         mgr = get_straddle_manager()
         res = mgr.set_leg_reference_price(
             strategy_id=sid,
@@ -1294,11 +1295,32 @@ def api_straddle_set_leg_reference_price():
             leg_index=leg_idx,
             reference_mode=ref_mode,
             custom_price=custom_pr,
-            benchmark_time=bm_time
+            benchmark_time=bm_time,
+            candle_field=candle_field,
         )
         return jsonify(res)
     except Exception as e:
         logger.error(f"Error in api_straddle_set_leg_reference_price: {e}")
+        return jsonify({"success": False, "error": str(e)}), 500
+
+
+@app.route("/api/straddle/candle_inspector", methods=["POST", "GET"])
+def api_straddle_candle_inspector():
+    """Return 1-minute OHLC bars for a live leg so the Candle Reference Inspector UI can preview & select any candle."""
+    try:
+        data = request.get_json(silent=True) or {} if request.method == "POST" else request.args
+        sid = data.get("strategy_id")
+        leg_id = data.get("leg_id")
+        leg_idx = data.get("leg_index")
+        if leg_idx is not None and str(leg_idx).strip() != "":
+            leg_idx = int(leg_idx)
+        else:
+            leg_idx = None
+        mgr = get_straddle_manager()
+        res = mgr.get_leg_candle_inspector(strategy_id=sid, leg_id=leg_id, leg_index=leg_idx)
+        return jsonify(res)
+    except Exception as e:
+        logger.error(f"Error in api_straddle_candle_inspector: {e}")
         return jsonify({"success": False, "error": str(e)}), 500
 
 

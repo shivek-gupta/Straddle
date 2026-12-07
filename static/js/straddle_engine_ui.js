@@ -5423,26 +5423,24 @@ async function resendLegOrderToBroker(stratId, legId, legIndex, orderType, symbo
 }
 window.resendLegOrderToBroker = resendLegOrderToBroker;
 
+let _candleRefCtx = null;
+
 async function changeLegReferenceBasis(stratId, legId, legIndex, choice) {
     if (!choice) return;
     const sId = stratId || window._straddleState?.activeStrategy?.strategy_id;
-    let customPrice = null;
-    let bmTime = null;
+    const selEl = document.getElementById(`live_ref_select_${legIndex}`);
 
-    if (choice === "CUSTOM") {
-        const inputVal = prompt("Enter custom reference price to recalculate Target and Stoploss:");
-        if (!inputVal || isNaN(parseFloat(inputVal)) || parseFloat(inputVal) <= 0) {
-            showStraddleToast("Invalid reference price entered.", "warning", 3000);
-            return;
-        }
-        customPrice = parseFloat(inputVal);
-    } else if (choice === "SPECIFIC_TIME") {
-        const defaultT = (window._straddleState?.last_tick_time || "10:20:00").substring(0, 5);
-        const inputTime = prompt("Enter 1-minute candle time (HH:MM, e.g. 10:20 or 09:16) for Target/SL parity:", defaultT);
-        if (!inputTime) return;
-        bmTime = inputTime.trim();
+    if (choice === "SPECIFIC_TIME" || choice === "CUSTOM") {
+        if (selEl) selEl.selectedIndex = 0;
+        openCandleRefPickerModal(sId, legId, legIndex, choice);
+        return;
     }
 
+    await submitLegReferenceBasis(sId, legId, legIndex, choice, null, null, "close");
+}
+window.changeLegReferenceBasis = changeLegReferenceBasis;
+
+async function submitLegReferenceBasis(sId, legId, legIndex, choice, customPrice, bmTime, candleField = "close") {
     showStraddleToast(`Updating reference price basis...`, "info", 1500);
     try {
         const resp = await fetch("/api/straddle/set_leg_reference_price", {
@@ -5454,7 +5452,8 @@ async function changeLegReferenceBasis(stratId, legId, legIndex, choice) {
                 leg_index: legIndex,
                 reference_mode: choice,
                 custom_price: customPrice,
-                benchmark_time: bmTime
+                benchmark_time: bmTime,
+                candle_field: candleField || "close"
             })
         });
         const res = await resp.json();
@@ -5463,7 +5462,10 @@ async function changeLegReferenceBasis(stratId, legId, legIndex, choice) {
             const refBadge = document.getElementById(`live_ref_badge_${legIndex}`);
             if (refBadge && res.reference_price) {
                 const rp = Number(res.reference_price);
-                const modeT = res.reference_candle_time ? `${res.reference_candle_time} Close` : (res.reference_price_mode === "ENTRY_CANDLE_CLOSE" ? "Entry Close" : "Ref");
+                const fLbl = res.reference_candle_field ? res.reference_candle_field.toUpperCase() : "Close";
+                const modeT = res.reference_candle_time
+                    ? `${res.reference_candle_time} ${fLbl}`
+                    : (res.reference_price_mode === "ENTRY_CANDLE_CLOSE" ? "Entry Close" : (res.reference_price_mode === "CUSTOM" ? "Custom Ref" : "Ref"));
                 refBadge.innerHTML = `<span style="font-size:9.5px; color:#38bdf8; font-weight:800; background:rgba(56,189,248,0.15); border:1px solid rgba(56,189,248,0.35); border-radius:3px; padding:1px 4px; display:inline-block;">🎯 ${modeT}: ₹${rp.toFixed(2)}</span>`;
             }
             const tgtSub = document.getElementById(`live_tgt_sub_${legIndex}`);
@@ -5478,14 +5480,247 @@ async function changeLegReferenceBasis(stratId, legId, legIndex, choice) {
             }
             await fetchStraddleState();
             await loadStraddleOpenPositions();
+            return true;
         } else {
-            showStraddleToast(res.error || "Failed to update reference price", "error", 4000);
+            showStraddleToast(res.error || "Failed to update reference price", "error", 4500);
+            const selEl = document.getElementById(`live_ref_select_${legIndex}`);
+            if (selEl) selEl.selectedIndex = 0;
+            return false;
         }
     } catch (e) {
         showStraddleToast(`Error updating reference price: ${e.message}`, "error", 3000);
+        const selEl = document.getElementById(`live_ref_select_${legIndex}`);
+        if (selEl) selEl.selectedIndex = 0;
+        return false;
     }
 }
-window.changeLegReferenceBasis = changeLegReferenceBasis;
+
+async function openCandleRefPickerModal(stratId, legId, legIndex, initialMode = "SPECIFIC_TIME") {
+    const modal = document.getElementById("modalCandleRefPicker");
+    if (!modal) return;
+    _candleRefCtx = {
+        stratId,
+        legId,
+        legIndex,
+        bars: [],
+        meta: null,
+        selectedTime: "",
+        customMode: initialMode === "CUSTOM"
+    };
+    modal.style.display = "flex";
+    const loadingEl = document.getElementById("candleRefLoading");
+    const tableWrap = document.getElementById("candleRefTableWrap");
+    const timeInp = document.getElementById("candleRefTimeInput");
+    const customInp = document.getElementById("candleRefCustomInput");
+    const fieldSel = document.getElementById("candleRefFieldSelect");
+    const pillsEl = document.getElementById("candleRefQuickPills");
+
+    if (loadingEl) loadingEl.style.display = "block";
+    if (tableWrap) tableWrap.style.display = "none";
+    if (timeInp) timeInp.value = "";
+    if (customInp) customInp.value = "";
+    if (fieldSel) fieldSel.value = "close";
+    if (pillsEl) pillsEl.innerHTML = "";
+
+    try {
+        const resp = await fetch("/api/straddle/candle_inspector", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ strategy_id: stratId, leg_id: legId || null, leg_index: legIndex })
+        });
+        const res = await resp.json();
+        if (!res.success) {
+            if (loadingEl) loadingEl.textContent = res.error || "Unable to load 1-minute candles.";
+            return;
+        }
+        _candleRefCtx.bars = res.bars || [];
+        _candleRefCtx.meta = res;
+
+        const subEl = document.getElementById("candleRefModalSub");
+        if (subEl) {
+            subEl.textContent = `${res.symbol} • Entry: ${res.entry_time || "-"} @ ₹${Number(res.avg_ent_price || 0).toFixed(2)} • Current Ref: ₹${Number(res.current_ref_price || 0).toFixed(2)}`;
+        }
+
+        const entryMin = (res.entry_time || "").substring(0, 5);
+        if (initialMode === "CUSTOM") {
+            if (customInp) {
+                customInp.value = Number(res.current_ref_price || res.avg_ent_price || 0).toFixed(2);
+                setTimeout(() => customInp.focus(), 50);
+            }
+        } else if (entryMin) {
+            _candleRefCtx.selectedTime = entryMin;
+            if (timeInp) timeInp.value = entryMin;
+        } else if (_candleRefCtx.bars.length > 0) {
+            _candleRefCtx.selectedTime = _candleRefCtx.bars[0].time;
+            if (timeInp) timeInp.value = _candleRefCtx.bars[0].time;
+        }
+
+        // Quick-select preset pills
+        if (pillsEl) {
+            const presets = [];
+            if (entryMin) {
+                presets.push({ label: `Entry (${entryMin})`, time: entryMin });
+                const [eh, em] = entryMin.split(":").map(Number);
+                if (!isNaN(eh) && !isNaN(em)) {
+                    const tot = eh * 60 + em - 1;
+                    const ph = String(Math.floor(tot / 60)).padStart(2, "0");
+                    const pm = String(tot % 60).padStart(2, "0");
+                    presets.push({ label: `T-1 (${ph}:${pm})`, time: `${ph}:${pm}` });
+                }
+            }
+            for (const tFixed of ["09:15", "09:16", "09:20", "09:30"]) {
+                if (!presets.some(p => p.time === tFixed) && _candleRefCtx.bars.some(b => b.time === tFixed)) {
+                    presets.push({ label: tFixed, time: tFixed });
+                }
+            }
+            pillsEl.innerHTML = presets.map(p =>
+                `<button type="button" class="straddle-btn btn-outline" style="padding:2px 8px; font-size:10.5px; border-color:rgba(56,189,248,0.35); color:#38bdf8;" onclick="selectCandleRefRow('${p.time}')">${p.label}</button>`
+            ).join("");
+        }
+
+        renderCandleRefTable();
+        updateCandleRefPreview();
+    } catch (e) {
+        if (loadingEl) loadingEl.textContent = `Error loading candles: ${e.message}`;
+    }
+}
+window.openCandleRefPickerModal = openCandleRefPickerModal;
+
+function closeCandleRefPickerModal() {
+    const modal = document.getElementById("modalCandleRefPicker");
+    if (modal) modal.style.display = "none";
+    _candleRefCtx = null;
+}
+window.closeCandleRefPickerModal = closeCandleRefPickerModal;
+
+function renderCandleRefTable() {
+    const loadingEl = document.getElementById("candleRefLoading");
+    const tableWrap = document.getElementById("candleRefTableWrap");
+    const tbody = document.getElementById("candleRefTableBody");
+    if (!_candleRefCtx || !tbody) return;
+    if (loadingEl) loadingEl.style.display = "none";
+    if (tableWrap) tableWrap.style.display = "block";
+
+    const bars = _candleRefCtx.bars || [];
+    if (!bars.length) {
+        tbody.innerHTML = `<tr><td colspan="6" style="text-align:center; padding:18px; color:#94a3b8;">No cached 1-minute bars yet. Enter a time (HH:MM) above to fetch from exchange, or enter a Custom Price.</td></tr>`;
+        return;
+    }
+    const selT = _candleRefCtx.selectedTime;
+    const entryMin = (_candleRefCtx.meta?.entry_time || "").substring(0, 5);
+    tbody.innerHTML = bars.map(b => {
+        const isSel = b.time === selT;
+        const isEntry = b.time === entryMin;
+        const srcBadge = b.source === "exchange"
+            ? `<span style="color:#34d399; font-weight:700; font-size:10px;">EXCH</span>`
+            : `<span style="color:#f59e0b; font-weight:700; font-size:10px;">TICK</span>`;
+        const rowBg = isSel ? "background:rgba(56,189,248,0.18);" : (isEntry ? "background:rgba(16,185,129,0.08);" : "");
+        return `
+            <tr onclick="selectCandleRefRow('${b.time}')" style="cursor:pointer; border-bottom:1px solid rgba(148,163,184,0.1); text-align:right; ${rowBg}">
+                <td style="padding:6px 10px; text-align:left; font-weight:700; color:#f8fafc;">${b.time} ${isEntry ? '<span style="font-size:9px; color:#34d399;">(ENTRY)</span>' : ''}</td>
+                <td style="padding:6px 8px; color:#cbd5e1;">₹${Number(b.open).toFixed(2)}</td>
+                <td style="padding:6px 8px; color:#34d399;">₹${Number(b.high).toFixed(2)}</td>
+                <td style="padding:6px 8px; color:#f87171;">₹${Number(b.low).toFixed(2)}</td>
+                <td style="padding:6px 8px; font-weight:800; color:#38bdf8;">₹${Number(b.close).toFixed(2)}</td>
+                <td style="padding:6px 10px; text-align:center;">${srcBadge}</td>
+            </tr>
+        `;
+    }).join("");
+}
+
+function selectCandleRefRow(hhmm) {
+    if (!_candleRefCtx) return;
+    _candleRefCtx.selectedTime = hhmm;
+    _candleRefCtx.customMode = false;
+    const timeInp = document.getElementById("candleRefTimeInput");
+    const customInp = document.getElementById("candleRefCustomInput");
+    if (timeInp) timeInp.value = hhmm;
+    if (customInp) customInp.value = "";
+    renderCandleRefTable();
+    updateCandleRefPreview();
+}
+window.selectCandleRefRow = selectCandleRefRow;
+
+function onCandleRefManualInput() {
+    if (!_candleRefCtx) return;
+    const val = (document.getElementById("candleRefTimeInput")?.value || "").trim();
+    _candleRefCtx.selectedTime = val;
+    _candleRefCtx.customMode = false;
+    const customInp = document.getElementById("candleRefCustomInput");
+    if (customInp && val) customInp.value = "";
+    renderCandleRefTable();
+    updateCandleRefPreview();
+}
+window.onCandleRefManualInput = onCandleRefManualInput;
+
+function onCandleRefCustomInput() {
+    if (!_candleRefCtx) return;
+    const val = parseFloat(document.getElementById("candleRefCustomInput")?.value || "");
+    _candleRefCtx.customMode = (!isNaN(val) && val > 0);
+    updateCandleRefPreview();
+}
+window.onCandleRefCustomInput = onCandleRefCustomInput;
+
+function updateCandleRefPreview() {
+    const pEl = document.getElementById("candleRefPreviewPrice");
+    const tEl = document.getElementById("candleRefPreviewTgt");
+    const sEl = document.getElementById("candleRefPreviewSl");
+    if (!_candleRefCtx || !pEl || !tEl || !sEl) return;
+
+    let anchor = 0;
+    const customVal = parseFloat(document.getElementById("candleRefCustomInput")?.value || "");
+    if (_candleRefCtx.customMode && !isNaN(customVal) && customVal > 0) {
+        anchor = customVal;
+    } else {
+        const bar = (_candleRefCtx.bars || []).find(b => b.time === _candleRefCtx.selectedTime);
+        const fld = document.getElementById("candleRefFieldSelect")?.value || "close";
+        if (bar) {
+            if (fld === "mid") anchor = (bar.high + bar.low) / 2.0;
+            else if (fld === "hlc3") anchor = (bar.high + bar.low + bar.close) / 3.0;
+            else anchor = Number(bar[fld] || bar.close || 0);
+        }
+    }
+
+    if (anchor <= 0) {
+        pEl.textContent = _candleRefCtx.selectedTime ? `${_candleRefCtx.selectedTime} (Fetch on Apply)` : "-";
+        tEl.textContent = "-";
+        sEl.textContent = "-";
+        return;
+    }
+    const meta = _candleRefCtx.meta || {};
+    const side = (meta.side || "SELL").toUpperCase();
+    const tgtV = Number(meta.target_value || 0);
+    const tgtT = String(meta.target_type || "%");
+    const slV = Number(meta.sl_value || 0);
+    const slT = String(meta.sl_type || "%");
+
+    const calcTgt = tgtV > 0 ? (tgtT.includes("%") ? (side === "SELL" ? anchor * (1 - tgtV / 100) : anchor * (1 + tgtV / 100)) : (side === "SELL" ? anchor - tgtV : anchor + tgtV)) : 0;
+    const calcSl = slV > 0 ? (slT.includes("%") ? (side === "SELL" ? anchor * (1 + slV / 100) : anchor * (1 - slV / 100)) : (side === "SELL" ? anchor + slV : anchor - slV)) : 0;
+
+    pEl.textContent = `₹${anchor.toFixed(2)}`;
+    tEl.textContent = calcTgt > 0 ? `₹${Math.max(0.05, calcTgt).toFixed(2)}` : "-";
+    sEl.textContent = calcSl > 0 ? `₹${Math.max(0.05, calcSl).toFixed(2)}` : "-";
+}
+window.updateCandleRefPreview = updateCandleRefPreview;
+
+async function applyCandleRefPickerModal() {
+    if (!_candleRefCtx) return;
+    const customVal = parseFloat(document.getElementById("candleRefCustomInput")?.value || "");
+    const timeVal = (document.getElementById("candleRefTimeInput")?.value || "").trim();
+    const fld = document.getElementById("candleRefFieldSelect")?.value || "close";
+
+    let ok = false;
+    if (_candleRefCtx.customMode && !isNaN(customVal) && customVal > 0) {
+        ok = await submitLegReferenceBasis(_candleRefCtx.stratId, _candleRefCtx.legId, _candleRefCtx.legIndex, "CUSTOM", customVal, null, fld);
+    } else if (/^\d{2}:\d{2}$/.test(timeVal)) {
+        ok = await submitLegReferenceBasis(_candleRefCtx.stratId, _candleRefCtx.legId, _candleRefCtx.legIndex, "SPECIFIC_TIME", null, timeVal, fld);
+    } else {
+        showStraddleToast("Please select a candle row, enter a valid HH:MM time, or enter a Custom Price.", "warning", 3000);
+        return;
+    }
+    if (ok) closeCandleRefPickerModal();
+}
+window.applyCandleRefPickerModal = applyCandleRefPickerModal;
 
 async function detachRunningPosition(stratId, legId, legIndex) {
     if (!confirm("Detach this running position from the algo?\n\nNOTE: The open position will NOT be squared off on Kotak Neo broker. It will simply be removed from this algo's monitoring.")) {
@@ -6571,10 +6806,14 @@ function renderStraddlePositions(positions, groupMtm, totalMtm) {
                         </div>
                     `;
             } else if (curRefPrice > 0) {
-                let modeTag = (pos.benchmark_pending && !isOpen) ? "Fill Ref" : (pos.reference_candle_time ? `${pos.reference_candle_time} Close` : (pos.reference_price_mode === "ENTRY_CANDLE_CLOSE" ? "Entry Close" : (pos.reference_price_mode === "SPECIFIC_TIME" ? `${(pos.benchmark_time || '09:16').substring(0, 5)} Close` : (pos.reference_price_mode === "CURRENT_LTP" ? "LTP Ref" : (pos.reference_price_mode === "CUSTOM" ? "Custom Ref" : "Avg Fill")))));
+                const fldTag = pos.reference_candle_field ? pos.reference_candle_field.toUpperCase() : "Close";
+                let modeTag = (pos.benchmark_pending && !isOpen) ? "Fill Ref" : (pos.reference_candle_time ? `${pos.reference_candle_time} ${fldTag}` : (pos.reference_price_mode === "ENTRY_CANDLE_CLOSE" ? "Entry Close" : (pos.reference_price_mode === "SPECIFIC_TIME" ? `${(pos.benchmark_time || '09:16').substring(0, 5)} ${fldTag}` : (pos.reference_price_mode === "CURRENT_LTP" ? "LTP Ref" : (pos.reference_price_mode === "CUSTOM" ? "Custom Ref" : "Avg Fill")))));
+                const ohlcInfo = pos.reference_candle_ohlc ? ` | 1m OHLC: O ₹${Number(pos.reference_candle_ohlc.open).toFixed(2)}, H ₹${Number(pos.reference_candle_ohlc.high).toFixed(2)}, L ₹${Number(pos.reference_candle_ohlc.low).toFixed(2)}, C ₹${Number(pos.reference_candle_ohlc.close).toFixed(2)} (${pos.reference_candle_ohlc.source === 'exchange' ? 'Exchange Verified' : 'Live Tick'})` : "";
+                const devPts = curAvgPrice > 0 ? (curRefPrice - curAvgPrice) : 0;
+                const devStr = curAvgPrice > 0 ? ` (${devPts >= 0 ? '+' : ''}${devPts.toFixed(2)} pts vs Fill ₹${curAvgPrice.toFixed(2)})` : "";
                 refPriceBadgeHtml = `
                         <div id="live_ref_badge_${idx}" style="margin-top:2px;">
-                            <span style="font-size:9.5px; color:#38bdf8; font-weight:800; background:rgba(56,189,248,0.15); border:1px solid rgba(56,189,248,0.35); border-radius:3px; padding:1px 4px; display:inline-block;" title="Target and Stoploss calculated from ${modeTag} Price ₹${curRefPrice.toFixed(2)} (Entry fill was ₹${curAvgPrice.toFixed(2)})">🎯 ${modeTag}: ₹${curRefPrice.toFixed(2)}</span>
+                            <span style="font-size:9.5px; color:#38bdf8; font-weight:800; background:rgba(56,189,248,0.15); border:1px solid rgba(56,189,248,0.35); border-radius:3px; padding:1px 4px; display:inline-block; cursor:pointer;" onclick="openCandleRefPickerModal('${stratId}', '${pos.id || ''}', ${idx}, 'SPECIFIC_TIME')" title="Target & SL calculated from ${modeTag} ₹${curRefPrice.toFixed(2)}${devStr}${ohlcInfo}. Click to inspect 1-min candles.">🎯 ${modeTag}: ₹${curRefPrice.toFixed(2)}</span>
                         </div>
                     `;
             } else {
@@ -6583,22 +6822,25 @@ function renderStraddlePositions(positions, groupMtm, totalMtm) {
 
             let refBasisSelectHtml = "";
             if (isOpen) {
-                const curRefLabel = curRefPrice > 0 ? `₹${curRefPrice.toFixed(1)}` : 'Avg';
-                const entryMinStr = (pos.entry_time || '09:37:00').substring(0, 5);
-                const cCloseVal = pos.entry_candle_close || (pos.reference_price_mode === 'ENTRY_CANDLE_CLOSE' && pos.reference_price ? pos.reference_price : null) || pos.avg_ent_price || pos.reference_price;
+                const curRefLabel = curRefPrice > 0 ? `₹${curRefPrice.toFixed(2)}` : 'Avg';
+                const entryMinStr = (pos.entry_time || '09:15:00').substring(0, 5);
+                const cCloseVal = pos.entry_candle_close || ((pos.reference_price_mode === 'ENTRY_CANDLE_CLOSE' || (pos.reference_candle_time === entryMinStr && (!pos.reference_candle_field || pos.reference_candle_field === 'close'))) && pos.reference_price ? pos.reference_price : null);
                 const cCloseStr = (cCloseVal && Number(cCloseVal) > 0) ? ` - ₹${Number(cCloseVal).toFixed(2)}` : '';
                 refBasisSelectHtml = `
                         <div style="margin-top:3px;">
-                            <select id="live_ref_select_${idx}" class="straddle-select" style="padding:1px 2px; font-size:8.5px; height:18px; font-weight:700; color:#38bdf8; background:#0b1120; border-color:#0284c7; border-radius:3px; cursor:pointer;" onchange="changeLegReferenceBasis('${stratId}', '${pos.id || ''}', ${idx}, this.value)" title="Choose basis for Target & Stoploss: Entry Fill Price, Entry Candle Close, Specific Minute Candle (e.g. 10:20), Current LTP, or Custom Price">
+                            <select id="live_ref_select_${idx}" class="straddle-select" style="padding:1px 2px; font-size:8.5px; height:18px; font-weight:700; color:#38bdf8; background:#0b1120; border-color:#0284c7; border-radius:3px; cursor:pointer;" onchange="changeLegReferenceBasis('${stratId}', '${pos.id || ''}', ${idx}, this.value)" title="Choose basis for Target & Stoploss: Entry Fill Price, Entry Candle OHLC, T-1 Close, Candle Inspector, Current LTP, or Custom Price">
                                 <option value="" disabled selected>Ref: ${curRefLabel} ▾</option>
                                 <option value="AVERAGE_ENTRY">Avg Fill (₹${avgEntPrice})</option>
                                 <option value="ENTRY_CANDLE_CLOSE">Entry Candle Close (${entryMinStr}${cCloseStr})</option>
-                                <option value="PREV_CANDLE_CLOSE">Prior Minute (T-1) Close (0ms Parity)</option>
-                                <option value="ENTRY_CANDLE_OPEN">Entry Candle Open</option>
-                                <option value="SPECIFIC_TIME">Minute Candle Time (HH:MM)...</option>
+                                <option value="PREV_CANDLE_CLOSE">Prior Minute (T-1) Close</option>
+                                <option value="ENTRY_CANDLE_OPEN">Entry Candle Open (${entryMinStr})</option>
+                                <option value="ENTRY_CANDLE_HIGH">Entry Candle High (${entryMinStr})</option>
+                                <option value="ENTRY_CANDLE_LOW">Entry Candle Low (${entryMinStr})</option>
+                                <option value="ENTRY_CANDLE_MID">Entry Candle Mid (H+L)/2</option>
+                                <option value="SPECIFIC_TIME">🕯️ Candle Inspector / Pick Time...</option>
                                 <option value="UNDERLYING_CLOSE">Underlying Spot Close</option>
-                                <option value="CURRENT_LTP">Current LTP (₹${Number(pos.ltp || 0).toFixed(1)})</option>
-                                <option value="CUSTOM">Custom Price...</option>
+                                <option value="CURRENT_LTP">Current LTP (₹${Number(pos.ltp || 0).toFixed(2)})</option>
+                                <option value="CUSTOM">✏️ Custom Price...</option>
                             </select>
                         </div>
                     `;
