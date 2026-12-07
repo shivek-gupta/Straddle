@@ -1061,6 +1061,9 @@ class StraddleManager:
         self._worker_thread: Optional[threading.Thread] = None
         self._spot_thread: Optional[threading.Thread] = None
         self._reconcile_thread: Optional[threading.Thread] = None
+        self._last_strategy_exit_ts: float = 0.0
+        self._reconcile_lock = threading.RLock()
+        self._broker_exit_lock = threading.RLock()
 
         self._init_storage()
         self._load_deleted_strategies()
@@ -12481,6 +12484,33 @@ class StraddleManager:
         reason: str = "TARGET HIT",
         strat: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
+        with _ENGINE_LOCK:
+            if pos.get("status") not in ("OPEN", "EXIT_PENDING", "ERROR") or int(pos.get("quantity") or 0) <= 0:
+                return {"success": False, "error": "Position is not OPEN"}
+            if pos.get("_single_exit_running"):
+                logger.info(f"[Square-off Guard] Exit already in progress for {pos.get('symbol')} ({pos.get('id')}). Skipping duplicate exit.")
+                return {"success": False, "error": "Exit already in progress for this position"}
+            pos["_single_exit_running"] = True
+            pos["_exit_in_progress"] = True
+            self._last_strategy_exit_ts = time.time()
+
+        try:
+            with self._broker_exit_lock:
+                return self._square_off_single_position_impl(pos, broker, reason=reason, strat=strat)
+        finally:
+            with _ENGINE_LOCK:
+                pos["_single_exit_running"] = False
+                if pos.get("status") not in ("OPEN", "EXIT_PENDING"):
+                    pos["_exit_in_progress"] = False
+                self._last_strategy_exit_ts = time.time()
+
+    def _square_off_single_position_impl(
+        self,
+        pos: Dict[str, Any],
+        broker: BaseBrokerAdapter,
+        reason: str = "TARGET HIT",
+        strat: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
         if pos.get("status") not in ("OPEN", "EXIT_PENDING", "ERROR") or int(pos.get("quantity") or 0) <= 0:
             return {"success": False, "error": "Position is not OPEN"}
 
@@ -17184,12 +17214,14 @@ class StraddleManager:
             ):
                 return None
 
-            # Return existing if already present
+            # If strategy ALREADY exists in self._strategies, DO NOT return it here:
+            # _reconcile_broker_positions already evaluated all strategies in self._strategies
+            # and intentionally skipped it (e.g. TERMINATED, STOPPED, _exit_in_progress, or past end_time).
             for s in self._strategies:
                 if (sid_l and str(s.get("strategy_id", "")).strip().lower() == sid_l) or (
                     name_l and str(s.get("name", "")).strip().lower() == name_l
                 ):
-                    return s
+                    return None
 
             # Infer underlying (check longer names first, e.g. CRUDEOILM before CRUDEOIL)
             sym_u = str(bp_sym or "").upper()
@@ -17200,6 +17232,13 @@ class StraddleManager:
                     break
 
             mcx_set = {"CRUDEOIL", "CRUDEOILM", "NATURALGAS", "NATGASMINI", "GOLD", "GOLDM", "SILVER", "SILVERM", "COPPER"}
+            default_et = "23:29:50" if inferred_und in mcx_set else "15:29:50"
+            et_sec_rec = parse_time_to_seconds(default_et, 15 * 3600 + 29 * 60 + 50)
+            ist_rec = now_ist()
+            now_sec_rec = ist_rec.hour * 3600 + ist_rec.minute * 60 + ist_rec.second
+            if now_sec_rec >= (et_sec_rec - 2):
+                logger.info(f"[Orphan Recovery] Skipping reconstruction of '{matched_name or matched_sid}' for {bp_sym}: past end_time ({default_et}).")
+                return None
             new_sid = matched_sid or f"strat_{int(time.time() * 1000)}"
             new_name = matched_name or new_sid
             recovered = {
@@ -17252,6 +17291,8 @@ class StraddleManager:
         this ensures it is seamlessly linked to the strategy in TRADE_ACTIVE state with
         live MTM, quantity, entry price, and LTP.
         """
+        if not self._reconcile_lock.acquire(blocking=False):
+            return
         try:
             mode = self._state.get("execution_mode", "LIVE_BROKER")
             if mode != "LIVE_BROKER":
@@ -17303,7 +17344,7 @@ class StraddleManager:
 
                 for s in self._strategies:
                     for p in s.get("positions", []):
-                        if p.get("status") in ("OPEN", "LIVE OPEN") and not p.get("_exit_in_progress") and _is_same_instrument(p.get("symbol"), p.get("instrument_key"), bp_sym, bp_ikey):
+                        if p.get("status") in ("OPEN", "LIVE OPEN", "EXIT_PENDING") and _is_same_instrument(p.get("symbol"), p.get("instrument_key"), bp_sym, bp_ikey):
                             matched_strat = s
                             matched_leg_pos = p
                             break
@@ -17314,14 +17355,21 @@ class StraddleManager:
                     # RECOVERY & POSITION RECONCILIATION GUARD:
                     # An open position exists on Kotak Neo broker (e.g. NIFTY 25300 PUT -65),
                     # but is currently missing from strategy positions list.
-                    # ONLY adopt if the user has an EXPLICITLY ENABLED strategy for this underlying in active trading!
-                    # NEVER adopt broker positions into a stopped or disabled strategy!
+                    # ONLY adopt if the user has an EXPLICITLY ENABLED strategy for this underlying in active trading
+                    # AND we are NOT in/after end_time or in the middle of/just after a strategy exit!
+                    if self._state.get("status") == "TERMINATED":
+                        continue
+                    if (time.time() - float(getattr(self, "_last_strategy_exit_ts", 0.0))) < 8.0:
+                        continue
                     cand_strat = None
                     for s in self._strategies:
                         s_und = str(s.get("underlying") or "NIFTY").upper()
                         if s_und not in bp_sym.upper() and not bp_sym.upper().startswith(s_und):
                             continue
-                        if s.get("_manual_reset") or s.get("_entry_in_progress") or s.get("_retry_in_progress") or s.get("_re_entry_in_progress") or s.get("_exit_in_progress") or s.get("status") in ("STOPPED", "READY", "TERMINATED"):
+                        if s.get("_manual_reset") or s.get("_entry_in_progress") or s.get("_retry_in_progress") or s.get("_re_entry_in_progress") or s.get("_exit_in_progress") or s.get("status") in ("STOPPED", "READY", "TERMINATED", "SQUARED_OFF", "EXIT_FAILED"):
+                            continue
+                        chk_s = self.get_strategy_schedule_status(s)
+                        if chk_s.get("is_after_end") or chk_s.get("now_sec", 0) >= (chk_s.get("et_sec", 15 * 3600 + 29 * 60 + 50) - 2):
                             continue
                         has_open_in_s = any(p.get("status") == "OPEN" and int(p.get("quantity", 0) or 0) > 0 for p in s.get("positions", []))
                         if not s.get("enabled") and not (s.get("status") == "ENTRY_FAILED" and has_open_in_s):
@@ -17382,7 +17430,13 @@ class StraddleManager:
                         except Exception:
                             pass
 
-                        is_hedge = (side == "BUY" and any(str(l.get("side", "")).upper() == "SELL" for l in cand_strat.get("legs", [])))
+                        reg_entry = getattr(self, "_order_registry", {}).get(real_oid) if real_oid else None
+                        if isinstance(reg_entry, dict) and ("is_hedge" in reg_entry or "role" in reg_entry or "category" in reg_entry):
+                            reg_cat = str(reg_entry.get("category") or "").upper()
+                            reg_role = str(reg_entry.get("role") or "").upper()
+                            is_hedge = bool(reg_entry.get("is_hedge")) or reg_role == "HEDGE" or "HEDGE" in reg_cat
+                        else:
+                            is_hedge = (side == "BUY" and any(str(l.get("side", "")).upper() == "SELL" for l in cand_strat.get("legs", [])))
                         matching_short = next((l for l in cand_strat.get("legs", []) if str(l.get("option_type", "")).upper() == opt_type and str(l.get("side", "")).upper() == "SELL"), None)
                         matching_leg = matching_short if is_hedge else next((l for l in cand_strat.get("legs", []) if str(l.get("option_type", "")).upper() == opt_type and str(l.get("side", "")).upper() == side), None)
 
@@ -18037,6 +18091,8 @@ class StraddleManager:
                 self._save_state()
         except Exception as e:
             logger.warning(f"Error in _reconcile_broker_positions: {e}")
+        finally:
+            self._reconcile_lock.release()
 
     # ==========================================================
     # Background Tick-by-Tick Evaluation Runner
@@ -19276,19 +19332,25 @@ class StraddleManager:
             self._record_pnl_snapshot(ist_now_dt, spot_price)
 
             # FAIL-SAFE BROKER POSITION SWEEP AT END OF DAY (ZERO OVERNIGHT RISK):
-            # If current time is past 15:29:50 (market close window for Indian equity F&O),
-            # check broker open positions directly. If any open position exists with net_qty != 0,
-            # square it off immediately with MARKET order (Short Sell legs first, then Long hedges).
+            # Give strategy-level AUTO END TIME exits (15:29:50 / 23:54:50) a clean 5-second head start
+            # and never overlap with an active or just-completed strategy square-off.
             now_dt_sweep = now_ist()
             now_sec_sweep = now_dt_sweep.hour * 3600 + now_dt_sweep.minute * 60 + now_dt_sweep.second
             mode_sweep = self._state.get("execution_mode", "LIVE_BROKER")
-            is_nse_eod_time = (15 * 3600 + 29 * 60 + 50) <= now_sec_sweep <= (15 * 3600 + 32 * 60 + 0)
-            is_mcx_eod_time = (23 * 3600 + 54 * 60 + 50) <= now_sec_sweep <= (23 * 3600 + 57 * 60 + 0)
+            is_nse_eod_time = (15 * 3600 + 29 * 60 + 55) <= now_sec_sweep <= (15 * 3600 + 32 * 60 + 0)
+            is_mcx_eod_time = (23 * 3600 + 54 * 60 + 55) <= now_sec_sweep <= (23 * 3600 + 57 * 60 + 0)
+            any_strat_exiting = any(
+                s.get("_exit_in_progress") or any(p.get("_exit_in_progress") or p.get("_single_exit_running") for p in s.get("positions", []))
+                for s in self._strategies
+            )
+            recent_strat_exit = (time.time() - float(getattr(self, "_last_strategy_exit_ts", 0.0))) < 6.0
             if (
                 mode_sweep == "LIVE_BROKER"
                 and (is_nse_eod_time or is_mcx_eod_time)
                 and self.is_broker_connected()
                 and not getattr(self, "_eod_sweep_in_progress", False)
+                and not any_strat_exiting
+                and not recent_strat_exit
             ):
                 last_sweep_ts = getattr(self, "_last_eod_sweep_ts", 0.0)
                 # Run fail-safe sweep every 3 seconds during market close window in dedicated thread
@@ -19346,6 +19408,7 @@ class StraddleManager:
 
     def _run_bg_square_off(self, strat: Dict[str, Any], broker: BaseBrokerAdapter, reason: str = "AUTO SQUARE OFF", post_action: str = ""):
         """Execute strategy square-off in a dedicated background worker to guarantee zero lock contention and no UI freezing."""
+        self._last_strategy_exit_ts = time.time()
         try:
             self._square_off_strategy_positions(strat, broker, reason=reason)
             if post_action:
@@ -19361,6 +19424,7 @@ class StraddleManager:
         finally:
             with _ENGINE_LOCK:
                 strat["_exit_in_progress"] = False
+                self._last_strategy_exit_ts = time.time()
                 self._save_strategies()
 
     @staticmethod
@@ -19420,127 +19484,163 @@ class StraddleManager:
         if include_mcx:
             sweep_mcx = True
         try:
-            broker_sweep = get_broker_adapter("LIVE_BROKER")
-            raw_b_pos = broker_sweep.get_positions(force=True) or []
-            today_str = today_ist_str()
-            failures = getattr(self, "_eod_sweep_failures", None)
-            if failures is None:
-                failures = {}
-                self._eod_sweep_failures = failures
-
-            open_b_pos = []
-            now_epoch = time.time()
-            for bp in raw_b_pos:
-                if not self._is_eod_sweep_eligible(bp, sweep_nse=sweep_nse, sweep_mcx=sweep_mcx):
-                    continue
-                sym_chk = str(bp.get("trading_symbol") or bp.get("symbol") or "").strip()
-                fail_info = failures.get((today_str, sym_chk))
-                if fail_info:
-                    if fail_info.get("aborted"):
-                        continue
-                    if (now_epoch - float(fail_info.get("last_ts", 0.0))) < 10.0:
-                        continue
-                open_b_pos.append(bp)
-
-            if open_b_pos:
-                now_str = now_ist().strftime('%H:%M:%S')
-                first_und = self._infer_sweep_underlying(
-                    open_b_pos[0].get("trading_symbol") or open_b_pos[0].get("symbol") or ""
+            with self._broker_exit_lock:
+                # Double-check inside lock that no strategy square-off is active or just completed
+                any_strat_exiting = any(
+                    s.get("_exit_in_progress") or any(p.get("_exit_in_progress") or p.get("_single_exit_running") for p in s.get("positions", []))
+                    for s in list(self._strategies)
                 )
-                self._log_event(
-                    f"⚠️ [FAIL-SAFE END-TIME SWEEP] Detected {len(open_b_pos)} open derivative position(s) on Kotak Neo at {now_str}. Initiating emergency square-off to guarantee ZERO overnight risk!",
-                    level="WARNING",
-                    strategy_name="SYSTEM",
-                    strategy_id="SYSTEM",
-                    underlying=first_und,
-                    trigger="FAIL_SAFE_SWEEP",
-                )
+                if any_strat_exiting or (time.time() - float(getattr(self, "_last_strategy_exit_ts", 0.0))) < 6.0:
+                    return
 
-                any_order_sent = False
+                broker_sweep = get_broker_adapter("LIVE_BROKER")
+                raw_b_pos = broker_sweep.get_positions(force=True) or []
+                try:
+                    ob_sweep = broker_sweep.get_order_book(force=True) or []
+                except TypeError:
+                    ob_sweep = broker_sweep.get_order_book() or []
+                now_ist_dt = now_ist()
+                now_sec_sw = now_ist_dt.hour * 3600 + now_ist_dt.minute * 60 + now_ist_dt.second
 
-                def _exit_sweep_leg(bp: Dict[str, Any], tx_type: str, tag: str, role_label: str):
-                    nonlocal any_order_sent
-                    sym_b = str(bp.get("symbol") or bp.get("trading_symbol") or "").strip()
-                    tsym_b = str(bp.get("trading_symbol") or sym_b).strip()
-                    ikey_b = bp.get("instrument_key") or bp.get("instrument_token") or ""
-                    sq_qty = abs(int(bp.get("net_qty") or bp.get("quantity") or 0))
-                    prod_b = bp.get("product", "NRML")
-                    pos_und = self._infer_sweep_underlying(tsym_b)
+                today_str = today_ist_str()
+                failures = getattr(self, "_eod_sweep_failures", None)
+                if failures is None:
+                    failures = {}
+                    self._eod_sweep_failures = failures
 
+                open_b_pos = []
+                now_epoch = time.time()
+                for bp in raw_b_pos:
+                    if not self._is_eod_sweep_eligible(bp, sweep_nse=sweep_nse, sweep_mcx=sweep_mcx):
+                        continue
+                    sym_chk = str(bp.get("trading_symbol") or bp.get("symbol") or "").strip()
+                    ikey_chk = str(bp.get("instrument_key") or bp.get("instrument_token") or "").strip()
+                    net_q_chk = int(bp.get("net_qty") or bp.get("quantity") or 0)
+                    expected_exit_side = "BUY" if net_q_chk < 0 else "SELL"
+                    # Guard: if an exit order for this symbol/side was already placed in the last 8 seconds,
+                    # skip sweeping it so broker positions cache has time to reflect net_qty = 0!
+                    recent_ob_exit = False
+                    for o in ob_sweep:
+                        o_sym = str(o.get("trading_symbol") or o.get("symbol") or "")
+                        o_ikey = str(o.get("instrument_key") or o.get("instrument_token") or "")
+                        o_side = str(o.get("transaction_type") or "").upper()
+                        o_st = str(o.get("status") or "").upper()
+                        if o_side == expected_exit_side and ("COMP" in o_st or "TRAD" in o_st or "OPEN" in o_st or "PEND" in o_st):
+                            if _is_same_instrument(sym_chk, ikey_chk, o_sym, o_ikey):
+                                m_hms = re.search(r"(\d{2}:\d{2}:\d{2})", str(o.get("order_timestamp") or ""))
+                                if m_hms:
+                                    o_sec = parse_time_to_seconds(m_hms.group(1), -1)
+                                    if o_sec >= 0 and 0 <= (now_sec_sw - o_sec) <= 8:
+                                        recent_ob_exit = True
+                                        break
+                    if recent_ob_exit:
+                        logger.info(f"[FAIL-SAFE SWEEP] Skipping {sym_chk}: exit order ({expected_exit_side}) already placed in last 8s.")
+                        continue
+
+                    fail_info = failures.get((today_str, sym_chk))
+                    if fail_info:
+                        if fail_info.get("aborted"):
+                            continue
+                        if (now_epoch - float(fail_info.get("last_ts", 0.0))) < 10.0:
+                            continue
+                    open_b_pos.append(bp)
+
+                if open_b_pos:
+                    now_str = now_ist().strftime('%H:%M:%S')
+                    first_und = self._infer_sweep_underlying(
+                        open_b_pos[0].get("trading_symbol") or open_b_pos[0].get("symbol") or ""
+                    )
                     self._log_event(
-                        f"🛡️ [FAIL-SAFE SWEEP] Exiting residual {role_label} leg '{sym_b}' (Qty: {sq_qty}) with MARKET order...",
+                        f"⚠️ [FAIL-SAFE END-TIME SWEEP] Detected {len(open_b_pos)} open derivative position(s) on Kotak Neo at {now_str}. Initiating emergency square-off to guarantee ZERO overnight risk!",
+                        level="WARNING",
                         strategy_name="SYSTEM",
                         strategy_id="SYSTEM",
-                        underlying=pos_und,
-                        role="HEDGE" if tx_type == "SELL" else "MAIN",
-                        side=tx_type,
+                        underlying=first_und,
                         trigger="FAIL_SAFE_SWEEP",
                     )
-                    try:
-                        res = broker_sweep.place_order(
-                            symbol=tsym_b,
-                            instrument_key=ikey_b,
-                            transaction_type=tx_type,
-                            quantity=sq_qty,
-                            product=prod_b,
-                            order_type="MARKET",
-                            price=0.0,
-                            tag=tag,
+
+                    any_order_sent = False
+
+                    def _exit_sweep_leg(bp: Dict[str, Any], tx_type: str, tag: str, role_label: str):
+                        nonlocal any_order_sent
+                        sym_b = str(bp.get("symbol") or bp.get("trading_symbol") or "").strip()
+                        tsym_b = str(bp.get("trading_symbol") or sym_b).strip()
+                        ikey_b = bp.get("instrument_key") or bp.get("instrument_token") or ""
+                        sq_qty = abs(int(bp.get("net_qty") or bp.get("quantity") or 0))
+                        prod_b = bp.get("product", "NRML")
+                        pos_und = self._infer_sweep_underlying(tsym_b)
+
+                        self._log_event(
+                            f"🛡️ [FAIL-SAFE SWEEP] Exiting residual {role_label} leg '{sym_b}' (Qty: {sq_qty}) with MARKET order...",
+                            strategy_name="SYSTEM",
+                            strategy_id="SYSTEM",
+                            underlying=pos_und,
+                            role="HEDGE" if tx_type == "SELL" else "MAIN",
+                            side=tx_type,
+                            trigger="FAIL_SAFE_SWEEP",
                         )
-                        if isinstance(res, dict) and res.get("success"):
-                            any_order_sent = True
-                            failures.pop((today_str, tsym_b), None)
-                        else:
-                            err_msg = str((res or {}).get("error") or (res or {}).get("message") or "Order rejected by broker")
+                        try:
+                            res = broker_sweep.place_order(
+                                symbol=tsym_b,
+                                instrument_key=ikey_b,
+                                transaction_type=tx_type,
+                                quantity=sq_qty,
+                                product=prod_b,
+                                order_type="MARKET",
+                                price=0.0,
+                                tag=tag,
+                            )
+                            if isinstance(res, dict) and res.get("success"):
+                                any_order_sent = True
+                                failures.pop((today_str, tsym_b), None)
+                            else:
+                                err_msg = str((res or {}).get("error") or (res or {}).get("message") or "Order rejected by broker")
+                                f_entry = failures.setdefault((today_str, tsym_b), {"count": 0, "last_ts": 0.0, "aborted": False})
+                                f_entry["count"] += 1
+                                f_entry["last_ts"] = time.time()
+                                err_u = err_msg.upper()
+                                permanent_err = any(k in err_u for k in (
+                                    "MARKET CLOSED", "MARKET IS CLOSED", "EXCHANGE IS CLOSED", "EXCHANGE CLOSED",
+                                    "NOT TRADING", "DISCONNECTED", "DOES NOT CURRENTLY SUPPORT", "INVALID",
+                                    "INSUFFICIENT", "RMS",
+                                ))
+                                if permanent_err or f_entry["count"] >= 3:
+                                    f_entry["aborted"] = True
+                                    self._log_event(
+                                        f"🛑 [FAIL-SAFE SWEEP ABORTED] Could not square off '{sym_b}' (Qty: {sq_qty}): {err_msg}. Halting further retries to prevent log spam.",
+                                        level="ERROR",
+                                        strategy_name="SYSTEM",
+                                        strategy_id="SYSTEM",
+                                        underlying=pos_und,
+                                        trigger="FAIL_SAFE_SWEEP",
+                                    )
+                                else:
+                                    self._log_event(
+                                        f"❌ [FAIL-SAFE SWEEP ERROR] Failed squaring off '{sym_b}' (attempt {f_entry['count']}/3): {err_msg}",
+                                        level="ERROR",
+                                        strategy_name="SYSTEM",
+                                        strategy_id="SYSTEM",
+                                        underlying=pos_und,
+                                        trigger="FAIL_SAFE_SWEEP",
+                                    )
+                        except Exception as e_sq:
+                            logger.error(f"[FAIL-SAFE SWEEP ERROR] Failed squaring off {role_label} position {sym_b}: {e_sq}")
                             f_entry = failures.setdefault((today_str, tsym_b), {"count": 0, "last_ts": 0.0, "aborted": False})
                             f_entry["count"] += 1
                             f_entry["last_ts"] = time.time()
-                            err_u = err_msg.upper()
-                            permanent_err = any(k in err_u for k in (
-                                "MARKET CLOSED", "MARKET IS CLOSED", "EXCHANGE IS CLOSED", "EXCHANGE CLOSED",
-                                "NOT TRADING", "DISCONNECTED", "DOES NOT CURRENTLY SUPPORT", "INVALID",
-                                "INSUFFICIENT", "RMS",
-                            ))
-                            if permanent_err or f_entry["count"] >= 3:
+                            if f_entry["count"] >= 3:
                                 f_entry["aborted"] = True
-                                self._log_event(
-                                    f"🛑 [FAIL-SAFE SWEEP ABORTED] Could not square off '{sym_b}' (Qty: {sq_qty}): {err_msg}. Halting further retries to prevent log spam.",
-                                    level="ERROR",
-                                    strategy_name="SYSTEM",
-                                    strategy_id="SYSTEM",
-                                    underlying=pos_und,
-                                    trigger="FAIL_SAFE_SWEEP",
-                                )
-                            else:
-                                self._log_event(
-                                    f"❌ [FAIL-SAFE SWEEP ERROR] Failed squaring off '{sym_b}' (attempt {f_entry['count']}/3): {err_msg}",
-                                    level="ERROR",
-                                    strategy_name="SYSTEM",
-                                    strategy_id="SYSTEM",
-                                    underlying=pos_und,
-                                    trigger="FAIL_SAFE_SWEEP",
-                                )
-                    except Exception as e_sq:
-                        logger.error(f"[FAIL-SAFE SWEEP ERROR] Failed squaring off {role_label} position {sym_b}: {e_sq}")
-                        f_entry = failures.setdefault((today_str, tsym_b), {"count": 0, "last_ts": 0.0, "aborted": False})
-                        f_entry["count"] += 1
-                        f_entry["last_ts"] = time.time()
-                        if f_entry["count"] >= 3:
-                            f_entry["aborted"] = True
 
-                short_sells = [bp for bp in open_b_pos if int(bp.get("net_qty") or bp.get("quantity") or 0) < 0]
-                for bp in short_sells:
-                    _exit_sweep_leg(bp, "BUY", "eod_sweep_sell", "short")
+                    short_sells = [bp for bp in open_b_pos if int(bp.get("net_qty") or bp.get("quantity") or 0) < 0]
+                    for bp in short_sells:
+                        _exit_sweep_leg(bp, "BUY", "eod_sweep_sell", "short")
 
-                if short_sells:
-                    time.sleep(1.5)
+                    if short_sells:
+                        time.sleep(1.5)
 
-                long_buys = [bp for bp in open_b_pos if int(bp.get("net_qty") or bp.get("quantity") or 0) > 0]
-                for bp in long_buys:
-                    _exit_sweep_leg(bp, "SELL", "eod_sweep_hedge", "hedge")
-
-                if any_order_sent:
-                    self._reconcile_broker_positions(broker_sweep)
+                    long_buys = [bp for bp in open_b_pos if int(bp.get("net_qty") or bp.get("quantity") or 0) > 0]
+                    for bp in long_buys:
+                        _exit_sweep_leg(bp, "SELL", "eod_sweep_hedge", "hedge")
         except Exception as e_sweep:
             logger.error(f"[FAIL-SAFE SWEEP EXCEPTION] Error in end-of-day broker sweep: {e_sweep}")
         finally:
