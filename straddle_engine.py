@@ -1342,10 +1342,17 @@ class StraddleManager:
                 # Keep last 100 per strategy
                 strat["shadow_benchmark"] = strat["shadow_benchmark"][-100:]
 
-            # Append to platform benchmark history
+            # Append to platform benchmark history (deduplicate by broker_order_id + action)
+            b_oid_new = str(benchmark_entry.get("broker_order_id") or "").strip()
             with _BENCHMARK_LOCK:
                 if not hasattr(self, "_shadow_benchmarks"):
                     self._shadow_benchmarks = []
+                if b_oid_new and any(
+                    str(b.get("broker_order_id") or "").strip() == b_oid_new
+                    and str(b.get("date_ist") or "") == benchmark_entry["date_ist"]
+                    for b in self._shadow_benchmarks[-200:]
+                ):
+                    return benchmark_entry
                 self._shadow_benchmarks.append(benchmark_entry)
                 self._shadow_benchmarks = self._shadow_benchmarks[-1000:]
             self._save_shadow_benchmarks()
@@ -1420,6 +1427,13 @@ class StraddleManager:
         avg_lat = round(sum(latencies) / len(latencies), 1) if latencies else 0.0
         fastest_lat = min(latencies) if latencies else 0.0
         slowest_lat = max(latencies) if latencies else 0.0
+        active_fill_latencies = [
+            round(float(b.get("broker_latency_ms", 0.0)) + float(b.get("exchange_fill_ms", 0.0)), 1)
+            for b in history
+            if float(b.get("broker_latency_ms", 0.0)) > 0
+            and not str(b.get("action") or "").upper().startswith("OCO_")
+        ]
+        avg_fill_lat = round(sum(active_fill_latencies) / len(active_fill_latencies), 1) if active_fill_latencies else avg_lat
         tot_slip_pts = round(sum(slippages_pts), 2)
         tot_slip_inr = round(sum(slippages_inr), 2)
         gross_slip_pts = round(sum(abs(x) for x in slippages_pts), 2)
@@ -1440,6 +1454,7 @@ class StraddleManager:
             "filled_orders": len(filled),
             "rejected_orders": len(rejected),
             "avg_latency_ms": avg_lat,
+            "avg_fill_latency_ms": avg_fill_lat,
             "fastest_latency_ms": fastest_lat,
             "slowest_latency_ms": slowest_lat,
             "total_slippage_pts": tot_slip_pts,
@@ -11322,7 +11337,7 @@ class StraddleManager:
                         pos["reference_candle_ohlc"] = ohlc
                         if hh_mm == str(pos.get("entry_time") or "")[:5]:
                             pos["entry_candle_close"] = float(ohlc["close"])
-                        if abs(final_p - prev_p) >= 0.05:
+                        if abs(final_p - prev_p) >= max(0.15, prev_p * 0.0025):
                             pos["reference_price"] = final_p
                             self._recalculate_pos_sl_target(strat, pos, broker, final_p)
                             self._log_event(
@@ -12531,6 +12546,15 @@ class StraddleManager:
                 return {"success": False, "error": "Exit already in progress for this position"}
             pos["_single_exit_running"] = True
             pos["_exit_in_progress"] = True
+            is_h_pos = bool(
+                pos.get("is_associated_hedge")
+                or "hedge" in str(pos.get("id", "")).lower()
+                or bool(pos.get("hedge_parent_type"))
+                or bool(pos.get("parent_leg_id"))
+            )
+            r_up = str(reason or "").upper()
+            if not is_h_pos and ("TARGET" in r_up or "TGT" in r_up or "STOPLOSS" in r_up or "SL" in r_up):
+                pos["_re_entry_evaluating"] = True
             self._last_strategy_exit_ts = time.time()
 
         try:
@@ -12541,6 +12565,9 @@ class StraddleManager:
                 pos["_single_exit_running"] = False
                 if pos.get("status") not in ("OPEN", "EXIT_PENDING"):
                     pos["_exit_in_progress"] = False
+                else:
+                    # Exit did not complete; clear evaluating flag so position isn't stuck
+                    pos["_re_entry_evaluating"] = False
                 self._last_strategy_exit_ts = time.time()
 
     def _square_off_single_position_impl(
@@ -12661,6 +12688,7 @@ class StraddleManager:
 
                         self._log_event(f"Position {sym_to_match} is already closed on broker (net quantity 0). Reason: {real_reason}. P&L: ₹{pnl:.2f}", level="INFO")
                         pos["status"] = "COMPLETE"
+                        pos["_exit_epoch_ts"] = time.time()
                         pos["avg_exit_price"] = exit_p
                         pos["exit_qty"] = qty_val
                         if matched_exit_oid:
@@ -12674,6 +12702,47 @@ class StraddleManager:
                         pos["benchmark_pending"] = False
                         pos["interim_protection_active"] = False
                         pos["_exit_in_progress"] = False
+
+                        # Record passive OCO / Broker Exit in Execution Benchmark (prevents missing OCO orders)
+                        try:
+                            bmk_strat = strat
+                            if bmk_strat is None and pos.get("strategy_id"):
+                                bmk_strat = self._find_strategy_internal(pos.get("strategy_id"))
+                            bmk_action = f"OCO_{oco_trigger}" if oco_trigger in ("TARGET", "STOPLOSS") else "EXIT"
+                            ref_bmk_p = float(
+                                pos.get("target_price") if oco_trigger == "TARGET"
+                                else (pos.get("sl_price") if oco_trigger == "STOPLOSS" else exit_p)
+                            ) or exit_p
+                            bmk_res = {
+                                "success": True,
+                                "order_id": str(matched_exit_oid or ""),
+                                "price": exit_p,
+                                "paper_price": ref_bmk_p,
+                                "broker_sent_time": pos.get("exit_time") or now_ist_ms_str(),
+                                "exchange_filled_time": pos.get("exit_time") or now_ist_ms_str(),
+                                "ack_ms": 0.0,
+                                "broker_send_ms": 0.0,
+                                "exchange_fill_ms": 0.0,
+                                "is_passive_oco": True,
+                            }
+                            threading.Thread(
+                                target=self._record_shadow_benchmark,
+                                kwargs={
+                                    "strat": bmk_strat,
+                                    "pos": pos,
+                                    "symbol": sym_to_match,
+                                    "side": exit_side,
+                                    "quantity": qty_val,
+                                    "dispatch_perf_t": t_exit_dispatch,
+                                    "dispatch_time_str": exit_dispatch_ist,
+                                    "broker_order_res": bmk_res,
+                                    "action_type": bmk_action,
+                                },
+                                daemon=True,
+                            ).start()
+                        except Exception:
+                            pass
+
                         return {"success": True, "order_id": matched_exit_oid, "filled": True, "price": pos["avg_exit_price"], "pos": pos}
                     else:
                         # Cap exit quantity to broker actual open net quantity if smaller,
@@ -13301,19 +13370,43 @@ class StraddleManager:
                 chk_w = self.get_strategy_schedule_status(strat)
                 is_hard_terminated_w = (
                     self._stop_event.is_set()
-                    or self._state.get("status") == "TERMINATED"
-                    or strat.get("status") in ("TERMINATED", "SQUARED_OFF")
+                    or not self._state.get("algo_running")
+                    or self._state.get("status") in ("TERMINATED", "STOPPED")
+                    or strat.get("status") in ("TERMINATED", "SQUARED_OFF", "STOPPED")
                     or strat.get("_terminated_by_user", False)
                 )
                 if is_hard_terminated_w or chk_w.get("is_after_end", False):
-                    self._log_event(f"[{strat.get('name')}] Re-entry worker aborted: Strategy terminated or after end time.", level="INFO")
+                    self._log_event(f"[{strat.get('name')}] Re-entry worker aborted: Strategy terminated, stopped, or after end time.", level="INFO")
                     mode = self._state.get("execution_mode", "LIVE_BROKER")
                     broker = get_broker_adapter(mode)
                     self._auto_square_off_associated_hedge(strat, pos, broker, reason="Strategy Terminated / End Time reached")
                     return
 
+                adv = {}
+                if isinstance(strat.get("advanced"), dict):
+                    adv.update(strat["advanced"])
+                if isinstance(strat.get("advanced_settings"), dict):
+                    adv.update(strat["advanced_settings"])
+
+                re_method = str(adv.get("re_execute_method", "Immediate")).strip()
+                ref_mode = str(adv.get("reference_price_mode", "ENTRY_PRICE")).strip()
+                bm_scope = str(adv.get("benchmark_scope", "INITIAL_ONLY")).strip().upper()
+                re_filter = str(adv.get("re_execute_trigger_filter", "BOTH")).strip().upper()
+                extra_delay = max(0, int(adv.get("re_execute_order_delay_sec", 0) or 0))
+
                 mode = self._state.get("execution_mode", "LIVE_BROKER")
                 broker = get_broker_adapter(mode)
+
+                # Re-execution trigger filter check BEFORE waiting for order fill or logging placement
+                clean_trig = str(trigger or "STOPLOSS").upper()
+                if re_filter == "STOPLOSS_ONLY" and ("TARGET" in clean_trig or "TGT" in clean_trig):
+                    self._log_event(f"[{strat.get('name')}] Re-Execution skipped for {pos.get('symbol')}: Trigger filter is set to Stoploss Only.", level="INFO")
+                    self._auto_square_off_associated_hedge(strat, pos, broker, reason="Re-entry skipped (Trigger filter: Stoploss Only)")
+                    return
+                if re_filter == "TARGET_ONLY" and ("SL" in clean_trig or "STOPLOSS" in clean_trig):
+                    self._log_event(f"[{strat.get('name')}] Re-Execution skipped for {pos.get('symbol')}: Trigger filter is set to Target Only.", level="INFO")
+                    self._auto_square_off_associated_hedge(strat, pos, broker, reason="Re-entry skipped (Trigger filter: Target Only)")
+                    return
 
                 if mode == "LIVE_BROKER" and not self.is_broker_connected():
                     self._log_event(
@@ -13328,7 +13421,7 @@ class StraddleManager:
                 if mode == "LIVE_BROKER" and target_exit_order_id and not str(target_exit_order_id).startswith("PAPER_") and not str(target_exit_order_id).startswith("ORD_"):
                     if pos.get("_broker_exit_verified"):
                         self._log_event(
-                            f"[Re-Entry #{new_count}] Previous exit order {target_exit_order_id} ({pos.get('symbol')}) verified FILLED on broker. Zero-latency re-entry proceeding."
+                            f"[Re-Entry #{new_count}] Previous exit order {target_exit_order_id} ({pos.get('symbol')}) verified FILLED on broker. Re-entry proceeding."
                         )
                     else:
                         fill_res = broker.wait_for_order_fill(target_exit_order_id, timeout_sec=12.0, poll_interval_sec=0.05)
@@ -13342,31 +13435,8 @@ class StraddleManager:
                             return
                         pos["_broker_exit_verified"] = True
                         self._log_event(
-                            f"[Re-Entry #{new_count}] Exit order {target_exit_order_id} verified FILLED @ ₹{fill_res.get('price', 0):.2f}. Placing Re-Entry immediately."
+                            f"[Re-Entry #{new_count}] Exit order {target_exit_order_id} verified FILLED @ ₹{fill_res.get('price', 0):.2f}."
                         )
-
-                adv = {}
-                if isinstance(strat.get("advanced"), dict):
-                    adv.update(strat["advanced"])
-                if isinstance(strat.get("advanced_settings"), dict):
-                    adv.update(strat["advanced_settings"])
-
-                re_method = str(adv.get("re_execute_method", "Immediate")).strip()
-                ref_mode = str(adv.get("reference_price_mode", "ENTRY_PRICE")).strip()
-                bm_scope = str(adv.get("benchmark_scope", "INITIAL_ONLY")).strip().upper()
-                re_filter = str(adv.get("re_execute_trigger_filter", "BOTH")).strip().upper()
-                extra_delay = max(0, int(adv.get("re_execute_order_delay_sec", 0) or 0))
-
-                # Re-execution trigger filter check
-                clean_trig = str(trigger or "STOPLOSS").upper()
-                if re_filter == "STOPLOSS_ONLY" and ("TARGET" in clean_trig or "TGT" in clean_trig):
-                    self._log_event(f"[{strat.get('name')}] Re-Execution skipped for {pos.get('symbol')}: Trigger filter is set to Stoploss Only.", level="INFO")
-                    self._auto_square_off_associated_hedge(strat, pos, broker, reason="Re-entry skipped (Trigger filter: Stoploss Only)")
-                    return
-                if re_filter == "TARGET_ONLY" and ("SL" in clean_trig or "STOPLOSS" in clean_trig):
-                    self._log_event(f"[{strat.get('name')}] Re-Execution skipped for {pos.get('symbol')}: Trigger filter is set to Target Only.", level="INFO")
-                    self._auto_square_off_associated_hedge(strat, pos, broker, reason="Re-entry skipped (Trigger filter: Target Only)")
-                    return
 
                 now_dt = now_ist()
                 if "candle" in re_method.lower() or "stockmock" in re_method.lower() or (ref_mode in ("CANDLE_CLOSE_ALL", "ENTRY_CANDLE_CLOSE") and bm_scope != "INITIAL_ONLY"):
@@ -13776,6 +13846,30 @@ class StraddleManager:
                         )
                         return
 
+                # Pre-fetch margin & quotes during T-2.5s pre-shift window so T-0s dispatches with zero REST lag
+                incoming_re_side = str(leg_cfg.get("side") or pos.get("side") or "SELL").upper()
+                auto_release_margin = bool(adv.get("auto_release_margin_reentry", True)) and (incoming_re_side == "SELL")
+                prefetched_avail_m = None
+                prefetched_req_m = None
+                if should_pre_shift and auto_release_margin and mode == "LIVE_BROKER" and self.is_broker_connected():
+                    try:
+                        total_lots_pre = int(leg_cfg.get("lots", 1))
+                        total_qty_pre = total_lots_pre * mult
+                        f_pre = broker.get_funds(force_refresh=True) if hasattr(broker, "get_funds") else {}
+                        prefetched_avail_m = float((f_pre or {}).get("available_margin") or 0.0)
+                        if hasattr(broker, "get_margin_required"):
+                            m_pre = broker.get_margin_required(
+                                symbol=contract.get("trading_symbol", ""),
+                                instrument_key=contract.get("instrument_key", ""),
+                                transaction_type="SELL",
+                                quantity=total_qty_pre,
+                                product=adv.get("product", "NRML"),
+                            )
+                            if isinstance(m_pre, dict) and m_pre.get("success"):
+                                prefetched_req_m = float(m_pre.get("margin_required") or 0.0)
+                    except Exception:
+                        pass
+
                 # If pre-shifting was executed ahead of time, wait until exact target_dt (e.g. candle close :00.000)
                 # BEFORE releasing margin on other open legs so broker-side SL protection stays active until T-0s!
                 if should_pre_shift:
@@ -13784,27 +13878,27 @@ class StraddleManager:
                     except Exception:
                         pass
                     rem_wait = max(0.0, (target_dt - now_ist()).total_seconds())
-                    if rem_wait > 0:
-                        time.sleep(rem_wait)
+                    if rem_wait > 0.03:
+                        time.sleep(rem_wait - 0.025)
+                    while (target_dt - now_ist()).total_seconds() > 0.002:
+                        time.sleep(0.002)
 
                 # -----------------------------------------------------------------
                 # Margin Auto-Release for Re-Execution (T-0s right before entry):
                 # Conservative margin pre-check: ONLY skip cancelling resting SL/Target
                 # orders if fresh broker available_margin >= 1.25 * required_margin.
-                # If margin is tight, stale, or unavailable, strictly release margin!
+                # When release is needed, cancel Target orders first to keep SL active!
                 # -----------------------------------------------------------------
                 re_p, re_q = self._fetch_live_quotes([contract["instrument_key"]])
-                incoming_re_side = str(leg_cfg.get("side") or pos.get("side") or "SELL").upper()
-                auto_release_margin = bool(adv.get("auto_release_margin_reentry", True)) and (incoming_re_side == "SELL")
                 unblocked_items = []
                 margin_check_skipped_release = False
 
-                def _execute_margin_release(reason_prefix: str = ""):
+                def _execute_margin_release(reason_prefix: str = "", cancel_sl_orders: bool = False):
                     rel_items = []
                     with _ENGINE_LOCK:
                         for p_cand in strat.get("positions", []):
                             if p_cand.get("status") == "OPEN" and p_cand.get("id") != pos.get("id") and not p_cand.get("is_associated_hedge"):
-                                sl_oid = p_cand.get("sl_broker_order_id")
+                                sl_oid = p_cand.get("sl_broker_order_id") if cancel_sl_orders else None
                                 tgt_oid = p_cand.get("target_broker_order_id")
                                 if sl_oid or tgt_oid:
                                     rel_items.append({
@@ -13839,7 +13933,7 @@ class StraddleManager:
                             del ignored_list[:-20]
 
                     self._log_event(
-                        f"[Margin Auto-Release] {reason_prefix}⚡ Releasing broker margin for Re-entry by cancelling ALL resting advance orders across {len(rel_items)} open position(s) ({total_sl_slices} SL slices, {total_tgt_slices} Target slices)...",
+                        f"[Margin Auto-Release] {reason_prefix}⚡ Releasing broker margin for Re-entry by cancelling resting advance orders across {len(rel_items)} open position(s) ({total_sl_slices} SL slices, {total_tgt_slices} Target slices)...",
                         level="INFO",
                         strategy_name=strat.get("name"),
                         strategy_id=strat.get("strategy_id"),
@@ -13863,31 +13957,42 @@ class StraddleManager:
                     try:
                         total_lots = int(leg_cfg.get("lots", 1))
                         total_qty_chk = total_lots * mult
-                        funds_res = broker.get_funds(force_refresh=True) if hasattr(broker, "get_funds") else {}
-                        avail_m = float((funds_res or {}).get("available_margin") or 0.0)
-                        req_m = 0.0
-                        if hasattr(broker, "get_margin_required"):
-                            m_res = broker.get_margin_required(
-                                symbol=contract.get("trading_symbol", ""),
-                                instrument_key=contract.get("instrument_key", ""),
-                                transaction_type="SELL",
-                                quantity=total_qty_chk,
-                                product=adv.get("product", "NRML"),
-                            )
-                            if isinstance(m_res, dict) and m_res.get("success"):
-                                req_m = float(m_res.get("margin_required") or 0.0)
-                        if avail_m > 0.0 and req_m > 0.0 and avail_m >= (req_m * 1.25):
+                        if prefetched_avail_m is not None:
+                            avail_m = prefetched_avail_m
+                        else:
+                            funds_res = broker.get_funds(force_refresh=True) if hasattr(broker, "get_funds") else {}
+                            avail_m = float((funds_res or {}).get("available_margin") or 0.0)
+                        if prefetched_req_m is not None:
+                            req_m = prefetched_req_m
+                        else:
+                            req_m = 0.0
+                            if hasattr(broker, "get_margin_required"):
+                                m_res = broker.get_margin_required(
+                                    symbol=contract.get("trading_symbol", ""),
+                                    instrument_key=contract.get("instrument_key", ""),
+                                    transaction_type="SELL",
+                                    quantity=total_qty_chk,
+                                    product=adv.get("product", "NRML"),
+                                )
+                                if isinstance(m_res, dict) and m_res.get("success"):
+                                    req_m = float(m_res.get("margin_required") or 0.0)
+                        # If broker margin API returned 0, use conservative hedged per-lot estimate (₹35k/lot) instead of falsely cancelling SL/Target
+                        effective_req_m = req_m if req_m > 0.0 else (total_lots * 35000.0)
+                        if avail_m > 0.0 and avail_m >= (effective_req_m * 1.25):
                             need_release = False
                             margin_check_skipped_release = True
-                            logger.info(f"[Margin Auto-Release] Sufficient free margin (Avail: ₹{avail_m:,.0f} >= 1.25x Req: ₹{req_m * 1.25:,.0f}); keeping resting SL/Target orders active.")
+                            logger.info(f"[Margin Auto-Release] Sufficient free margin (Avail: ₹{avail_m:,.0f} >= 1.25x Req: ₹{effective_req_m * 1.25:,.0f}); keeping resting SL/Target orders active.")
                         else:
-                            reason_tag = f"(Avail: ₹{avail_m:,.0f}, Req: ₹{req_m:,.0f}) "
+                            reason_tag = f"(Avail: ₹{avail_m:,.0f}, Req: ₹{effective_req_m:,.0f}) "
                     except Exception as e_mchk:
-                        logger.warning(f"[Margin Auto-Release] Margin pre-check failed ({e_mchk}); strictly releasing margin.")
+                        logger.warning(f"[Margin Auto-Release] Margin pre-check failed ({e_mchk}); releasing Target orders first.")
                         need_release = True
 
                     if need_release:
-                        unblocked_items = _execute_margin_release(reason_tag)
+                        # Cancel Target orders first to keep broker SL protection active; reactive fallback cancels SL if still needed
+                        unblocked_items = _execute_margin_release(reason_tag, cancel_sl_orders=False)
+                        if not unblocked_items:
+                            unblocked_items = _execute_margin_release(reason_tag, cancel_sl_orders=True)
 
                 new_pos = None
                 clean_opt = (opt_type or ("CE" if "CE" in str(pos.get("symbol", "")).upper() else "PE")).upper()
@@ -13906,14 +14011,15 @@ class StraddleManager:
                         is_re_entry=True,
                         entry_reason=re_reason_str
                     )
-                    # Reactive Margin Auto-Release fallback if pre-check skipped cancellation and broker rejected for margin
+                    # Reactive Margin Auto-Release fallback if pre-check skipped cancellation (or only cancelled Target) and broker rejected for margin
                     if (
-                        margin_check_skipped_release
+                        (margin_check_skipped_release or unblocked_items)
                         and (not new_pos or new_pos.get("status") != "OPEN")
                         and self._is_margin_error((new_pos or {}).get("error") or strat.get("last_error") or "")
                     ):
-                        unblocked_items = _execute_margin_release("(Reactive Fallback) ")
-                        if unblocked_items:
+                        more_unblocked = _execute_margin_release("(Reactive Fallback) ", cancel_sl_orders=True)
+                        if more_unblocked:
+                            unblocked_items = (unblocked_items or []) + more_unblocked
                             re_p, re_q = self._fetch_live_quotes([contract["instrument_key"]])
                             new_pos = self._place_leg_entry_order(
                                 leg_cfg,
@@ -14422,7 +14528,13 @@ class StraddleManager:
 
                     # Check pending re-entry strictly for this hedge's parent / option type (including evaluating/in-flight transitions)
                     has_pending_re_entry = any(
-                        (p.get("_re_entry_in_progress") or p.get("re_execution_pending") or p.get("_re_entry_evaluating"))
+                        (
+                            p.get("_re_entry_in_progress")
+                            or p.get("re_execution_pending")
+                            or p.get("_re_entry_evaluating")
+                            or p.get("_exit_in_progress")
+                            or p.get("_single_exit_running")
+                        )
                         for p in matching_all_shorts
                     )
                     if not has_pending_re_entry and strat_re_in_progress:
@@ -14448,6 +14560,9 @@ class StraddleManager:
                         latest_short = matching_all_shorts[-1] if matching_all_shorts else None
                         if latest_short and not latest_short.get("_re_entry_dispatched"):
                             exit_r_u = str(latest_short.get("exit_reason", "")).upper()
+                            if not exit_r_u:
+                                # Exit reason not yet populated by closing thread; wait before assuming exhausted
+                                has_remaining_re_entries = True
                             strat_counts = self.get_strategy_reexecution_counts(strat)
                             l_cfg = next((l for l in strat_legs if str(l.get("option_type", "")).upper() == h_opt and str(l.get("side", "SELL")).upper() == "SELL"), {})
                             if "TARGET" in exit_r_u or "TGT" in exit_r_u:

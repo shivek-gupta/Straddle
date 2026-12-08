@@ -1504,6 +1504,10 @@ class KotakNeoBrokerAdapter(BaseBrokerAdapter):
 
         while time.time() - start_t < timeout_sec:
             poll_count += 1
+            if poll_count == 1:
+                ob_fast = _check_ob_for_oid(force_ob=False, max_age=0.25)
+                if ob_fast:
+                    return ob_fast
             rate_limited = time.time() < getattr(self, "_hist_rl_until", 0.0)
             if not rate_limited:
                 try:
@@ -1581,7 +1585,7 @@ class KotakNeoBrokerAdapter(BaseBrokerAdapter):
 
             # Fast adaptive polling: 35-50ms -> 80ms -> 150ms -> 250ms
             if rate_limited:
-                step_sleep = 0.20
+                step_sleep = 0.35
             else:
                 step_sleep = base_poll if poll_count <= 4 else (0.08 if poll_count <= 10 else (0.15 if poll_count <= 18 else 0.25))
             time.sleep(max(base_poll, step_sleep))
