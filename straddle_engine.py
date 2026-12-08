@@ -1382,15 +1382,29 @@ class StraddleManager:
                 history = [b for b in history if b.get("strategy_id") == strategy_id]
             if today_only:
                 filtered_hist = []
+                # Post-midnight MCX review: if current IST hour < 9 and no entries exist for today_str,
+                # fall back to the most recent recorded session date so MCX sessions (ending 23:30/23:55) remain visible.
+                target_date_str = today_str
+                has_today = any(
+                    (b.get("date_ist") == today_str)
+                    or (not b.get("date_ist") and str(b.get("broker_order_id") or "")[:6] == today_yymmdd)
+                    for b in history
+                )
+                if not has_today and now_ist().hour < 9:
+                    prev_dates = sorted({str(b.get("date_ist") or "") for b in history if b.get("date_ist")})
+                    if prev_dates:
+                        target_date_str = prev_dates[-1]
+                target_yymmdd = target_date_str.replace("-", "")[2:] if len(target_date_str) == 10 else today_yymmdd
+
                 for b in history:
                     d_ist = b.get("date_ist")
                     if d_ist:
-                        if d_ist == today_str:
+                        if d_ist == target_date_str:
                             filtered_hist.append(b)
                     else:
                         oid = str(b.get("broker_order_id") or "")
-                        # Keep entries without date_ist only if their Kotak order ID matches today's YYMMDD prefix
-                        if not oid or len(oid) < 6 or oid[:6] == today_yymmdd:
+                        # Keep entries without date_ist only if their Kotak order ID matches target_yymmdd prefix
+                        if not oid or len(oid) < 6 or oid[:6] == target_yymmdd:
                             filtered_hist.append(b)
                 history = filtered_hist
 
@@ -11345,6 +11359,10 @@ class StraddleManager:
                                 f"({ohlc.get('source')}; interim was ₹{prev_p:.2f}) for {pos.get('symbol')}. "
                                 f"SL: ₹{pos.get('sl_price', 0):.2f}, Target: ₹{pos.get('target_price', 0):.2f}.",
                                 level="INFO",
+                                strategy_name=strat.get("name"),
+                                strategy_id=strat.get("strategy_id"),
+                                underlying=pos.get("underlying") or strat.get("underlying"),
+                                role="HEDGE" if pos.get("is_associated_hedge") else "MAIN",
                             )
                         self._save_strategies()
                         self._save_state(force=True)
@@ -12619,6 +12637,22 @@ class StraddleManager:
                             return {"success": True, "order_id": ent_oid, "filled": True, "price": 0.0, "pos": pos}
                     except Exception as e_st:
                         logger.debug(f"Note checking entry order status on square-off: {e_st}")
+
+                # Fast OCO orderbook pre-check (avoids redundant get_positions + market exit if resting OCO already filled)
+                tgt_oid_pre = str(pos.get("target_broker_order_id") or "").strip()
+                sl_oid_pre = str(pos.get("sl_broker_order_id") or "").strip()
+                if (tgt_oid_pre or sl_oid_pre) and hasattr(broker, "get_order_book"):
+                    try:
+                        ob_pre = broker.get_order_book(force=False, max_age_sec=0.25) or []
+                        for ob_it in ob_pre:
+                            ob_id = str(ob_it.get("order_id") or "").strip()
+                            ob_st = str(ob_it.get("status") or "").upper()
+                            if ob_id and ("COMP" in ob_st or "TRAD" in ob_st):
+                                if ob_id in [x.strip() for x in tgt_oid_pre.split(",") if x.strip()] or ob_id in [x.strip() for x in sl_oid_pre.split(",") if x.strip()]:
+                                    logger.info(f"[Square-off OCO Pre-Check] Resting OCO order {ob_id} for {sym_to_match} already {ob_st} in orderbook cache.")
+                                    break
+                    except Exception:
+                        pass
 
                 b_positions = broker.get_positions(force=True) or []
                 broker_pos = None
@@ -13976,8 +14010,13 @@ class StraddleManager:
                                 )
                                 if isinstance(m_res, dict) and m_res.get("success"):
                                     req_m = float(m_res.get("margin_required") or 0.0)
-                        # If broker margin API returned 0, use conservative hedged per-lot estimate (₹35k/lot) instead of falsely cancelling SL/Target
-                        effective_req_m = req_m if req_m > 0.0 else (total_lots * 35000.0)
+                        # If broker margin API returned 0, use config.DEFAULT_MARGIN_PER_LOT per underlying (MCX/NSE_COM/NFO)
+                        # instead of a flat number so GOLDM/SILVERM/COPPER/CRUDEOIL/NIFTY are all accurately guarded.
+                        und_key = str(und or "NIFTY").upper()
+                        base_lot_m = float(getattr(config, "DEFAULT_MARGIN_PER_LOT", {}).get(und_key, 125000.0))
+                        has_hedge_margin = bool(hedge_enabled or active_hedge)
+                        est_lot_m = (base_lot_m * 0.45) if has_hedge_margin else base_lot_m
+                        effective_req_m = req_m if req_m > 0.0 else (total_lots * est_lot_m)
                         if avail_m > 0.0 and avail_m >= (effective_req_m * 1.25):
                             need_release = False
                             margin_check_skipped_release = True
@@ -14416,13 +14455,23 @@ class StraddleManager:
                         hedges_to_exit.append(p)
 
         if not hedges_to_exit:
-            self._log_event(f"[Hedge Check] No active open hedge found for completed leg '{parent_sym}'.")
+            self._log_event(
+                f"[Hedge Check] No active open hedge found for completed leg '{parent_sym}'.",
+                strategy_name=strat.get("name") if strat else None,
+                strategy_id=strat.get("strategy_id") if strat else None,
+                underlying=(pos.get("underlying") if pos else None) or (strat.get("underlying") if strat else None),
+                role="HEDGE",
+            )
             return
 
         for h in hedges_to_exit:
             self._log_event(
                 f"[Hedge Auto Square-Off] ⚡ Squaring off associated hedge '{h.get('symbol')}' ({reason})...",
-                level="INFO"
+                level="INFO",
+                strategy_name=strat.get("name") if strat else None,
+                strategy_id=strat.get("strategy_id") if strat else None,
+                underlying=h.get("underlying") or (strat.get("underlying") if strat else None),
+                role="HEDGE",
             )
             res = self._square_off_single_position(h, broker, reason=f"HEDGE EXIT ({reason})")
             with _ENGINE_LOCK:
@@ -14600,7 +14649,11 @@ class StraddleManager:
                                 continue
                         self._log_event(
                             f"[Orphan Hedge Cleanup] ⚡ Auto-exiting orphaned hedge '{h.get('symbol')}' (no open short leg of {h_opt} remains and re-entries exhausted in strategy '{strat.get('name')}')...",
-                            level="INFO"
+                            level="INFO",
+                            strategy_name=strat.get("name"),
+                            strategy_id=strat.get("strategy_id"),
+                            underlying=h.get("underlying") or strat.get("underlying"),
+                            role="HEDGE",
                         )
                         self._square_off_single_position(h, broker, reason="ORPHAN HEDGE AUTO-EXIT (Parent short leg completed)")
                         with _ENGINE_LOCK:

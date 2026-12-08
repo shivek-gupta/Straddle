@@ -6135,16 +6135,25 @@ function renderStraddlePositions(positions, groupMtm, totalMtm) {
         }
     }
 
-    // Render MTM Banner Strip immediately (ensures Group MTM & Total MTM reset to 0.00 even on 0 positions)
+    // Render MTM Banner Strip immediately (include realized P&L from closed legs if backend groupMtm/totalMtm is 0 on stopped strategy)
+    let computedLegsMtm = 0.0;
+    (positions || []).forEach(p => {
+        if (!p) return;
+        const val = Number(p.mtm !== undefined ? p.mtm : (p.realised_pnl !== undefined ? p.realised_pnl : 0.0));
+        if (!isNaN(val)) computedLegsMtm += val;
+    });
+    const effGroupMtm = (Number(groupMtm || 0.0) !== 0.0 || openCount > 0) ? Number(groupMtm || 0.0) : computedLegsMtm;
+    const effTotalMtm = (Number(totalMtm || 0.0) !== 0.0 || openCount > 0) ? Number(totalMtm || 0.0) : computedLegsMtm;
+
     const grpMtmEl = document.getElementById("straddleGroupMtmDisplay");
     const totMtmEl = document.getElementById("straddleTotalMtmDisplay");
     if (grpMtmEl) {
-        const gm = Number(groupMtm || 0.0);
+        const gm = Number(effGroupMtm || 0.0);
         grpMtmEl.textContent = gm.toFixed(2);
         grpMtmEl.style.color = (gm >= 0) ? "#38bdf8" : "#f43f5e";
     }
     if (totMtmEl) {
-        const tm = Number(totalMtm || 0.0);
+        const tm = Number(effTotalMtm || 0.0);
         totMtmEl.textContent = tm.toFixed(2);
         totMtmEl.style.color = (tm >= 0) ? "#10b981" : "#f43f5e";
     }
@@ -20354,8 +20363,11 @@ function renderExecutionBenchmarkData(bmk) {
     }
 
     if (elGrade) {
-        const g = bmk.health_grade || "GOOD";
-        if (g === "ULTRA_FAST") {
+        const g = bmk.health_grade || "NO_DATA";
+        if (g === "NO_DATA") {
+            elGrade.textContent = "⚪ NO DATA";
+            elGrade.style.color = "#94a3b8";
+        } else if (g === "ULTRA_FAST") {
             elGrade.textContent = "⚡ ULTRA-FAST (<50ms)";
             elGrade.style.color = "#38bdf8";
         } else if (g === "GOOD") {

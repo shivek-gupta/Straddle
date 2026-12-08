@@ -136,6 +136,7 @@ MONTH_CODE_MAP = {
 }
 
 _KOTAK_TOKEN_MAP: Dict[str, str] = {}
+_KOTAK_SYM_TO_TOKEN: Dict[str, str] = {}
 _KOTAK_DISPLAY_MAP: Dict[str, str] = {}
 _MAP_LOCK = threading.Lock()
 _MAP_LOADED = False
@@ -229,6 +230,7 @@ def _init_kotak_symbol_maps():
                             tok = str(row["pSymbol"]).strip()
                             trd = str(row["pTrdSymbol"]).strip()
                             _KOTAK_TOKEN_MAP[tok] = trd
+                            _KOTAK_SYM_TO_TOKEN[trd.upper()] = tok
                             _KOTAK_DISPLAY_MAP[trd.upper()] = trd
                             _KOTAK_DISPLAY_MAP[trd.upper().replace(" ", "")] = trd
                 except Exception as e_seg:
@@ -2253,12 +2255,15 @@ class KotakNeoBrokerAdapter(BaseBrokerAdapter):
         if not client:
             return {"success": False, "margin_required": 0.0}
         try:
+            if not _MAP_LOADED:
+                _init_kotak_symbol_maps()
             canonical_symbol = _resolve_kotak_trading_symbol(symbol, instrument_key)
             seg = get_exchange_segment_for_symbol(canonical_symbol, instrument_key).lower()
-            tok = instrument_key.split("|")[-1] if "|" in instrument_key else instrument_key
+            fallback_tok = instrument_key.split("|")[-1] if "|" in instrument_key else instrument_key
+            tok = _KOTAK_SYM_TO_TOKEN.get(canonical_symbol.upper()) or fallback_tok
             tt = "B" if transaction_type.upper().startswith("B") else "S"
             ot = "MKT" if order_type.upper() in ("MARKET", "MKT") else "L"
-            prc_str = str(price) if ot == "L" and price > 0 else "0"
+            prc_str = str(price) if price > 0 else "0"
             clean_prod = "NRML" if product.upper() in ("NRML", "NORMAL", "C") else "MIS"
 
             cache_key = (str(tok or canonical_symbol), tt, int(quantity), clean_prod)
@@ -2285,7 +2290,7 @@ class KotakNeoBrokerAdapter(BaseBrokerAdapter):
                 st_code = d.get("stCode") or res.get("stCode")
                 if stat == "Ok" or str(st_code) == "200":
                     ord_mrgn = float(
-                        d.get("ordMrgn") or d.get("reqdMrgn") or d.get("totMrgnUsd") or d.get("rmMrgn") or 0.0
+                        d.get("ordMrgn") or d.get("reqdMrgn") or d.get("mrgnReq") or d.get("totMrgn") or d.get("totMrgnUsd") or d.get("rmMrgn") or 0.0
                     )
                     if ord_mrgn > 0:
                         out = {"success": True, "margin_required": ord_mrgn, "data": d}
