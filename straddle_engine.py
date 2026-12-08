@@ -12983,6 +12983,7 @@ class StraddleManager:
 
             exit_price = float(fill_res.get("price") or order_res.get("price") or ltp)
             pos["status"] = "COMPLETE"
+            pos["_exit_epoch_ts"] = time.time()
             pos["avg_exit_price"] = exit_price
             pos["exit_time"] = now_ist_str()
             pos["_exit_retry_count"] = 0
@@ -13118,9 +13119,11 @@ class StraddleManager:
         # if both OCO monitor and broker position reconciliation detect the same leg closure
         with _ENGINE_LOCK:
             if pos.get("_re_entry_dispatched") or pos.get("_re_entry_in_progress"):
+                pos["_re_entry_evaluating"] = False
                 logger.info(f"[Re-Entry Guard] Re-entry already dispatched/in-progress for '{pos.get('symbol')}' ({pos.get('id')}). Skipping duplicate.")
                 return
             pos["_re_entry_dispatched"] = True
+            pos["_re_entry_evaluating"] = True
         # Resolve authoritative strategy configuration
         strat_id = strat.get("strategy_id") or strat.get("id") or self._active_strategy_id
         authoritative_strat = self.get_strategy(strat_id) if strat_id else None
@@ -13215,6 +13218,7 @@ class StraddleManager:
                 )
                 mode = self._state.get("execution_mode", "LIVE_BROKER")
                 broker = get_broker_adapter(mode)
+                pos["_re_entry_evaluating"] = False
                 self._auto_square_off_associated_hedge(strat, pos, broker, reason=f"No Re-Entry After cutoff reached ({no_re_time})")
                 return
 
@@ -13233,6 +13237,7 @@ class StraddleManager:
             )
             mode = self._state.get("execution_mode", "LIVE_BROKER")
             broker = get_broker_adapter(mode)
+            pos["_re_entry_evaluating"] = False
             self._auto_square_off_associated_hedge(strat, pos, broker, reason=f"End-time cutoff reached ({chk.get('et_str')})")
             return
 
@@ -13246,6 +13251,7 @@ class StraddleManager:
             self._log_event(f"[{strat.get('name')}] Re-entry cancelled: Strategy is TERMINATED / SQUARED OFF.", level="INFO")
             mode = self._state.get("execution_mode", "LIVE_BROKER")
             broker = get_broker_adapter(mode)
+            pos["_re_entry_evaluating"] = False
             self._auto_square_off_associated_hedge(strat, pos, broker, reason="Strategy Terminated")
             return
 
@@ -13254,18 +13260,24 @@ class StraddleManager:
             self._log_event(f"[{strat.get('name')}] Re-entry not triggered: {chk['reason']}", level="INFO")
             mode = self._state.get("execution_mode", "LIVE_BROKER")
             broker = get_broker_adapter(mode)
+            pos["_re_entry_evaluating"] = False
             self._auto_square_off_associated_hedge(strat, pos, broker, reason=f"Schedule window closed ({chk['reason']})")
             return
 
         if is_re_enabled and cur_count < re_max:
             new_count = cur_count + 1
-            pos["_re_entry_in_progress"] = True
-            p_key = str(pos.get("id") or pos.get("symbol"))
-            active_re = [str(x) for x in strat.get("_active_re_entries", []) if str(x).strip()]
-            if p_key not in active_re:
-                active_re.append(p_key)
-            strat["_active_re_entries"] = active_re
-            strat["_re_entry_in_progress"] = True
+            with _ENGINE_LOCK:
+                pos["_re_entry_in_progress"] = True
+                pos["_re_entry_evaluating"] = False
+                p_key = str(pos.get("id") or pos.get("symbol"))
+                for s_target in (strat, authoritative_strat):
+                    if not isinstance(s_target, dict):
+                        continue
+                    active_re = [str(x) for x in s_target.get("_active_re_entries", []) if str(x).strip()]
+                    if p_key not in active_re:
+                        active_re.append(p_key)
+                    s_target["_active_re_entries"] = active_re
+                    s_target["_re_entry_in_progress"] = True
             self._log_event(f"Triggering {re_type_u} #{new_count}/{re_max} for leg '{pos.get('symbol')}' ({trigger} hit)...")
 
             target_exit_order_id = exit_order_id or pos.get("exit_order_id")
@@ -14095,20 +14107,26 @@ class StraddleManager:
                 finally:
                     with _ENGINE_LOCK:
                         pos["_re_entry_in_progress"] = False
+                        pos["_re_entry_evaluating"] = False
                         pos["re_execution_pending"] = False
-                        strat["_last_re_entry_ts"] = time.time()
+                        now_re_ts = time.time()
                         p_key = str(pos.get("id") or pos.get("symbol"))
-                        active_re = [str(x) for x in strat.get("_active_re_entries", []) if str(x) != p_key]
-                        strat["_active_re_entries"] = active_re
-                        strat["_re_entry_in_progress"] = bool(active_re)
-                        strat["re_execution_pending"] = bool(active_re)
-                        strat["re_execution_counts"] = self.get_strategy_reexecution_counts(strat)
+                        for s_target in (strat, authoritative_strat):
+                            if not isinstance(s_target, dict):
+                                continue
+                            s_target["_last_re_entry_ts"] = now_re_ts
+                            active_re = [str(x) for x in s_target.get("_active_re_entries", []) if str(x) != p_key]
+                            s_target["_active_re_entries"] = active_re
+                            s_target["_re_entry_in_progress"] = bool(active_re)
+                            s_target["re_execution_pending"] = bool(active_re)
+                            s_target["re_execution_counts"] = self.get_strategy_reexecution_counts(s_target)
                         if self._active_strategy_id == strat.get("strategy_id"):
                             self._state["re_execution_counts"] = strat["re_execution_counts"]
 
             threading.Thread(target=_runner_wrapper, daemon=True).start()
         else:
             # Re-entries for this specific trigger are EXHAUSTED (or re-entry is disabled)!
+            pos["_re_entry_evaluating"] = False
             self._log_event(f"{trigger} re-entries exhausted for leg '{pos.get('symbol')}' ({cur_count}/{re_max}). Auto squaring off associated hedge...")
             mode = self._state.get("execution_mode", "LIVE_BROKER")
             broker = get_broker_adapter(mode)
@@ -14251,11 +14269,12 @@ class StraddleManager:
                 )
                 return
 
-            # Check if any re-entry is currently pending/in progress for this option type or parent
+            # Check if any OTHER short leg is currently pending/in progress for this option type or parent
             has_re_entry_in_progress = any(
-                p.get("_re_entry_in_progress")
+                (p.get("_re_entry_in_progress") or p.get("re_execution_pending") or p.get("_re_entry_evaluating"))
                 for p in strat_positions
-                if (not opt_type or (str(p.get("option_type", "")).upper() == opt_type.upper() or opt_type.upper() in str(p.get("symbol", "")).upper()))
+                if p is not pos
+                and (not opt_type or (str(p.get("option_type", "")).upper() == opt_type.upper() or opt_type.upper() in str(p.get("symbol", "")).upper()))
             )
             if has_re_entry_in_progress:
                 self._log_event(
@@ -14311,26 +14330,40 @@ class StraddleManager:
         if not self._state.get("algo_running") or self._state.get("status") in ("TERMINATED", "STOPPED"):
             return
         try:
-            for strat in self._strategies:
-                if not strat.get("enabled", False) or strat.get("status") in ("TERMINATED", "STOPPED"):
-                    continue
-                if strat.get("_entry_in_progress") or strat.get("status") == "ENTERING":
+            with _ENGINE_LOCK:
+                strategies_snap = list(self._strategies)
+            for strat in strategies_snap:
+                if (
+                    not strat.get("enabled", False)
+                    or strat.get("status") in ("TERMINATED", "STOPPED")
+                    or strat.get("_entry_in_progress")
+                    or strat.get("status") == "ENTERING"
+                    or strat.get("_manual_reset")
+                    or strat.get("_manual_square_off")
+                ):
                     continue
                 if (time.time() - float(strat.get("_trade_active_ts") or 0.0)) < 15.0:
                     continue
-                strat_positions = strat.get("positions", [])
+
+                with _ENGINE_LOCK:
+                    strat_positions = list(strat.get("positions", []))
+                    strat_closed = list(strat.get("closed_positions", []))
+                    strat_legs = list(strat.get("legs") or strat.get("strategy", {}).get("legs", []))
+                    strat_re_in_progress = bool(strat.get("_re_entry_in_progress") or strat.get("re_execution_pending"))
+                    strat_active_re = [str(x) for x in (strat.get("_active_re_entries") or []) if str(x).strip()]
+                    last_re_ts = float(strat.get("_last_re_entry_ts") or 0.0)
+
                 if not strat_positions:
                     continue
 
-                strat_legs = strat.get("legs") or strat.get("strategy", {}).get("legs", [])
                 # If strategy has NO short (SELL) legs configured, it is an options BUYING strategy (e.g. Long Straddle/Strangle/Calls/Puts).
                 # Pure options buying strategies have NO hedges, and BUY legs are normal trading positions, not hedges!
                 if not any(str(l.get("side", "")).upper() == "SELL" for l in strat_legs):
                     continue
 
                 open_hedges = [
-                    p for p in strat_positions 
-                    if p.get("status") == "OPEN" 
+                    p for p in strat_positions
+                    if p.get("status") == "OPEN"
                     and (
                         p.get("is_associated_hedge")
                         or str(p.get("id", "")).lower().startswith("hedge_")
@@ -14343,11 +14376,24 @@ class StraddleManager:
                     continue
 
                 open_shorts = [
-                    p for p in strat_positions 
-                    if p.get("status") == "OPEN" 
-                    and str(p.get("side", "SELL")).upper() == "SELL" 
+                    p for p in strat_positions
+                    if p.get("status") in ("OPEN", "LIVE OPEN", "EXIT_PENDING")
+                    and str(p.get("side", "SELL")).upper() == "SELL"
                     and not p.get("is_associated_hedge")
                 ]
+
+                all_known_positions = strat_positions + [
+                    cp for cp in strat_closed
+                    if cp not in strat_positions
+                ]
+
+                def _safe_int(val: Any, default: int) -> int:
+                    if val is None or val == "":
+                        return default
+                    try:
+                        return int(val)
+                    except Exception:
+                        return default
 
                 for h in open_hedges:
                     h_parent_id = str(h.get("parent_leg_id") or "")
@@ -14363,54 +14409,66 @@ class StraddleManager:
                         )
                     ]
 
-                    # Check pending re-entry strictly for this hedge's parent / option type
-                    has_pending_re_entry = any(
-                        (p.get("_re_entry_in_progress") or p.get("re_execution_pending"))
-                        for p in strat_positions
-                        if (
-                            (h_parent_id and (str(p.get("id", "")) == h_parent_id or str(p.get("leg_id", "")) == h_parent_id))
-                            or (h_opt and (str(p.get("option_type", "")).upper() == h_opt or h_opt in str(p.get("symbol", "")).upper()))
+                    matching_all_shorts = [
+                        p for p in all_known_positions
+                        if str(p.get("side", "SELL")).upper() == "SELL"
+                        and not p.get("is_associated_hedge")
+                        and (
+                            (h_parent_id and (str(p.get("id", "")) == h_parent_id or str(p.get("leg_id", "")) == h_parent_id or str(p.get("symbol", "")) == h_parent_id))
+                            or (h_id and str(p.get("associated_hedge_id", "")) == h_id)
+                            or (h_opt and ((p.get("option_type") or ("CE" if "CE" in str(p.get("symbol", "")).upper() else "PE")).upper() == h_opt))
                         )
+                    ]
+
+                    # Check pending re-entry strictly for this hedge's parent / option type (including evaluating/in-flight transitions)
+                    has_pending_re_entry = any(
+                        (p.get("_re_entry_in_progress") or p.get("re_execution_pending") or p.get("_re_entry_evaluating"))
+                        for p in matching_all_shorts
                     )
+                    if not has_pending_re_entry and strat_re_in_progress:
+                        if not strat_active_re:
+                            has_pending_re_entry = True
+                        else:
+                            matching_keys = {str(p.get("id") or p.get("symbol")) for p in matching_all_shorts}
+                            if any(k in matching_keys for k in strat_active_re):
+                                has_pending_re_entry = True
+
+                    # Post-exit settlement grace period: never orphan-exit within 15s of a short leg closing or a re-entry finishing
+                    now_ep = time.time()
+                    recently_exited_short = any(
+                        (now_ep - float(p.get("_exit_epoch_ts") or 0.0)) < 15.0
+                        for p in matching_all_shorts
+                        if float(p.get("_exit_epoch_ts") or 0.0) > 0.0
+                    ) or (last_re_ts > 0.0 and (now_ep - last_re_ts) < 10.0)
 
                     # Check if the latest closed short leg of this option type is still awaiting re-entry evaluation
                     has_remaining_re_entries = False
-                    strat_legs = strat.get("legs") or strat.get("strategy", {}).get("legs", [])
                     chk_sched = self.get_strategy_schedule_status(strat)
                     if not has_pending_re_entry and (chk_sched.get("can_enter") or (strat.get("status") == "TRADE_ACTIVE" and not chk_sched.get("is_after_end") and not chk_sched.get("is_after_reentry_cutoff"))):
-                        matching_closed_shorts = [
-                            p for p in strat_positions
-                            if (p.get("option_type") or ("CE" if "CE" in str(p.get("symbol", "")).upper() else "PE")).upper() == h_opt
-                            and str(p.get("side", "SELL")).upper() == "SELL"
-                            and not p.get("is_associated_hedge")
-                        ]
-                        latest_short = matching_closed_shorts[-1] if matching_closed_shorts else None
+                        latest_short = matching_all_shorts[-1] if matching_all_shorts else None
                         if latest_short and not latest_short.get("_re_entry_dispatched"):
                             exit_r_u = str(latest_short.get("exit_reason", "")).upper()
                             strat_counts = self.get_strategy_reexecution_counts(strat)
                             l_cfg = next((l for l in strat_legs if str(l.get("option_type", "")).upper() == h_opt and str(l.get("side", "SELL")).upper() == "SELL"), {})
                             if "TARGET" in exit_r_u or "TGT" in exit_r_u:
-                                c_t_cnt = max(int(strat_counts.get(f"{h_opt.lower()}_target", 0)), int(latest_short.get("target_re_count", 0)))
-                                tgt_max = int(l_cfg.get("target_re_execute_count") if l_cfg.get("target_re_execute_count") is not None else latest_short.get("target_re_execute_count", 6))
+                                c_t_cnt = max(_safe_int(strat_counts.get(f"{h_opt.lower()}_target"), 0), _safe_int(latest_short.get("target_re_count"), 0))
+                                tgt_max = _safe_int(l_cfg.get("target_re_execute_count") if l_cfg.get("target_re_execute_count") not in (None, "") else latest_short.get("target_re_execute_count"), 6)
                                 tgt_re = str(l_cfg.get("target_re_execute_type") or latest_short.get("target_re_execute_type", "RE EXECUTE")).upper()
                                 if any(k in tgt_re for k in ("RE EXECUTE", "RE ENTRY", "RE COST", "RE-EXECUTE", "RE-ENTRY")) and c_t_cnt < tgt_max:
                                     has_remaining_re_entries = True
                             elif "STOPLOSS" in exit_r_u or "SL" in exit_r_u:
-                                c_s_cnt = max(int(strat_counts.get(f"{h_opt.lower()}_sl", 0)), int(latest_short.get("sl_re_count", 0)))
-                                sl_max = int(l_cfg.get("sl_re_execute_count") if l_cfg.get("sl_re_execute_count") is not None else latest_short.get("sl_re_execute_count", 1))
+                                c_s_cnt = max(_safe_int(strat_counts.get(f"{h_opt.lower()}_sl"), 0), _safe_int(latest_short.get("sl_re_count"), 0))
+                                sl_max = _safe_int(l_cfg.get("sl_re_execute_count") if l_cfg.get("sl_re_execute_count") not in (None, "") else latest_short.get("sl_re_execute_count"), 1)
                                 sl_re = str(l_cfg.get("sl_re_execute_type") or latest_short.get("sl_re_execute_type", "RE EXECUTE")).upper()
                                 if any(k in sl_re for k in ("RE EXECUTE", "RE ENTRY", "RE COST", "RE-EXECUTE", "RE-ENTRY")) and c_s_cnt < sl_max:
                                     has_remaining_re_entries = True
 
                     has_error_short = any(
                         p.get("status") == "ERROR"
-                        and str(p.get("side", "SELL")).upper() == "SELL"
-                        and not p.get("is_associated_hedge")
-                        and (str(p.get("option_type", "")).upper() == h_opt or h_opt in str(p.get("symbol", "")).upper())
-                        for p in strat_positions
+                        for p in matching_all_shorts
                     )
 
-                    if not matching_open and not has_pending_re_entry and not has_remaining_re_entries and not has_error_short:
+                    if not matching_open and not has_pending_re_entry and not recently_exited_short and not has_remaining_re_entries and not has_error_short:
                         # Grace period for newly entered/adopted hedges (never exit within 15s of hedge entry)
                         if (time.time() - float(h.get("_entry_epoch_ts") or 0.0)) < 15.0:
                             continue
@@ -17912,6 +17970,9 @@ class StraddleManager:
                                 )
                                 with _ENGINE_LOCK:
                                     p["status"] = "COMPLETE"
+                                    p["_exit_epoch_ts"] = time.time()
+                                    if not is_pos_hedge and trigger in ("STOPLOSS", "TARGET"):
+                                        p["_re_entry_evaluating"] = True
                                     p["avg_exit_price"] = exit_price
                                     p["exit_qty"] = qty_val
                                     p["exit_time"] = now_ist_str()
@@ -18998,6 +19059,10 @@ class StraddleManager:
                                 pass
 
                     if tgt_filled:
+                        with _ENGINE_LOCK:
+                            pos["_exit_epoch_ts"] = time.time()
+                            if not (pos.get("is_associated_hedge") or "hedge" in str(pos.get("id", "")).lower() or bool(pos.get("hedge_parent_type")) or bool(pos.get("parent_leg_id"))):
+                                pos["_re_entry_evaluating"] = True
                         # Cancel SL order on broker (One Cancels Other - handles multi-slice IDs and sweeps orderbook)
                         self._cancel_leg_broker_orders(pos, broker, cancel_sl=True, cancel_target=False)
                         exit_p_oco = float(pos.get("avg_exit_price") or pos.get("target_price") or ltp or 0.0)
@@ -19054,6 +19119,10 @@ class StraddleManager:
                         continue
 
                     if sl_filled:
+                        with _ENGINE_LOCK:
+                            pos["_exit_epoch_ts"] = time.time()
+                            if not (pos.get("is_associated_hedge") or "hedge" in str(pos.get("id", "")).lower() or bool(pos.get("hedge_parent_type")) or bool(pos.get("parent_leg_id"))):
+                                pos["_re_entry_evaluating"] = True
                         # Cancel Target order on broker (One Cancels Other - handles multi-slice IDs and sweeps orderbook)
                         self._cancel_leg_broker_orders(pos, broker, cancel_sl=False, cancel_target=True)
                         exit_p_oco = float(pos.get("avg_exit_price") or pos.get("sl_price") or ltp or 0.0)
@@ -19138,14 +19207,18 @@ class StraddleManager:
                     if tgt_price > 0 and not exit_blocked and pos.get("status") in ("OPEN", "LIVE OPEN"):
                         is_tgt_triggered = (side == "SELL" and ltp <= tgt_price and (entry_price <= 0 or ltp < entry_price)) or (side == "BUY" and ltp >= tgt_price and (entry_price <= 0 or ltp > entry_price))
                         if is_tgt_triggered:
-                            pos["_exit_in_progress"] = True
-                            pos["status"] = "EXIT_PENDING"
+                            with _ENGINE_LOCK:
+                                pos["_exit_in_progress"] = True
+                                pos["_exit_epoch_ts"] = time.time()
+                                pos["_re_entry_evaluating"] = True
+                                pos["status"] = "EXIT_PENDING"
                             self._log_event(f"Target Hit for {pos['symbol']} @ ₹{ltp:.2f} (Target was ₹{tgt_price:.2f})")
                             res_sq = self._square_off_single_position(pos, broker, reason=f"TARGET HIT (₹{tgt_price:.2f})")
                             if res_sq and res_sq.get("success"):
                                 exit_oid = res_sq.get("order_id") or pos.get("exit_order_id")
                                 self._handle_leg_re_entry(strat, pos, trigger="TARGET", exit_order_id=exit_oid)
                             else:
+                                pos["_re_entry_evaluating"] = False
                                 self._log_event(f"Target exit order failed for {pos.get('symbol')}. Re-entry aborted.", level="ERROR")
                             continue
 
@@ -19154,8 +19227,11 @@ class StraddleManager:
                     if sl_price > 0 and not exit_blocked and pos.get("status") in ("OPEN", "LIVE OPEN"):
                         is_sl_triggered = (side == "SELL" and ltp >= sl_price and (entry_price <= 0 or ltp > entry_price)) or (side == "BUY" and ltp <= sl_price and (entry_price <= 0 or ltp < entry_price))
                         if is_sl_triggered:
-                            pos["_exit_in_progress"] = True
-                            pos["status"] = "EXIT_PENDING"
+                            with _ENGINE_LOCK:
+                                pos["_exit_in_progress"] = True
+                                pos["_exit_epoch_ts"] = time.time()
+                                pos["_re_entry_evaluating"] = True
+                                pos["status"] = "EXIT_PENDING"
                             reason_desc = f"STOPLOSS HIT (₹{sl_price:.2f})"
                             if pos.get("sl_cancelled_unexpectedly"):
                                 reason_desc = f"STOPLOSS HIT [Auto-Handled SL Cancellation] (₹{sl_price:.2f})"
@@ -19165,6 +19241,7 @@ class StraddleManager:
                                 exit_oid = (res_sq or {}).get("order_id") or pos.get("exit_order_id")
                                 self._handle_leg_re_entry(strat, pos, trigger="STOPLOSS", exit_order_id=exit_oid)
                             else:
+                                pos["_re_entry_evaluating"] = False
                                 self._log_event(f"Stoploss exit order failed for {pos.get('symbol')}. Re-entry aborted.", level="ERROR")
                             continue
 
