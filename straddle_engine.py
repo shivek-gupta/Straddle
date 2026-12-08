@@ -5483,6 +5483,7 @@ class StraddleManager:
 
     def toggle_strategy_enable(self, strategy_id: str, enabled: bool) -> Dict[str, Any]:
         """Toggle strategy enabled status with strict schedule & timing enforcement."""
+        pending_entry_strat = None
         with _ENGINE_LOCK:
             strat = self.get_strategy(strategy_id)
             if not strat:
@@ -5510,11 +5511,21 @@ class StraddleManager:
                 if not has_open:
                     if chk["can_enter"]:
                         if strat.get("last_trade_date") != today_s:
-                            strat["status"] = "TRADE_ACTIVE"
-                            strat["last_trade_date"] = today_s
-                            strat["entry_error"] = "-"
-                            self._log_event(f"Strategy '{strat.get('name')}' enabled and schedule active. Starting entry...")
-                            threading.Thread(target=self._execute_strategy_entry, args=(strat,), daemon=True).start()
+                            is_tog_ok, tog_reason = self.check_entry_toggles_condition(strat)
+                            is_pm_matched, pm_reason = self.check_premium_matching_condition(strat) if is_tog_ok else (False, tog_reason)
+                            if not is_tog_ok:
+                                strat["status"] = "READY"
+                                strat["entry_error"] = tog_reason
+                            elif not is_pm_matched:
+                                strat["status"] = "READY"
+                                strat["entry_error"] = f"Waiting for Premium Matching ({pm_reason})"
+                            else:
+                                strat["status"] = "TRADE_ACTIVE"
+                                strat["last_trade_date"] = today_s
+                                strat["_trade_active_ts"] = time.time()
+                                strat["entry_error"] = "-"
+                                pending_entry_strat = strat
+                                self._log_event(f"Strategy '{strat.get('name')}' enabled and schedule active. Starting entry...")
                         else:
                             strat["status"] = "READY"
                             strat["entry_error"] = "Already traded today"
@@ -5529,6 +5540,12 @@ class StraddleManager:
             if self._active_strategy_id and str(self._active_strategy_id).strip() == str(strat.get("strategy_id")).strip():
                 self._state["active_strategy"] = strat
 
+            # Launch entry thread immediately before disk I/O so _execute_strategy_entry isn't delayed by _save_strategies()
+            if pending_entry_strat is not None:
+                threading.Thread(target=self._execute_strategy_entry, args=(pending_entry_strat,), daemon=True).start()
+
+        # Persist outside _ENGINE_LOCK / after launching entry thread
+        with _ENGINE_LOCK:
             self._save_strategies()
             self._save_state()
             self._log_event(f"Strategy '{strat.get('name')}' enabled set to {enabled} (Status: {strat.get('status')})")
@@ -6633,13 +6650,21 @@ class StraddleManager:
             strat["status"] = "TRADE_ACTIVE"
             strat["_trade_active_ts"] = time.time()
             strat["entry_error"] = "-"
-            self._save_strategies()
-            self._save_state()
             self._log_event(f"Algorithm '{strat.get('name')}' started manually. Punching entry orders...")
 
-            # Launch strategy entry thread to punch orders immediately to broker
+            # Launch strategy entry thread immediately BEFORE disk I/O so orders dispatch with <1ms delay
             th = threading.Thread(target=self._execute_strategy_entry, args=(strat,), daemon=True)
             th.start()
+
+        # Persist state outside the critical entry dispatch path while th runs
+        def _bg_save_start():
+            try:
+                with _ENGINE_LOCK:
+                    self._save_strategies()
+                    self._save_state()
+            except Exception:
+                pass
+        threading.Thread(target=_bg_save_start, daemon=True).start()
 
         # Wait outside _ENGINE_LOCK so _execute_strategy_entry can acquire _ENGINE_LOCK immediately without deadlock
         if th is not None:
@@ -7384,8 +7409,10 @@ class StraddleManager:
 
             cached_prices, cached_quotes = self._fetch_live_quotes(all_leg_keys) if all_leg_keys else ({}, {})
 
+            pw_dt = now_ist()
             plan = {
                 "ts": time.time(),
+                "ist_sec": pw_dt.hour * 3600 + pw_dt.minute * 60 + pw_dt.second,
                 "spot": spot_price,
                 "buy_legs": buy_legs,
                 "sell_legs": sell_legs,
@@ -7503,8 +7530,20 @@ class StraddleManager:
                         buy_legs = list(pre_plan.get("buy_legs") or [])
                         sell_legs = list(pre_plan.get("sell_legs") or [])
                         all_leg_keys = list(pre_plan.get("all_leg_keys") or [])
-                        cached_prices = dict(pre_plan.get("cached_prices") or {})
-                        cached_quotes = dict(pre_plan.get("cached_quotes") or {})
+                        # Never reuse pre-market quotes after market open (09:15:00 NSE / 09:00:00 MCX) or quotes older than 1.0s
+                        is_comm_u = str(und).upper() in COMMODITY_SYMBOLS or any(c in str(und).upper() for c in ("CRUDE", "NATURAL", "NATGAS", "GOLD", "SILVER", "COPPER"))
+                        mkt_open_sec = (9 * 3600) if is_comm_u else (9 * 3600 + 15 * 60)
+                        now_dt_chk = now_ist()
+                        now_sec_chk = now_dt_chk.hour * 3600 + now_dt_chk.minute * 60 + now_dt_chk.second
+                        plan_sec = int(pre_plan.get("ist_sec") or 0)
+                        crossed_open = (plan_sec > 0 and plan_sec < mkt_open_sec <= now_sec_chk)
+                        if age < 1.0 and not crossed_open and pre_plan.get("cached_prices"):
+                            cached_prices = dict(pre_plan.get("cached_prices") or {})
+                            cached_quotes = dict(pre_plan.get("cached_quotes") or {})
+                        else:
+                            fresh_p, fresh_q = self._fetch_live_quotes(all_leg_keys) if all_leg_keys else ({}, {})
+                            cached_prices.update(fresh_p)
+                            cached_quotes.update(fresh_q)
                         self._log_event(
                             f"[{strat.get('name')}] ⚡ Pre-Flight Entry Ready: Utilizing pre-calculated contracts & warm connection (age {age:.1f}s, spot ₹{curr_spot:.2f}). 0ms resolution lag.",
                             level="INFO"
@@ -8126,15 +8165,15 @@ class StraddleManager:
             # Controlled marketable buffer to cross the spread and fill instantaneously (<10ms)
             # while strictly staying within exchange Limit Price Protection (LPP) bands
             if base_p < 1.0:
-                buf = 0.15
+                buf = 0.25
             elif base_p < 5.0:
-                buf = 0.30
-            elif base_p < 20.0:
                 buf = 0.50
+            elif base_p < 20.0:
+                buf = 0.80
             elif base_p < 50.0:
-                buf = 1.00
+                buf = 1.50
             else:
-                buf = max(1.00, min(2.50, base_p * 0.025))
+                buf = max(1.50, min(3.50, base_p * 0.035))
 
             raw_limit = base_p + buf
 
@@ -8157,9 +8196,9 @@ class StraddleManager:
                 limit_price = round_to_tick(raw_limit, symbol=contract.get("trading_symbol", ""), instrument_key=contract.get("instrument_key", ""))
             else:
                 effective_order_type = "LIMIT"
-                # Ultra-tight marketable spread buffer (0.15 - 0.40 pts) to match best bid/ask immediately (<5ms)
-                # without drifting away from candle close reference price
-                marketable_buf = max(0.15, min(0.40, ltp * 0.005))
+                # Marketable spread buffer (0.50 - 3.00 pts / 2%) to cross bid/ask immediately at market open
+                # without drifting outside LPP bands
+                marketable_buf = max(0.50, min(3.00, ltp * 0.02))
                 limit_price = round_to_tick(ltp - marketable_buf if side == "SELL" else ltp + marketable_buf, symbol=contract.get("trading_symbol", ""), instrument_key=contract.get("instrument_key", ""))
 
         # Guarantee strict positive price floor for Limit orders to eliminate any 0-price rejection
@@ -8335,9 +8374,9 @@ class StraddleManager:
         # Live Broker fill synchronization and hedge guard
         placed_oid = str(order_res.get("order_id") or "")
         if order_res.get("success") and exec_mode == "LIVE_BROKER" and placed_oid and not placed_oid.startswith("PAPER_") and not placed_oid.startswith("ORD_"):
-            # For BUY hedges, poll fast (2.5s) and chase-modify with fresh Ask if resting open before giving up
-            timeout_sec = 2.5 if is_buy_hedge else 12.0
-            fill_res = broker.wait_for_order_fill(placed_oid, timeout_sec=timeout_sec, poll_interval_sec=0.025)
+            # For BUY hedges, poll ultra-fast (0.6s) and chase-modify with fresh Ask if resting open
+            timeout_sec = 0.6 if is_buy_hedge else 12.0
+            fill_res = broker.wait_for_order_fill(placed_oid, timeout_sec=timeout_sec, poll_interval_sec=0.035)
             t_fill_perf = time.perf_counter()
 
             def _is_resting_timeout(f_res: Dict[str, Any]) -> bool:
@@ -8363,7 +8402,7 @@ class StraddleManager:
                         fq = fresh_q_map.get(contract["instrument_key"], {})
                         f_ask = float(fq.get("ask") or fq.get("last_price") or fq.get("ltp") or 0.0)
                         if f_ask > 0:
-                            c_buf = 0.30 if f_ask < 5.0 else (0.60 if f_ask < 20.0 else max(1.00, min(3.00, f_ask * 0.03)))
+                            c_buf = 0.40 if f_ask < 5.0 else (0.80 if f_ask < 20.0 else max(1.20, min(3.50, f_ask * 0.04)))
                             c_buf *= (1.0 + 0.5 * chase_step)
                             raw_chase = f_ask + c_buf
                             hi_rng = float(fq.get("high_price_range") or fq.get("upper_circuit_limit") or 0.0)
@@ -8376,7 +8415,7 @@ class StraddleManager:
                                 last_limit = chase_limit
                     except Exception as e_ch:
                         logger.debug(f"[Hedge Chase #{chase_step}] Note: {e_ch}")
-                    fill_res = broker.wait_for_order_fill(placed_oid, timeout_sec=2.5, poll_interval_sec=0.025)
+                    fill_res = broker.wait_for_order_fill(placed_oid, timeout_sec=0.8, poll_interval_sec=0.035)
                     t_fill_perf = time.perf_counter()
                     if fill_res.get("filled") or not _is_resting_timeout(fill_res):
                         break
@@ -18311,17 +18350,7 @@ class StraddleManager:
 
         all_active_keys = set()
         with _ENGINE_LOCK:
-            active_strat = self.get_strategy(self._active_strategy_id)
             und = self.get_active_underlying()
-            spot_price = self._get_underlying_spot_price(und)
-            step = STRIKE_STEPS.get(und.upper(), 50)
-            atm_strike = round(spot_price / step) * step if spot_price > 0 else 0.0
-
-            self._state["underlying_spot"] = spot_price
-            self._state["underlying_symbol"] = und
-            self._state["underlying_atm_strike"] = atm_strike
-            self._state["last_tick_time"] = now_ist_str()
-            
             is_terminated = (self._state.get("status") == "TERMINATED")
             any_enabled = any(s.get("enabled", False) or any(p.get("status") == "OPEN" for p in s.get("positions", [])) for s in self._strategies)
             self._state["algo_running"] = (not is_terminated and any_enabled)
@@ -18335,10 +18364,17 @@ class StraddleManager:
                     if ik:
                         all_active_keys.add(ik)
 
-        # Fetch live quotes OUTSIDE the engine lock so web requests (/api/straddle/state) are never starved or frozen!
+        # Resolve spot price & live quotes OUTSIDE _ENGINE_LOCK so start/toggle/API requests are never blocked
+        spot_price = self._get_underlying_spot_price(und)
+        step = STRIKE_STEPS.get(und.upper(), 50)
+        atm_strike = round(spot_price / step) * step if spot_price > 0 else 0.0
         live_p_map, live_q_map = self._fetch_live_quotes(list(all_active_keys)) if all_active_keys else ({}, {})
 
         with _ENGINE_LOCK:
+            self._state["underlying_spot"] = spot_price
+            self._state["underlying_symbol"] = und
+            self._state["underlying_atm_strike"] = atm_strike
+            self._state["last_tick_time"] = now_ist_str()
             ist_now_dt = now_ist()
             now_sec = ist_now_dt.hour * 3600 + ist_now_dt.minute * 60 + ist_now_dt.second
             now_t = ist_now_dt.strftime("%H:%M:%S")
