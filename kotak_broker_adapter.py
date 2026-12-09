@@ -411,6 +411,7 @@ class BaseBrokerAdapter:
         price: float = 0.0,
         trigger_price: float = 0.0,
         tag: str = "straddle_algo",
+        mkt_max_buffer_inr: Optional[float] = None,
     ) -> Dict[str, Any]:
         raise NotImplementedError
 
@@ -556,7 +557,8 @@ class KotakNeoBrokerAdapter(BaseBrokerAdapter):
         tick_size: float = 0.05,
         retry_depth: int = 0,
         symbol: str = "",
-        instrument_key: str = ""
+        instrument_key: str = "",
+        mkt_max_buffer_inr: Optional[float] = None,
     ) -> Dict[str, Any]:
         """Places a single slice order with Kotak Neo API and confirms RMS status."""
         clean_tt = "B" if transaction_type.upper() in ("BUY", "B") else "S"
@@ -602,18 +604,19 @@ class KotakNeoBrokerAdapter(BaseBrokerAdapter):
             if p_flt <= 0:
                 p_flt = _fast_ltp_lookup()
 
+            mkt_cap = max(1.0, float(mkt_max_buffer_inr)) if mkt_max_buffer_inr is not None else 15.0
             if clean_tt == "B":
-                # Marketable Buy limit order: Tighter scaled buffer so order executes immediately without sweeping thin wicks
+                # Marketable Buy limit order: scaled buffer so order crosses ask immediately without sweeping thin wicks
                 if p_flt > 0:
-                    buf = 0.25 if p_flt < 5.0 else (0.40 if p_flt < 20.0 else max(0.50, min(3.0, p_flt * 0.015)))
+                    buf = 0.25 if p_flt < 5.0 else (0.60 if p_flt < 20.0 else max(1.00, min(mkt_cap, p_flt * 0.035)))
                     mkt_price = p_flt + buf
                 else:
                     mkt_price = 5.0  # Safe non-zero fallback instead of 100.0
                 clean_price = str(round_to_tick(max(0.05, mkt_price), tick_size=tick_size))
             else:
-                # Marketable Sell limit order: Tighter scaled buffer so order executes immediately without sweeping thin wicks
+                # Marketable Sell limit order: scaled buffer so order crosses bid immediately even during opening volatility
                 if p_flt > 0:
-                    buf = 0.25 if p_flt < 5.0 else (0.40 if p_flt < 20.0 else max(0.50, min(3.0, p_flt * 0.015)))
+                    buf = 0.25 if p_flt < 5.0 else (0.60 if p_flt < 20.0 else max(1.00, min(mkt_cap, p_flt * 0.035)))
                     mkt_price = max(0.05, p_flt - buf)
                 else:
                     mkt_price = 0.05
@@ -1066,6 +1069,7 @@ class KotakNeoBrokerAdapter(BaseBrokerAdapter):
         price: float = 0.0,
         trigger_price: float = 0.0,
         tag: str = "straddle_algo",
+        mkt_max_buffer_inr: Optional[float] = None,
     ) -> Dict[str, Any]:
         if _is_kotak_disconnected():
             logger.warning(
@@ -1144,7 +1148,8 @@ class KotakNeoBrokerAdapter(BaseBrokerAdapter):
                 segment=segment,
                 tick_size=tick_size,
                 symbol=symbol,
-                instrument_key=instrument_key
+                instrument_key=instrument_key,
+                mkt_max_buffer_inr=mkt_max_buffer_inr,
             )
 
         # Execute multiple slices concurrently at sub-millisecond speed using pre-warmed worker pool
@@ -2352,6 +2357,7 @@ class PaperBrokerAdapter(BaseBrokerAdapter):
         price: float = 0.0,
         trigger_price: float = 0.0,
         tag: str = "straddle_algo",
+        mkt_max_buffer_inr: Optional[float] = None,
     ) -> Dict[str, Any]:
         with self._lock:
             canonical_symbol = _resolve_kotak_trading_symbol(symbol, instrument_key)

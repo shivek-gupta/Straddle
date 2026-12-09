@@ -291,6 +291,46 @@
             desc: "Optional extra wait (in seconds) after BUY hedges fill before punching SELL legs. 0s dispatches immediately upon fill confirmation.",
             example: "Keep 0s for fastest execution; use 1–2s only if your broker RMS takes extra time to credit hedge margin."
         },
+        "cfgEntryBidAskAnchor": {
+            title: "Anchor SELL/BUY Limit to Live Bid/Ask",
+            desc: "Anchors SELL entry limit prices to min(LTP, Best Bid) and BUY entry limit prices to max(LTP, Best Ask) instead of LTP alone. Prevents orders from resting behind a widening spread at market open.",
+            example: "At 09:15:01, if PE LTP is ₹190 but Best Bid has already dropped to ₹178, anchoring to Bid ensures your SELL limit crosses ₹178 immediately instead of sitting unfilled at ₹180.50."
+        },
+        "cfgEntryChaseEnabled": {
+            title: "Auto-Chase Unfilled Main Entry Orders",
+            desc: "If a main CE/PE entry order rests open on the exchange past the initial wait window, automatically fetches fresh Bid/Ask and modifies the limit price to sweep the book immediately.",
+            example: "If 25950 PE SELL rests open for 450 ms, the engine modifies the limit price down to fresh Bid minus buffer so it fills by 09:15:01 instead of waiting 6+ seconds."
+        },
+        "cfgEntryChaseWaitMs": {
+            title: "Wait Before Chase (ms)",
+            desc: "Milliseconds to wait for the initial main entry order to fill before triggering the first automatic limit-price modification (150–3000 ms).",
+            example: "450 ms gives normal instant fills time to confirm, while catching any resting order within half a second."
+        },
+        "cfgEntryChaseMaxSteps": {
+            title: "Max Chase Modify Attempts",
+            desc: "Maximum number of modify_order price steps the engine will attempt on an unfilled main entry order (1–6 attempts).",
+            example: "With 3 steps at ~600 ms each, an order actively chases the live Bid/Ask for up to ~2.2 seconds."
+        },
+        "cfgMktMaxBufferInr": {
+            title: "Marketable Limit Max Buffer Cap (₹)",
+            desc: "Maximum rupee buffer (₹) applied when converting Market orders (or Marketable Limits) on Kotak Neo, clamped safely inside exchange LPP/circuit limits. Higher values prevent resting orders during 09:15:01 volatility.",
+            example: "Default ₹15 lets a ₹200 option use a ~3.5% (₹7) buffer instead of the old ₹3 cap, ensuring instant fills even on fast opening ticks."
+        },
+        "cfgLegDispatchStaggerMs": {
+            title: "Multi-Leg Dispatch Stagger (ms)",
+            desc: "Micro-delay in milliseconds between dispatching simultaneous CE and PE legs (0–150 ms) to avoid Kotak Neo RMS concurrency locks while keeping execution sub-second.",
+            example: "15 ms (default) fires CE and PE nearly simultaneously while avoiding session lock errors; 0 ms fires both in parallel."
+        },
+        "cfgPrecisionEntryTrigger": {
+            title: "Precision Pre-Scheduled Start Trigger",
+            desc: "Arms a dedicated sub-second timer ~5 seconds before Start Time that bypasses the main polling loop and pre-warms auth/TLS ahead of time for exact 09:15:00 execution.",
+            example: "Eliminates the ~1.0s startup lag at 09:15:00 so hedges and straddle legs dispatch within milliseconds of market open."
+        },
+        "cfgEntryStartOffsetMs": {
+            title: "Start Time Execution Offset (ms)",
+            desc: "Millisecond delay after Start Time (0–2000 ms) before the Precision Trigger fires orders. A small offset lets NSE's first continuous-session bid/ask tick populate.",
+            example: "250 ms fires at 09:15:00.250—fast enough to finish all 4 legs by 09:15:01, while avoiding stale 09:08 pre-open quotes at 09:15:00.000."
+        },
         "cfgExitOrderType": {
             title: "Exit Order Type",
             desc: "Order type used when squaring off legs on SL, Target, or End Time: Limit (with exit buffer) or Market (Marketable Limit).",
@@ -638,6 +678,14 @@
             ["cfgEntryMarketTimeoutSec", "cfgEntryMarketTimeoutSec"],
             ["cfgEntryDelaySide", "cfgEntryDelaySide"],
             ["cfgEntryDelaySec", "cfgEntryDelaySec"],
+            ["cfgEntryBidAskAnchor", "cfgEntryBidAskAnchor"],
+            ["cfgEntryChaseEnabled", "cfgEntryChaseEnabled"],
+            ["cfgEntryChaseWaitMs", "cfgEntryChaseWaitMs"],
+            ["cfgEntryChaseMaxSteps", "cfgEntryChaseMaxSteps"],
+            ["cfgMktMaxBufferInr", "cfgMktMaxBufferInr"],
+            ["cfgLegDispatchStaggerMs", "cfgLegDispatchStaggerMs"],
+            ["cfgPrecisionEntryTrigger", "cfgPrecisionEntryTrigger"],
+            ["cfgEntryStartOffsetMs", "cfgEntryStartOffsetMs"],
             ["cfgExitOrderType", "cfgExitOrderType"],
             ["cfgExitBufferType", "cfgExitBufferType"],
             ["cfgExitBufferVal", "cfgExitBufferVal"],

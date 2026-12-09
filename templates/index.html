@@ -2657,6 +2657,62 @@
                                         <input type="number" id="cfgEntryDelaySec" class="straddle-input" value="0"
                                             min="0" max="60">
                                     </div>
+                                    <div
+                                        style="margin-top:10px; padding-top:10px; border-top:1px dashed rgba(56,189,248,0.2);">
+                                        <div
+                                            style="font-size:11px; font-weight:700; color:#38bdf8; margin-bottom:8px; text-transform:uppercase; letter-spacing:0.4px;">
+                                            ⚡ Ultra-Low-Latency &amp; Open Execution</div>
+                                        <div class="straddle-form-group" style="margin-bottom:8px;">
+                                            <label
+                                                style="display:flex; align-items:center; gap:8px; cursor:pointer; font-size:12px;">
+                                                <input type="checkbox" id="cfgEntryBidAskAnchor" checked>
+                                                <span>Anchor SELL/BUY Limit to Live Bid/Ask</span>
+                                            </label>
+                                        </div>
+                                        <div class="straddle-form-group" style="margin-bottom:8px;">
+                                            <label
+                                                style="display:flex; align-items:center; gap:8px; cursor:pointer; font-size:12px;">
+                                                <input type="checkbox" id="cfgEntryChaseEnabled" checked>
+                                                <span>Auto-Chase Unfilled Main Entry Orders (Modify Limit)</span>
+                                            </label>
+                                        </div>
+                                        <div style="display:flex; gap:10px;">
+                                            <div class="straddle-form-group" style="flex:1;">
+                                                <label>Wait before chase (ms):</label>
+                                                <input type="number" id="cfgEntryChaseWaitMs" class="straddle-input"
+                                                    value="450" min="150" max="3000" step="50">
+                                            </div>
+                                            <div class="straddle-form-group" style="flex:1;">
+                                                <label>Max chase steps:</label>
+                                                <input type="number" id="cfgEntryChaseMaxSteps" class="straddle-input"
+                                                    value="3" min="1" max="6">
+                                            </div>
+                                        </div>
+                                        <div style="display:flex; gap:10px;">
+                                            <div class="straddle-form-group" style="flex:1;">
+                                                <label>Marketable buffer cap (₹):</label>
+                                                <input type="number" id="cfgMktMaxBufferInr" class="straddle-input"
+                                                    value="15" min="1" max="50" step="0.5">
+                                            </div>
+                                            <div class="straddle-form-group" style="flex:1;">
+                                                <label>Leg dispatch stagger (ms):</label>
+                                                <input type="number" id="cfgLegDispatchStaggerMs" class="straddle-input"
+                                                    value="15" min="0" max="150" step="5">
+                                            </div>
+                                        </div>
+                                        <div class="straddle-form-group" style="margin-bottom:8px;">
+                                            <label
+                                                style="display:flex; align-items:center; gap:8px; cursor:pointer; font-size:12px;">
+                                                <input type="checkbox" id="cfgPrecisionEntryTrigger" checked>
+                                                <span>Precision Pre-Scheduled Start Trigger (Sub-Second)</span>
+                                            </label>
+                                        </div>
+                                        <div class="straddle-form-group">
+                                            <label>Start time execution offset (ms):</label>
+                                            <input type="number" id="cfgEntryStartOffsetMs" class="straddle-input"
+                                                value="250" min="0" max="2000" step="50">
+                                        </div>
+                                    </div>
                                 </div>
 
                                 <div

@@ -7365,9 +7365,13 @@ class StraddleManager:
             if isinstance(strat.get("advanced_settings"), dict):
                 adv.update(strat["advanced_settings"])
 
-            # Pre-warm Kotak broker session
+            # Pre-warm Kotak broker session & verify 2FA readiness ahead of start_time
             try:
                 kotak_auth.warm_up_connection()
+                self._last_warm_ts = time.time()
+                cli_pw = kotak_auth.get_authenticated_client(force=False)
+                if cli_pw is not None and kotak_auth.is_client_trading_ready(cli_pw):
+                    self._last_auth_ready_ts = time.time()
             except Exception:
                 pass
 
@@ -7521,17 +7525,21 @@ class StraddleManager:
                     return
 
                 # Pre-flight check: ensure active, verified 2FA trading session before dispatching orders
+                # Skip synchronous re-verification if pre-warming confirmed readiness within last 15s
                 cli = kotak_auth.get_authenticated_client(force=False)
-                if cli is None or not kotak_auth.is_client_trading_ready(cli):
-                    cli = kotak_auth.get_authenticated_client(force=True)
-                if cli is None or not kotak_auth.is_client_trading_ready(cli):
-                    auth_err = kotak_auth.get_last_auth_error() or "Kotak Neo authentication failed (2FA incomplete). Please check credentials in Settings."
-                    self._log_event(f"[{strat.get('name')}] Strategy entry aborted: {auth_err}", level="ERROR")
-                    strat["entry_error"] = auth_err
-                    strat["status"] = "ENTRY_FAILED"
-                    strat["_entry_in_progress"] = False
-                    self._save_strategies()
-                    return
+                recently_verified = (time.time() - getattr(self, "_last_auth_ready_ts", 0.0)) < 15.0
+                if cli is None or (not recently_verified and not kotak_auth.is_client_trading_ready(cli)):
+                    if cli is None or not kotak_auth.is_client_trading_ready(cli):
+                        cli = kotak_auth.get_authenticated_client(force=True)
+                    if cli is None or not kotak_auth.is_client_trading_ready(cli):
+                        auth_err = kotak_auth.get_last_auth_error() or "Kotak Neo authentication failed (2FA incomplete). Please check credentials in Settings."
+                        self._log_event(f"[{strat.get('name')}] Strategy entry aborted: {auth_err}", level="ERROR")
+                        strat["entry_error"] = auth_err
+                        strat["status"] = "ENTRY_FAILED"
+                        strat["_entry_in_progress"] = False
+                        self._save_strategies()
+                        return
+                    self._last_auth_ready_ts = time.time()
 
             legs_cfg = strat.get("legs") or strat.get("strategy", {}).get("legs", [])
             if not legs_cfg:
@@ -7731,11 +7739,15 @@ class StraddleManager:
             entry_delay_side = str(adv.get("entry_order_delay_side") or adv.get("entry_delay_side") or "Delay entry of Sell positions")
             entry_delay_sec = float(adv.get("entry_order_delay_sec") or adv.get("entry_delay_sec") or 0)
 
-            # Pre-warm connection right before order transmission for sub-millisecond execution
-            try:
-                kotak_auth.warm_up_connection()
-            except Exception:
-                pass
+            # Pre-warm connection right before order transmission only if not recently warmed
+            if (time.time() - getattr(self, "_last_warm_ts", 0.0)) >= 15.0:
+                try:
+                    kotak_auth.warm_up_connection()
+                    self._last_warm_ts = time.time()
+                except Exception:
+                    pass
+
+            stagger_sec = max(0.0, min(0.15, float(adv.get("leg_dispatch_stagger_ms") if adv.get("leg_dispatch_stagger_ms") is not None else 15) / 1000.0))
 
             # INVIOLABLE SAFETY DIRECTIVE:
             # Strictly under no conditions are Sell legs executed before Buy (Hedge) legs!
@@ -7744,9 +7756,9 @@ class StraddleManager:
             if buy_legs:
                 def _exec_buy_item(b_idx, b_item):
                     try:
-                        # Micro-stagger simultaneous hedge buys (40ms) to avoid Kotak Neo per-session RMS concurrency locks at 09:15:01
-                        if b_idx > 0 and mode.upper() in ("LIVE", "LIVE_BROKER", "KOTAK"):
-                            time.sleep(min(0.12, b_idx * 0.04))
+                        # Configurable micro-stagger between simultaneous hedge buys to avoid Kotak Neo RMS locks
+                        if b_idx > 0 and stagger_sec > 0 and mode.upper() in ("LIVE", "LIVE_BROKER", "KOTAK"):
+                            time.sleep(min(0.15, b_idx * stagger_sec))
                         res_p = _place_single(b_item)
                         if (not res_p or res_p.get("status") == "ERROR") and mode.upper() in ("LIVE", "LIVE_BROKER", "KOTAK"):
                             err_txt = (res_p.get("error_message") or res_p.get("error") or "").lower() if res_p else ""
@@ -7873,6 +7885,10 @@ class StraddleManager:
                                 if ch_oid and str(ch_oid) not in buy_oids:
                                     buy_oids.append(str(ch_oid))
 
+                # Overlap Phase 2 sell-leg quote refresh with hedge fill polling so Phase 2 starts with 0ms quote lag
+                sell_keys = [s["contract"]["instrument_key"] for s in sell_legs if s.get("contract", {}).get("instrument_key")] if sell_legs else []
+                sell_quote_fut = _PERSISTENT_LEG_POOL.submit(self._fetch_live_quotes, sell_keys) if (sell_keys and entry_delay_sec <= 0) else None
+
                 if buy_oids and mode.upper() in ("LIVE", "LIVE_BROKER", "KOTAK"):
                     all_buys_filled = True
                     unfilled_reasons = []
@@ -7909,23 +7925,32 @@ class StraddleManager:
 
             # Phase 2: Execute Sell legs in parallel (immediately if entry_delay_sec == 0)
             if sell_legs:
-                # Pre-fetch ultra-fresh quotes specifically for short legs right before firing orders
-                # Eliminates stale quotes from pre-hedge phase and guarantees sub-millisecond pricing
-                sell_keys = [s["contract"]["instrument_key"] for s in sell_legs if s.get("contract", {}).get("instrument_key")]
-                if sell_keys:
+                # Use overlapped quote refresh if available, otherwise fetch fresh quotes now
+                if buy_legs and 'sell_quote_fut' in locals() and sell_quote_fut is not None:
                     try:
-                        fresh_prices, fresh_quotes = self._fetch_live_quotes(sell_keys)
+                        fresh_prices, fresh_quotes = sell_quote_fut.result(timeout=1.5)
                         if fresh_prices:
                             cached_prices.update(fresh_prices)
                         if fresh_quotes:
                             cached_quotes.update(fresh_quotes)
                     except Exception as e_rf:
-                        logger.debug(f"Fresh quote refresh before short sell legs notice: {e_rf}")
+                        logger.debug(f"Overlapped sell quote refresh notice: {e_rf}")
+                else:
+                    sell_keys = [s["contract"]["instrument_key"] for s in sell_legs if s.get("contract", {}).get("instrument_key")]
+                    if sell_keys:
+                        try:
+                            fresh_prices, fresh_quotes = self._fetch_live_quotes(sell_keys)
+                            if fresh_prices:
+                                cached_prices.update(fresh_prices)
+                            if fresh_quotes:
+                                cached_quotes.update(fresh_quotes)
+                        except Exception as e_rf:
+                            logger.debug(f"Fresh quote refresh before short sell legs notice: {e_rf}")
 
                 def _exec_sell_item(s_idx, s_item):
                     try:
-                        if s_idx > 0 and mode.upper() in ("LIVE", "LIVE_BROKER", "KOTAK"):
-                            time.sleep(min(0.12, s_idx * 0.04))
+                        if s_idx > 0 and stagger_sec > 0 and mode.upper() in ("LIVE", "LIVE_BROKER", "KOTAK"):
+                            time.sleep(min(0.15, s_idx * stagger_sec))
                         res_s = _place_single(s_item)
                         if (not res_s or res_s.get("status") == "ERROR") and mode.upper() in ("LIVE", "LIVE_BROKER", "KOTAK"):
                             err_txt = (res_s.get("error_message") or res_s.get("error") or "").lower() if res_s else ""
@@ -8171,6 +8196,11 @@ class StraddleManager:
         order_type_cfg = adv.get("entry_order_type", "Limit")
         buffer_val = float(adv.get("entry_buffer_value") or adv.get("entry_buffer_val") or 5.0)
         buffer_type = str(adv.get("entry_buffer_type", "Percentage"))
+        bid_ask_anchor = adv.get("entry_bid_ask_anchor", True) is not False
+        mkt_cap_inr = max(1.0, float(adv.get("mkt_max_buffer_inr") if adv.get("mkt_max_buffer_inr") is not None else 15.0))
+        entry_chase_enabled = adv.get("entry_chase_enabled", True) is not False
+        entry_chase_wait_ms = max(150, min(3000, int(adv.get("entry_chase_wait_ms") if adv.get("entry_chase_wait_ms") is not None else 450)))
+        entry_chase_max_steps = max(1, min(6, int(adv.get("entry_chase_max_steps") if adv.get("entry_chase_max_steps") is not None else 3)))
 
         # Hedge Order Type Execution (Quantiply Parity: Instant Zero-Delay Fill)
         # In NSE F&O, pure Market orders on options are disallowed by Kotak Neo core RMS ('error from core').
@@ -8214,21 +8244,45 @@ class StraddleManager:
             limit_price = round_to_tick(raw_limit, symbol=contract.get("trading_symbol", ""), instrument_key=contract.get("instrument_key", ""))
         else:
             effective_order_type = "LIMIT" if "Limit" in order_type_cfg else "MARKET"
+            # Anchor SELL to live best_bid (or min(ltp, bid)) and BUY to live best_ask (or max(ltp, ask))
+            # so opening-second spread widening never leaves the order resting behind the market.
+            anchor_p = ltp
+            if bid_ask_anchor:
+                if side == "SELL":
+                    best_bid = float(q.get("bid") or 0.0)
+                    if best_bid > 0.0:
+                        anchor_p = min(ltp, best_bid) if ltp > 0.0 else best_bid
+                else:
+                    best_ask = float(q.get("ask") or 0.0)
+                    if best_ask > 0.0:
+                        anchor_p = max(ltp, best_ask) if ltp > 0.0 else best_ask
+
             if effective_order_type == "LIMIT":
                 if "Points" in buffer_type:
-                    effective_buf = max(buffer_val, 0.20 if (side == "BUY" and ltp < 15.0) else (0.15 if side == "SELL" else 0.05))
-                    raw_limit = ltp + effective_buf if side == "BUY" else max(0.05, ltp - effective_buf)
+                    effective_buf = max(buffer_val, 0.20 if (side == "BUY" and anchor_p < 15.0) else (0.15 if side == "SELL" else 0.05))
+                    raw_limit = anchor_p + effective_buf if side == "BUY" else max(0.05, anchor_p - effective_buf)
                 else:
-                    pct_buf = ltp * (max(buffer_val, 0.5 if side == "SELL" else 0.25) / 100.0)
-                    effective_buf = max(pct_buf, 0.20 if (side == "BUY" and ltp < 15.0) else (0.15 if side == "SELL" else 0.05))
-                    raw_limit = ltp + effective_buf if side == "BUY" else max(0.05, ltp - effective_buf)
-                limit_price = round_to_tick(raw_limit, symbol=contract.get("trading_symbol", ""), instrument_key=contract.get("instrument_key", ""))
+                    pct_buf = anchor_p * (max(buffer_val, 0.5 if side == "SELL" else 0.25) / 100.0)
+                    effective_buf = max(pct_buf, 0.20 if (side == "BUY" and anchor_p < 15.0) else (0.15 if side == "SELL" else 0.05))
+                    raw_limit = anchor_p + effective_buf if side == "BUY" else max(0.05, anchor_p - effective_buf)
             else:
                 effective_order_type = "LIMIT"
-                # Marketable spread buffer (0.50 - 3.00 pts / 2%) to cross bid/ask immediately at market open
+                # Marketable spread buffer capped by configurable mkt_max_buffer_inr to cross bid/ask immediately
                 # without drifting outside LPP bands
-                marketable_buf = max(0.50, min(3.00, ltp * 0.02))
-                limit_price = round_to_tick(ltp - marketable_buf if side == "SELL" else ltp + marketable_buf, symbol=contract.get("trading_symbol", ""), instrument_key=contract.get("instrument_key", ""))
+                marketable_buf = max(1.00, min(mkt_cap_inr, anchor_p * 0.035))
+                raw_limit = (anchor_p - marketable_buf) if side == "SELL" else (anchor_p + marketable_buf)
+
+            # Clamp within exchange Daily Price Range / circuit limits if present in quote
+            if side == "SELL":
+                low_range = float(q.get("low_price_range") or q.get("lower_circuit_limit") or 0.0)
+                if low_range > 0 and raw_limit <= low_range:
+                    raw_limit = low_range + 0.05
+            else:
+                high_range = float(q.get("high_price_range") or q.get("upper_circuit_limit") or 0.0)
+                if high_range > 0 and raw_limit >= high_range:
+                    raw_limit = max(0.05, high_range - 0.05)
+
+            limit_price = round_to_tick(max(0.05, raw_limit), symbol=contract.get("trading_symbol", ""), instrument_key=contract.get("instrument_key", ""))
 
         # Guarantee strict positive price floor for Limit orders to eliminate any 0-price rejection
         if effective_order_type == "LIMIT":
@@ -8259,7 +8313,8 @@ class StraddleManager:
                     product=prod,
                     order_type=effective_order_type,
                     price=limit_price if effective_order_type == "LIMIT" else 0.0,
-                    tag=tag_str
+                    tag=tag_str,
+                    mkt_max_buffer_inr=mkt_cap_inr,
                 )
                 slice_ack = round((time.perf_counter() - t_slice_start) * 1000.0, 1)
                 if isinstance(res, dict) and "ack_ms" not in res:
@@ -8385,6 +8440,7 @@ class StraddleManager:
                 order_type=effective_order_type,
                 price=limit_price if effective_order_type == "LIMIT" else 0.0,
                 tag=f"{tag_prefix}_{leg_cfg.get('id', 'leg')[:4]}",
+                mkt_max_buffer_inr=mkt_cap_inr,
             )
             order_ack_ms = round((time.perf_counter() - t_order_send_start) * 1000.0, 1)
             if "ack_ms" not in order_res:
@@ -8403,8 +8459,9 @@ class StraddleManager:
         # Live Broker fill synchronization and hedge guard
         placed_oid = str(order_res.get("order_id") or "")
         if order_res.get("success") and exec_mode == "LIVE_BROKER" and placed_oid and not placed_oid.startswith("PAPER_") and not placed_oid.startswith("ORD_"):
-            # For BUY hedges, poll ultra-fast (0.6s) and chase-modify with fresh Ask if resting open
-            timeout_sec = 0.6 if is_buy_hedge else 12.0
+            # For BUY hedges, poll ultra-fast (0.6s) and chase-modify with fresh Ask if resting open.
+            # For Main Entry legs, if entry_chase_enabled is True, poll fast (entry_chase_wait_ms) and chase-modify with fresh Bid/Ask!
+            timeout_sec = 0.6 if is_buy_hedge else ((entry_chase_wait_ms / 1000.0) if entry_chase_enabled else 12.0)
             fill_res = broker.wait_for_order_fill(placed_oid, timeout_sec=timeout_sec, poll_interval_sec=0.035)
             t_fill_perf = time.perf_counter()
 
@@ -8445,6 +8502,45 @@ class StraddleManager:
                     except Exception as e_ch:
                         logger.debug(f"[Hedge Chase #{chase_step}] Note: {e_ch}")
                     fill_res = broker.wait_for_order_fill(placed_oid, timeout_sec=0.8, poll_interval_sec=0.035)
+                    t_fill_perf = time.perf_counter()
+                    if fill_res.get("filled") or not _is_resting_timeout(fill_res):
+                        break
+
+            if not is_buy_hedge and entry_chase_enabled and _is_resting_timeout(fill_res):
+                last_limit = float(limit_price or 0.0)
+                for chase_step in range(1, entry_chase_max_steps + 1):
+                    try:
+                        _, fresh_q_map = self._fetch_live_quotes([contract["instrument_key"]])
+                        fq = fresh_q_map.get(contract["instrument_key"], {})
+                        if side == "SELL":
+                            f_bid = float(fq.get("bid") or fq.get("last_price") or fq.get("ltp") or 0.0)
+                            if f_bid > 0:
+                                c_buf = 0.40 if f_bid < 5.0 else (0.80 if f_bid < 20.0 else max(1.50, min(mkt_cap_inr, f_bid * (0.03 + 0.015 * chase_step))))
+                                raw_chase = max(0.05, f_bid - c_buf)
+                                lo_rng = float(fq.get("low_price_range") or fq.get("lower_circuit_limit") or 0.0)
+                                if lo_rng > 0 and raw_chase <= lo_rng:
+                                    raw_chase = lo_rng + 0.05
+                                chase_limit = round_to_tick(max(0.05, raw_chase), symbol=contract.get("trading_symbol", ""), instrument_key=contract.get("instrument_key", ""))
+                                if last_limit <= 0 or chase_limit < last_limit:
+                                    logger.info(f"[Entry Chase #{chase_step}] {contract['trading_symbol']} SELL order {placed_oid} resting @ ₹{last_limit:.2f}; modifying limit to ₹{chase_limit:.2f} (Bid ₹{f_bid:.2f})...")
+                                    broker.modify_order(placed_oid, price=chase_limit, order_type="LIMIT")
+                                    last_limit = chase_limit
+                        else:
+                            f_ask = float(fq.get("ask") or fq.get("last_price") or fq.get("ltp") or 0.0)
+                            if f_ask > 0:
+                                c_buf = 0.40 if f_ask < 5.0 else (0.80 if f_ask < 20.0 else max(1.50, min(mkt_cap_inr, f_ask * (0.03 + 0.015 * chase_step))))
+                                raw_chase = f_ask + c_buf
+                                hi_rng = float(fq.get("high_price_range") or fq.get("upper_circuit_limit") or 0.0)
+                                if hi_rng > 0 and raw_chase >= hi_rng:
+                                    raw_chase = max(0.05, hi_rng - 0.05)
+                                chase_limit = round_to_tick(max(0.05, raw_chase), symbol=contract.get("trading_symbol", ""), instrument_key=contract.get("instrument_key", ""))
+                                if chase_limit > last_limit:
+                                    logger.info(f"[Entry Chase #{chase_step}] {contract['trading_symbol']} BUY order {placed_oid} resting @ ₹{last_limit:.2f}; modifying limit to ₹{chase_limit:.2f} (Ask ₹{f_ask:.2f})...")
+                                    broker.modify_order(placed_oid, price=chase_limit, order_type="LIMIT")
+                                    last_limit = chase_limit
+                    except Exception as e_ch:
+                        logger.debug(f"[Entry Chase #{chase_step}] Note: {e_ch}")
+                    fill_res = broker.wait_for_order_fill(placed_oid, timeout_sec=0.6, poll_interval_sec=0.035)
                     t_fill_perf = time.perf_counter()
                     if fill_res.get("filled") or not _is_resting_timeout(fill_res):
                         break
@@ -18778,6 +18874,60 @@ class StraddleManager:
                         if time.time() - last_prewarm >= 2.0:
                             strat["_last_prewarm_ts"] = time.time()
                             threading.Thread(target=self._pre_warm_strategy_entry, args=(strat,), daemon=True).start()
+
+                    # Precision sub-second start trigger: bypasses _runner_loop tick jitter & cycle-top REST quote waits
+                    if (adv_pf.get("precision_entry_trigger_enabled", True) is not False) and 0 < time_until_start <= 5 and is_enabled and not has_open_positions and not has_completed_positions and not strat.get("_manual_reset"):
+                        today_armed_s = today_ist_str()
+                        if strat.get("_precision_trigger_armed_date") != today_armed_s:
+                            strat["_precision_trigger_armed_date"] = today_armed_s
+                            offset_ms = max(0, min(2000, int(adv_pf.get("entry_start_offset_ms") if adv_pf.get("entry_start_offset_ms") is not None else 250)))
+                            def _precision_start_worker(target_strat, target_st_sec, target_offset_ms, armed_day):
+                                try:
+                                    cur_ist = now_ist()
+                                    tgt_dt = cur_ist.replace(
+                                        hour=target_st_sec // 3600,
+                                        minute=(target_st_sec % 3600) // 60,
+                                        second=target_st_sec % 60,
+                                        microsecond=0
+                                    ) + timedelta(milliseconds=target_offset_ms)
+                                    wait_s = (tgt_dt - cur_ist).total_seconds()
+                                    if wait_s > 0:
+                                        # Coarse sleep until 20ms before target, then final precise sleep
+                                        if wait_s > 0.025:
+                                            time.sleep(wait_s - 0.020)
+                                        rem_s = (tgt_dt - now_ist()).total_seconds()
+                                        if rem_s > 0:
+                                            time.sleep(rem_s)
+                                    if self._stop_event.is_set() or not self._state.get("algo_running"):
+                                        return
+                                    with _ENGINE_LOCK:
+                                        if not target_strat.get("enabled") or target_strat.get("_manual_reset") or target_strat.get("_entry_in_progress"):
+                                            return
+                                        if target_strat.get("status") != "READY" or target_strat.get("last_trade_date") == armed_day:
+                                            return
+                                        is_tog_ok, tog_reason = self.check_entry_toggles_condition(target_strat)
+                                        if not is_tog_ok:
+                                            target_strat["entry_error"] = tog_reason
+                                            return
+                                        is_pm_matched, pm_reason = self.check_premium_matching_condition(target_strat)
+                                        if not is_pm_matched:
+                                            target_strat["entry_error"] = f"Waiting for Premium Matching ({pm_reason})"
+                                            return
+                                        target_strat["entry_error"] = "-"
+                                        target_strat["status"] = "TRADE_ACTIVE"
+                                        target_strat["last_trade_date"] = armed_day
+                                        target_strat["_last_entry_attempt_ts"] = time.time()
+                                    self._log_event(
+                                        f"⚡ [Precision Start Trigger] Auto Starting '{target_strat.get('name')}' at {now_ist_ms_str()} (offset +{target_offset_ms}ms)."
+                                    )
+                                    self._execute_strategy_entry(target_strat)
+                                except Exception as e_pt:
+                                    logger.error(f"[Precision Start Trigger] Error: {e_pt}")
+                            threading.Thread(
+                                target=_precision_start_worker,
+                                args=(strat, st_sec, offset_ms, today_armed_s),
+                                daemon=True
+                            ).start()
                 elif is_after_end:
                     if not has_open_positions:
                         strat["entry_error"] = f"Trading hours ended ({et})"

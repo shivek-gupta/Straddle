@@ -1,5 +1,5 @@
 // Straddle Pro — Progressive Web App (PWA) Service Worker with Background Web Push
-const CACHE_NAME = 'straddle-pro-pwa-v2.4';
+const CACHE_NAME = 'straddle-pro-pwa-v2.5';
 
 self.addEventListener('install', (event) => {
   self.skipWaiting();

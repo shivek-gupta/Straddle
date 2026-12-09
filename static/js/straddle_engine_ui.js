@@ -8925,6 +8925,30 @@ function populateStraddleSettingsForm(s) {
     document.getElementById("cfgEntryMarketTimeoutSec").value = adv.entry_market_timeout_sec !== undefined ? adv.entry_market_timeout_sec : 0;
     document.getElementById("cfgEntryDelaySide").value = adv.entry_delay_side || adv.entry_order_delay_side || "Delay entry of Sell positions";
     document.getElementById("cfgEntryDelaySec").value = adv.entry_delay_sec !== undefined ? adv.entry_delay_sec : (adv.entry_order_delay_sec !== undefined ? adv.entry_order_delay_sec : 0);
+    if (document.getElementById("cfgEntryBidAskAnchor")) {
+        document.getElementById("cfgEntryBidAskAnchor").checked = (adv.entry_bid_ask_anchor !== false);
+    }
+    if (document.getElementById("cfgEntryChaseEnabled")) {
+        document.getElementById("cfgEntryChaseEnabled").checked = (adv.entry_chase_enabled !== false);
+    }
+    if (document.getElementById("cfgEntryChaseWaitMs")) {
+        document.getElementById("cfgEntryChaseWaitMs").value = adv.entry_chase_wait_ms !== undefined ? adv.entry_chase_wait_ms : 450;
+    }
+    if (document.getElementById("cfgEntryChaseMaxSteps")) {
+        document.getElementById("cfgEntryChaseMaxSteps").value = adv.entry_chase_max_steps !== undefined ? adv.entry_chase_max_steps : 3;
+    }
+    if (document.getElementById("cfgMktMaxBufferInr")) {
+        document.getElementById("cfgMktMaxBufferInr").value = adv.mkt_max_buffer_inr !== undefined ? adv.mkt_max_buffer_inr : 15;
+    }
+    if (document.getElementById("cfgLegDispatchStaggerMs")) {
+        document.getElementById("cfgLegDispatchStaggerMs").value = adv.leg_dispatch_stagger_ms !== undefined ? adv.leg_dispatch_stagger_ms : 15;
+    }
+    if (document.getElementById("cfgPrecisionEntryTrigger")) {
+        document.getElementById("cfgPrecisionEntryTrigger").checked = (adv.precision_entry_trigger_enabled !== false);
+    }
+    if (document.getElementById("cfgEntryStartOffsetMs")) {
+        document.getElementById("cfgEntryStartOffsetMs").value = adv.entry_start_offset_ms !== undefined ? adv.entry_start_offset_ms : 250;
+    }
 
     document.getElementById("cfgExitOrderType").value = adv.exit_order_type || "Limit (L) / Stoploss Limit (SL-L)";
     document.getElementById("cfgExitBufferType").value = adv.exit_buffer_type || "Percentage";
@@ -11229,6 +11253,14 @@ function serializeCurrentStrategySettings() {
             entry_order_delay_side: document.getElementById("cfgEntryDelaySide")?.value || "Delay entry of Sell positions",
             entry_delay_sec: isNaN(parseInt(document.getElementById("cfgEntryDelaySec")?.value, 10)) ? 0 : parseInt(document.getElementById("cfgEntryDelaySec")?.value, 10),
             entry_order_delay_sec: isNaN(parseInt(document.getElementById("cfgEntryDelaySec")?.value, 10)) ? 0 : parseInt(document.getElementById("cfgEntryDelaySec")?.value, 10),
+            entry_bid_ask_anchor: document.getElementById("cfgEntryBidAskAnchor") ? !!document.getElementById("cfgEntryBidAskAnchor").checked : true,
+            entry_chase_enabled: document.getElementById("cfgEntryChaseEnabled") ? !!document.getElementById("cfgEntryChaseEnabled").checked : true,
+            entry_chase_wait_ms: isNaN(parseInt(document.getElementById("cfgEntryChaseWaitMs")?.value, 10)) ? 450 : parseInt(document.getElementById("cfgEntryChaseWaitMs")?.value, 10),
+            entry_chase_max_steps: isNaN(parseInt(document.getElementById("cfgEntryChaseMaxSteps")?.value, 10)) ? 3 : parseInt(document.getElementById("cfgEntryChaseMaxSteps")?.value, 10),
+            mkt_max_buffer_inr: isNaN(parseFloat(document.getElementById("cfgMktMaxBufferInr")?.value)) ? 15.0 : parseFloat(document.getElementById("cfgMktMaxBufferInr")?.value),
+            leg_dispatch_stagger_ms: isNaN(parseInt(document.getElementById("cfgLegDispatchStaggerMs")?.value, 10)) ? 15 : parseInt(document.getElementById("cfgLegDispatchStaggerMs")?.value, 10),
+            precision_entry_trigger_enabled: document.getElementById("cfgPrecisionEntryTrigger") ? !!document.getElementById("cfgPrecisionEntryTrigger").checked : true,
+            entry_start_offset_ms: isNaN(parseInt(document.getElementById("cfgEntryStartOffsetMs")?.value, 10)) ? 250 : parseInt(document.getElementById("cfgEntryStartOffsetMs")?.value, 10),
             exit_order_type: document.getElementById("cfgExitOrderType")?.value || "Limit (L) / Stoploss Limit (SL-L)",
             exit_buffer_type: document.getElementById("cfgExitBufferType")?.value || "Percentage",
             exit_buffer_val: isNaN(parseFloat(document.getElementById("cfgExitBufferVal")?.value)) ? 0.1 : parseFloat(document.getElementById("cfgExitBufferVal")?.value),
