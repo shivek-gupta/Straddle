@@ -2854,24 +2854,24 @@
 
                                 <!-- Core Parameters Grid (Row 1) -->
                                 <div class="straddle-grid-3col" style="gap:14px; margin-bottom:14px;">
-                                    <!-- 1. Initial Entry Calculation Basis -->
+                                    <!-- 1. Initial Entry SL/Target Anchor -->
                                     <div class="straddle-form-group">
                                         <label
                                             style="font-size:11.5px; font-weight:700; color:#cbd5e1; margin-bottom:6px; display:block;">
-                                            Initial Entry Reference Basis:
+                                            Initial Entry SL/Target Anchor:
                                         </label>
                                         <select id="cfgRefPriceMode" class="straddle-select"
                                             style="font-weight:700; color:#38bdf8;" onchange="onRefPriceModeChange()">
                                             <option value="ENTRY_PRICE" selected>Actual Broker Fill Price (Standard - No Wait)</option>
-                                            <option value="ENTRY_CANDLE_CLOSE">Entry Minute Candle Close (AlgoTest/Stockmock Parity)</option>
+                                            <option value="ENTRY_CANDLE_CLOSE">Entry Minute Candle Close (e.g. 09:15:10 &rarr; 09:15 Close @ 09:16:00)</option>
                                             <option value="PREV_CANDLE_CLOSE">Previous 1-Min Candle Close (T-1 Close - 0ms Delay)</option>
-                                            <option value="ENTRY_CANDLE_OPEN">Entry Minute Candle Open (AlgoTest Open Parity)</option>
+                                            <option value="ENTRY_CANDLE_OPEN">Entry Minute Candle Open (e.g. 09:15:00 Open)</option>
                                             <option value="SPECIFIC_TIME">Specific Benchmark Time Candle Close (AlgoTest Parity)</option>
                                             <option value="UNDERLYING_CLOSE">Underlying Index Spot Close (AlgoTest Spot Parity)</option>
                                         </select>
                                         <div id="cfgRefPriceModeHelp"
                                             style="font-size:10px; color:#64748b; margin-top:4px;">
-                                            Calculates SL and Target directly from actual broker executed fill price.
+                                            Sets the SL &amp; Target anchor for the initial starting trade(s).
                                         </div>
                                     </div>
 
@@ -2904,24 +2904,25 @@
                                         </div>
                                     </div>
 
-                                    <!-- 3. Re-Entry Reference Basis -->
+                                    <!-- 3. Re-Entry SL/Target Anchor -->
                                     <div class="straddle-form-group">
                                         <label
                                             style="font-size:11.5px; font-weight:700; color:#cbd5e1; margin-bottom:6px; display:block;">
-                                            Re-Entry Reference Basis:
+                                            Re-Entry SL/Target Anchor:
                                         </label>
                                         <input type="checkbox" id="cfgBenchmarkInitialOnly" checked style="display:none;">
                                         <select id="cfgBenchmarkScope" class="straddle-select"
                                             style="font-weight:700; color:#f59e0b;"
                                             onchange="if (document.getElementById('cfgBenchmarkInitialOnly')) { document.getElementById('cfgBenchmarkInitialOnly').checked = (this.value === 'INITIAL_ONLY'); } if (typeof updateBenchmarkPreview === 'function') updateBenchmarkPreview();">
-                                            <option value="ALL_ENTRIES">Exit Candle Close (Stockmock Parity - Zero Extra Wait)</option>
-                                            <option value="REENTRY_CANDLE_OPEN">Next Candle Open (Re-Entry Minute Open @ :00)</option>
+                                            <option value="EXIT_CANDLE_CLOSE">Exit Minute Candle Close (e.g. exit @ 12:10:14 &rarr; 12:10 Close @ 12:11:00)</option>
+                                            <option value="REENTRY_CANDLE_OPEN">Re-Entry Minute Candle Open (Next Candle Open @ :00)</option>
                                             <option value="INITIAL_ONLY" selected>Actual Broker Fill Price (Re-Entries Use Fill Price)</option>
-                                            <option value="INHERIT_INITIAL">Inherit Initial Entry Reference (Reuse 1st Ref)</option>
+                                            <option value="REENTRY_PREV_CLOSE">Previous 1-Min Candle Close (T-1 Close - 0ms Delay)</option>
+                                            <option value="INHERIT_INITIAL">Inherit Initial Entry Anchor (Reuse 1st Ref)</option>
                                             <option value="REENTRY_CANDLE_CLOSE">Wait for Re-Entry Candle Close (+1 Min Wait)</option>
                                         </select>
                                         <div style="font-size:10px; color:#64748b; margin-top:4px;">
-                                            Sets SL/Target reference for re-entries (e.g. exit at 12:10:14 &rarr; re-entry at 12:11:00 uses 12:10 Close or 12:11 Open).
+                                            Independent SL &amp; Target anchor for all follow-up / re-entry trades.
                                         </div>
                                     </div>
                                 </div>

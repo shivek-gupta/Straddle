@@ -8980,7 +8980,9 @@ function populateStraddleSettingsForm(s) {
     if (bmTimeEl) bmTimeEl.value = adv.benchmark_time || "09:16:00";
     const bmScopeEl = document.getElementById("cfgBenchmarkScope");
     if (bmScopeEl) {
-        bmScopeEl.value = adv.benchmark_scope || (adv.benchmark_initial_only === false ? "ALL_ENTRIES" : "INITIAL_ONLY");
+        let rawScope = adv.benchmark_scope || (adv.benchmark_initial_only === false ? "EXIT_CANDLE_CLOSE" : "INITIAL_ONLY");
+        if (rawScope === "ALL_ENTRIES") rawScope = "EXIT_CANDLE_CLOSE";
+        bmScopeEl.value = rawScope;
     }
     const bmInitEl = document.getElementById("cfgBenchmarkInitialOnly");
     if (bmInitEl) bmInitEl.checked = (adv.benchmark_scope !== "ALL_ENTRIES" && adv.benchmark_initial_only !== false);
@@ -10728,15 +10730,17 @@ function updateBenchmarkPreview() {
 
     const bmDisplay = bmTime.length > 5 ? bmTime.substring(0, 5) : bmTime;
 
-    const reScopeSummary = scope === "ALL_ENTRIES"
-        ? "Re-Entries: Uses Exit Candle Close (e.g. exit @ 12:10:14 &rarr; re-entry @ 12:11:00 locks 12:10 Close immediately, 0s extra wait)"
+    const reScopeSummary = (scope === "ALL_ENTRIES" || scope === "EXIT_CANDLE_CLOSE")
+        ? "Re-Entries: Anchors to Exit Candle Close (e.g. exit @ 12:10:14 &rarr; re-entry @ 12:11:00 locks 12:10 Close immediately)"
         : (scope === "REENTRY_CANDLE_OPEN"
-            ? "Re-Entries: Uses Re-Entry Minute Open (e.g. 12:11:00 Open)"
-            : (scope === "REENTRY_CANDLE_CLOSE"
-                ? "Re-Entries: Waits +1 min for Re-Entry Minute Close (e.g. 12:11 Close @ 12:12:00)"
-                : (scope === "INHERIT_INITIAL"
-                    ? "Re-Entries: Inherits Initial Entry's locked Reference Price"
-                    : "Re-Entries: Uses Actual Broker Fill Price")));
+            ? "Re-Entries: Anchors to Re-Entry Minute Open (e.g. 12:11:00 Open)"
+            : (scope === "REENTRY_PREV_CLOSE"
+                ? "Re-Entries: Anchors to Previous Minute Close (T-1 Close, 0ms delay)"
+                : (scope === "REENTRY_CANDLE_CLOSE"
+                    ? "Re-Entries: Waits +1 min for Re-Entry Minute Close (e.g. 12:11 Close @ 12:12:00)"
+                    : (scope === "INHERIT_INITIAL"
+                        ? "Re-Entries: Inherits Initial Entry's locked Reference Price"
+                        : "Re-Entries: Anchors to Actual Broker Fill Price"))));
 
     const devText = maxDev > 0 ? ` | Deviation Cap: &plusmn;${maxDev}% vs Fill` : "";
 

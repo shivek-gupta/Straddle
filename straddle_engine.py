@@ -8909,10 +8909,16 @@ class StraddleManager:
             return candidate_p
 
         if is_re_entry:
-            if bm_scope == "INITIAL_ONLY":
+            if bm_scope in ("INITIAL_ONLY", "ENTRY_PRICE"):
                 ref_mode = "ENTRY_PRICE"
+            elif bm_scope == "EXIT_CANDLE_CLOSE":
+                ref_mode = "ENTRY_CANDLE_CLOSE"
             elif bm_scope == "REENTRY_CANDLE_OPEN":
                 ref_mode = "ENTRY_CANDLE_OPEN"
+            elif bm_scope == "REENTRY_PREV_CLOSE":
+                ref_mode = "PREV_CANDLE_CLOSE"
+            elif bm_scope == "REENTRY_CANDLE_CLOSE":
+                ref_mode = "ENTRY_CANDLE_CLOSE"
             elif bm_scope == "INHERIT_INITIAL":
                 # Stockmock parity: re-entries inherit the exact reference price of the initial leg
                 leg_id_match = leg_cfg.get("id")

@@ -406,9 +406,9 @@
 
         // ==================== SECTION 6: SL & TARGET PRICE BASIS ====================
         "cfgRefPriceMode": {
-            title: "Initial Entry Reference Basis",
-            desc: "Reference price used to compute leg SL & Target levels on Initial Entry: Actual Entry Fill, Entry 1-Min Candle Close/Open, Previous Candle Close, Specific Time Close, or Spot Close.",
-            example: "Choosing 'Entry Minute Candle Close' at 09:16:00 waits for the 09:16 candle to close at 09:17:00, then sets SL & Target from that 09:16 Close."
+            title: "Initial Entry SL/Target Anchor",
+            desc: "Independent reference price used to compute SL & Target levels ONLY for the Initial Entry trade(s): Entry Minute Candle Close, Actual Broker Fill, Previous Candle Close (T-1), Entry Candle Open, Specific Time Close, or Spot Close.",
+            example: "If algo starts at 09:15:10 with 'Entry Minute Candle Close', SL & Target anchor to the 09:15 candle close (finalized at 09:16:00), NOT 09:16 close."
         },
         "cfgBenchmarkTime": {
             title: "Benchmark Candle Time (HH:MM:SS)",
@@ -416,9 +416,9 @@
             example: "Set 09:16:00 to anchor all SL/Target percentages to the 09:16 1-minute candle close."
         },
         "grp_benchmark_scope": {
-            title: "Re-Entry Reference Basis",
-            desc: "Controls which price SL & Target are calculated from when a leg re-enters: Exit Candle Close (Stockmock parity: uses the just-closed exit candle at MM:00 with zero extra wait), Next Candle Open (MM:00 Open), Actual Broker Fill, Inherit 1st Entry Ref, or Wait +1 Min for Re-Entry Close.",
-            example: "If 25900 PE exits at 12:10:14 and re-enters at 12:11:00, 'Exit Candle Close' locks SL & Target immediately to the 12:10 Close (already finalized at 12:11:00) instead of waiting until 12:12:00."
+            title: "Re-Entry SL/Target Anchor",
+            desc: "Independent reference price used to compute SL & Target for all follow-up / re-entry trades (separate from Initial Entry): Exit Minute Candle Close, Re-Entry Minute Candle Open, Actual Broker Fill, Previous 1-Min Close (T-1), Inherit Initial Anchor, or Wait +1 Min for Re-Entry Close.",
+            example: "Set Initial Entry to 'Entry Minute Candle Close' (09:15 Close @ 09:16:00) and Re-Entry to 'Exit Minute Candle Close' (exit @ 12:10:14 -> re-entry @ 12:11:00 locks 12:10 Close immediately)."
         },
         "cfgBenchmarkInterimMode": {
             title: "Interim Protection (While Candle Forms)",
