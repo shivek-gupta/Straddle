@@ -7,6 +7,28 @@
     "use strict";
 
     const ALGO_TOOLTIPS = {
+        // ==================== SECTION 0: STRATEGY HEADER BAR ====================
+        "cfgStrategyName": {
+            title: "Algo / Strategy Name",
+            desc: "Unique display name for this strategy in the Algos list, live logs, orderbook attribution, and Telegram alerts.",
+            example: "Name it 'NIFTY 09:16 Straddle 20%' so you can instantly distinguish it from 'SENSEX Expiry Strangle'."
+        },
+        "cfgStrategyUnderlying": {
+            title: "Strategy Underlying Index / Commodity",
+            desc: "Default underlying market (NSE/BSE Index or MCX Commodity) for this strategy's legs, spot feed, and margin calibration.",
+            example: "Choose 'NIFTY 50' for NSE weekly options or 'CRUDE OIL' for MCX evening sessions."
+        },
+        "cfgStrategyExecutionMode": {
+            title: "Execution Mode (Live Broker / Paper Trading)",
+            desc: "Selects whether this strategy dispatches real orders to Kotak Neo Live or simulates fills internally using live market quotes.",
+            example: "Test a new configuration in 'Paper Trading' for 1 day, then switch to 'Kotak Neo Live' with one click."
+        },
+        "cfgStrategyShadowPaper": {
+            title: "Benchmark Latency (Shadow Paper Tracking)",
+            desc: "When enabled on a Live Broker strategy, runs a synchronized Shadow Paper leg in parallel to measure your exact broker execution latency and slippage.",
+            example: "Shows whether your live fill at ₹150.40 had ₹0.40 slippage vs the theoretical ₹150.00 tick at trigger time."
+        },
+
         // ==================== SECTION 1: POSITIONS / LEGS ====================
         "cfgSegment": {
             title: "Segment (Options / Futures)",
@@ -384,9 +406,9 @@
 
         // ==================== SECTION 6: SL & TARGET PRICE BASIS ====================
         "cfgRefPriceMode": {
-            title: "Price Calculation Basis",
-            desc: "Reference price used to compute leg SL & Target levels: Actual Entry Fill, Entry 1-Min Candle Close/Open, Previous Candle Close, Specific Time Close, or Spot Close.",
-            example: "Choosing 'Entry Minute Candle Close' matches AlgoTest/Stockmock backtests where 09:20 SL% is calculated from the 09:20 candle close."
+            title: "Initial Entry Reference Basis",
+            desc: "Reference price used to compute leg SL & Target levels on Initial Entry: Actual Entry Fill, Entry 1-Min Candle Close/Open, Previous Candle Close, Specific Time Close, or Spot Close.",
+            example: "Choosing 'Entry Minute Candle Close' at 09:16:00 waits for the 09:16 candle to close at 09:17:00, then sets SL & Target from that 09:16 Close."
         },
         "cfgBenchmarkTime": {
             title: "Benchmark Candle Time (HH:MM:SS)",
@@ -394,19 +416,19 @@
             example: "Set 09:16:00 to anchor all SL/Target percentages to the 09:16 1-minute candle close."
         },
         "grp_benchmark_scope": {
-            title: "Re-Entry Benchmark Scope",
-            desc: "Controls whether candle-close benchmark pricing applies only to Initial Entry, to All Entries & Re-entries, or inherits the 1st entry's benchmark.",
-            example: "'Initial Entry Only' uses candle close for 09:20 entry and actual fill price for faster 11:00 re-entries."
+            title: "Re-Entry Reference Basis",
+            desc: "Controls which price SL & Target are calculated from when a leg re-enters: Exit Candle Close (Stockmock parity: uses the just-closed exit candle at MM:00 with zero extra wait), Next Candle Open (MM:00 Open), Actual Broker Fill, Inherit 1st Entry Ref, or Wait +1 Min for Re-Entry Close.",
+            example: "If 25900 PE exits at 12:10:14 and re-enters at 12:11:00, 'Exit Candle Close' locks SL & Target immediately to the 12:10 Close (already finalized at 12:11:00) instead of waiting until 12:12:00."
         },
         "cfgBenchmarkInterimMode": {
-            title: "Interim Protection (During Candle Formation)",
-            desc: "Defines how your position is protected during the ~60 seconds while the benchmark 1-min candle is still forming: Actual Fill, Candle Open, or Wait for Close.",
-            example: "'Actual Traded Fill' places an immediate protective SL right after fill, then auto-modifies it once the candle closes."
+            title: "Interim Protection (While Candle Forms)",
+            desc: "Defines how your position is protected during the <60 seconds while the initial entry 1-min candle is still forming: Actual Fill, Candle Open, or Wait for Close.",
+            example: "'Actual Traded Fill' places an immediate protective SL right after fill, then auto-modifies it to the exact candle close at MM:00."
         },
         "cfgBenchmarkMaxDevPct": {
-            title: "Max Allowed Wick Deviation (%)",
-            desc: "Safety cap against illiquid candle wicks. If the 1-min candle close deviates from your fill price by more than X%, falls back to actual fill price (0 = Off).",
-            example: "Set 15% so a freak spike candle close doesn't push your SL abnormally far away."
+            title: "Max Candle-vs-Fill Deviation Cap (%)",
+            desc: "Safety cap against freak illiquid candle-close spikes. If the 1-min candle close differs from your actual traded fill price by more than X%, the reference price is capped at Fill ± X% (0 = Off, always use exact candle close).",
+            example: "You sell at ₹150, but a freak 1-tick wick closes the candle at ₹210 (+40%). With Cap = 10%, reference is capped at ₹165 (₹150 + 10%) instead of ₹210."
         },
         "cfgBenchmarkBrokerAction": {
             title: "Broker Advance Orders Action",
@@ -516,6 +538,51 @@
             title: "Use Live Option Quotes for Margin Sync",
             desc: "Uses live ATM/OTM option premiums during the Pre-Flight Margin Sync for maximum margin accuracy.",
             example: "Enabled ensures expiry-day premium drops are reflected in the pre-flight margin calculation."
+        },
+        "cfgToggleNoReEntryAfter": {
+            title: "Enable No Re-Entry After Cutoff",
+            desc: "Master switch for the 'No Re-Entry After' time cutoff. When disabled, re-entries are allowed until strategy End Time.",
+            example: "Enable and set 14:45:00 to prevent opening fresh re-entry positions in the final 45 minutes."
+        },
+        "cfgToggleMtmTarget": {
+            title: "Enable MTM Target & Lock-and-Trail",
+            desc: "Activates portfolio-level MTM profit target and Lock & Trail protection for this strategy.",
+            example: "Turn off if you only want leg-by-leg targets and an overall MTM Stoploss."
+        },
+        "cfgToggleMtmSl": {
+            title: "Enable MTM Stoploss",
+            desc: "Activates portfolio-level maximum MTM loss protection across all legs of this strategy.",
+            example: "Enable with ₹10,000 MTM SL so the whole basket exits if combined MTM hits -₹10,000."
+        },
+        "cfgCombinedPremType": {
+            title: "Combined Premium Condition Type",
+            desc: "Checks whether the sum of CE + PE premiums is Greater Than (>=) or Less Than (<=) your threshold before allowing entry.",
+            example: "Set '>= ₹350' to enter a short straddle only when combined ATM premium is rich enough (>= ₹350)."
+        },
+        "cfgCombinedPremVal": {
+            title: "Combined Premium Threshold (₹)",
+            desc: "The combined CE + PE premium value in points/rupees required to satisfy the Combined Premium filter.",
+            example: "Value = 300 with '>=' waits until ATM CE + ATM PE >= ₹300 before punching orders."
+        },
+        "cfgPremMaxDiffVal": {
+            title: "Max Premium Difference Value",
+            desc: "Maximum allowed difference between CE and PE premiums (in ₹ or %) when 'Max difference' premium matching is active.",
+            example: "Set ₹15 so CE and PE only enter when |CE - PE| <= ₹15."
+        },
+        "cfgPremCloseToVal": {
+            title: "Close-To Premium Target (₹)",
+            desc: "Selects strikes whose option premiums are closest to this target rupee value when 'Close to' premium matching is active.",
+            example: "Set ₹100 to automatically pick the CE and PE strikes trading nearest to ₹100."
+        },
+        "cfgPremRangeMin": {
+            title: "Premium Range Minimum (₹)",
+            desc: "Lower bound of acceptable option premium when 'Premium Range' matching is selected.",
+            example: "Min = ₹80, Max = ₹120 only picks strikes trading between ₹80 and ₹120."
+        },
+        "cfgPremRangeMax": {
+            title: "Premium Range Maximum (₹)",
+            desc: "Upper bound of acceptable option premium when 'Premium Range' matching is selected.",
+            example: "Min = ₹80, Max = ₹120 skips any strike trading above ₹120."
         }
     };
 
@@ -711,9 +778,39 @@
             ["cfgCushionReleaseTrigger", "cfgCushionReleaseTrigger"],
             ["cfgCushionReleaseMtmThreshold", "cfgCushionReleaseMtmThreshold"],
             ["cfgCushionReleaseTime", "cfgCushionReleaseTime"],
-            ["cfgPreflightLeadSec", "cfgPreflightLeadSec"]
+            ["cfgPreflightLeadSec", "cfgPreflightLeadSec"],
+            ["cfgCombinedPremType", "cfgCombinedPremType"],
+            ["cfgCombinedPremVal", "cfgCombinedPremVal"],
+            ["cfgPremMaxDiffVal", "cfgPremMaxDiffVal"],
+            ["cfgPremCloseToVal", "cfgPremCloseToVal"],
+            ["cfgPremRangeMin", "cfgPremRangeMin"],
+            ["cfgPremRangeMax", "cfgPremRangeMax"]
         ];
         idMappings.forEach(([id, key]) => attachByInputId(id, key));
+
+        // 1b. Strategy Header Bar & Switch Controls (non-form-group layout)
+        [
+            ["cfgStrategyName", "cfgStrategyName"],
+            ["cfgStrategyUnderlying", "cfgStrategyUnderlying"],
+            ["cfgStrategyExecutionMode", "cfgStrategyExecutionMode"]
+        ].forEach(([id, key]) => {
+            const el = document.getElementById(id);
+            const prev = el?.previousElementSibling;
+            if (prev && prev.tagName === "SPAN") attachDotToLabel(prev, key);
+        });
+        const shadowInp = document.getElementById("cfgStrategyShadowPaper");
+        const shadowText = shadowInp?.closest("label")?.nextElementSibling;
+        if (shadowText && shadowText.tagName === "SPAN") attachDotToLabel(shadowText, "cfgStrategyShadowPaper");
+
+        // MTM Sub-toggles (Target & SL card headers)
+        [["cfgToggleMtmTarget", "cfgToggleMtmTarget"], ["cfgToggleMtmSl", "cfgToggleMtmSl"]].forEach(([id, key]) => {
+            const inp = document.getElementById(id);
+            const cardHeader = inp?.closest("div[style*='justify-content:space-between']")?.querySelector("div:first-child");
+            if (cardHeader) attachDotToLabel(cardHeader, key);
+        });
+        const noReInp = document.getElementById("cfgToggleNoReEntryAfter");
+        const noReLbl = noReInp?.closest(".straddle-form-group")?.querySelector("label");
+        if (noReLbl) attachDotToLabel(noReLbl, "cfgToggleNoReEntryAfter");
 
         // 2. Button-group labels
         const btnGroupMap = [

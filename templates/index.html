@@ -2854,26 +2854,20 @@
 
                                 <!-- Core Parameters Grid (Row 1) -->
                                 <div class="straddle-grid-3col" style="gap:14px; margin-bottom:14px;">
-                                    <!-- 1. Calculation Basis -->
+                                    <!-- 1. Initial Entry Calculation Basis -->
                                     <div class="straddle-form-group">
                                         <label
                                             style="font-size:11.5px; font-weight:700; color:#cbd5e1; margin-bottom:6px; display:block;">
-                                            Price Calculation Basis:
+                                            Initial Entry Reference Basis:
                                         </label>
                                         <select id="cfgRefPriceMode" class="straddle-select"
                                             style="font-weight:700; color:#38bdf8;" onchange="onRefPriceModeChange()">
-                                            <option value="ENTRY_PRICE" selected>Average Entry Price (Standard - Fill
-                                                with Slippage)</option>
-                                            <option value="ENTRY_CANDLE_CLOSE">Entry Minute Candle Close
-                                                (AlgoTest/Stockmock Parity)</option>
-                                            <option value="PREV_CANDLE_CLOSE">Previous 1-Min Candle Close (T-1 Close -
-                                                Instant 0ms Parity)</option>
-                                            <option value="ENTRY_CANDLE_OPEN">Entry Minute Candle Open (AlgoTest Open
-                                                Parity)</option>
-                                            <option value="SPECIFIC_TIME">Specific Benchmark Time Candle Close (AlgoTest
-                                                Parity)</option>
-                                            <option value="UNDERLYING_CLOSE">Underlying Index Spot Close (AlgoTest Spot
-                                                Parity)</option>
+                                            <option value="ENTRY_PRICE" selected>Actual Broker Fill Price (Standard - No Wait)</option>
+                                            <option value="ENTRY_CANDLE_CLOSE">Entry Minute Candle Close (AlgoTest/Stockmock Parity)</option>
+                                            <option value="PREV_CANDLE_CLOSE">Previous 1-Min Candle Close (T-1 Close - 0ms Delay)</option>
+                                            <option value="ENTRY_CANDLE_OPEN">Entry Minute Candle Open (AlgoTest Open Parity)</option>
+                                            <option value="SPECIFIC_TIME">Specific Benchmark Time Candle Close (AlgoTest Parity)</option>
+                                            <option value="UNDERLYING_CLOSE">Underlying Index Spot Close (AlgoTest Spot Parity)</option>
                                         </select>
                                         <div id="cfgRefPriceModeHelp"
                                             style="font-size:10px; color:#64748b; margin-top:4px;">
@@ -2910,35 +2904,24 @@
                                         </div>
                                     </div>
 
-                                    <!-- 3. Application Scope for Re-Entries -->
+                                    <!-- 3. Re-Entry Reference Basis -->
                                     <div class="straddle-form-group">
                                         <label
                                             style="font-size:11.5px; font-weight:700; color:#cbd5e1; margin-bottom:6px; display:block;">
-                                            Re-Entry Benchmark Scope:
+                                            Re-Entry Reference Basis:
                                         </label>
-                                        <div style="display:flex; flex-direction:column; gap:6px;">
-                                            <label class="straddle-checkbox-label"
-                                                style="display:inline-flex; align-items:center; gap:8px; cursor:pointer;"
-                                                title="Calculate SL/Target % based on 1-min candle close vs actual broker fill price">
-                                                <input type="checkbox" id="cfgBenchmarkInitialOnly" checked
-                                                    onchange="if (document.getElementById('cfgBenchmarkScope')) { document.getElementById('cfgBenchmarkScope').value = this.checked ? 'INITIAL_ONLY' : 'ALL_ENTRIES'; if (typeof updateBenchmarkPreview === 'function') updateBenchmarkPreview(); }">
-                                                <span style="font-size:11.5px; font-weight:700; color:#f8fafc;">Apply
-                                                    benchmark only to Initial Entry</span>
-                                            </label>
-                                            <select id="cfgBenchmarkScope" class="straddle-select"
-                                                style="font-weight:700; font-size:11px;"
-                                                onchange="if (document.getElementById('cfgBenchmarkInitialOnly')) { document.getElementById('cfgBenchmarkInitialOnly').checked = (this.value === 'INITIAL_ONLY'); } if (typeof updateBenchmarkPreview === 'function') updateBenchmarkPreview();">
-                                                <option value="INITIAL_ONLY" selected>Initial Entry Only (Re-entries use
-                                                    fill price) [Recommended]</option>
-                                                <option value="ALL_ENTRIES">All Entries & Re-entries (Each uses its own
-                                                    candle close)</option>
-                                                <option value="INHERIT_INITIAL">Inherit Initial Benchmark (Re-entries
-                                                    reuse 1st entry benchmark)</option>
-                                            </select>
-                                        </div>
+                                        <input type="checkbox" id="cfgBenchmarkInitialOnly" checked style="display:none;">
+                                        <select id="cfgBenchmarkScope" class="straddle-select"
+                                            style="font-weight:700; color:#f59e0b;"
+                                            onchange="if (document.getElementById('cfgBenchmarkInitialOnly')) { document.getElementById('cfgBenchmarkInitialOnly').checked = (this.value === 'INITIAL_ONLY'); } if (typeof updateBenchmarkPreview === 'function') updateBenchmarkPreview();">
+                                            <option value="ALL_ENTRIES">Exit Candle Close (Stockmock Parity - Zero Extra Wait)</option>
+                                            <option value="REENTRY_CANDLE_OPEN">Next Candle Open (Re-Entry Minute Open @ :00)</option>
+                                            <option value="INITIAL_ONLY" selected>Actual Broker Fill Price (Re-Entries Use Fill Price)</option>
+                                            <option value="INHERIT_INITIAL">Inherit Initial Entry Reference (Reuse 1st Ref)</option>
+                                            <option value="REENTRY_CANDLE_CLOSE">Wait for Re-Entry Candle Close (+1 Min Wait)</option>
+                                        </select>
                                         <div style="font-size:10px; color:#64748b; margin-top:4px;">
-                                            Calculate SL/Target % based on 1-min candle close vs actual broker fill
-                                            price.
+                                            Sets SL/Target reference for re-entries (e.g. exit at 12:10:14 &rarr; re-entry at 12:11:00 uses 12:10 Close or 12:11 Open).
                                         </div>
                                     </div>
                                 </div>
@@ -2950,7 +2933,7 @@
                                     <div class="straddle-form-group">
                                         <label
                                             style="font-size:11.5px; font-weight:700; color:#cbd5e1; margin-bottom:6px; display:block;">
-                                            Interim Protection (During Candle Formation):
+                                            Interim Protection (While Candle Forms):
                                         </label>
                                         <select id="cfgBenchmarkInterimMode" class="straddle-select"
                                             style="font-weight:700;" onchange="updateBenchmarkPreview()">
@@ -2961,26 +2944,39 @@
                                             <option value="CANDLE_OPEN">Entry Candle Open as Interim SL/Target</option>
                                         </select>
                                         <div style="font-size:10px; color:#64748b; margin-top:4px;">
-                                            Protects open capital with temporary SL/Target during the ~60s while the
-                                            1-min candle is forming.
+                                            Protects open capital with temporary SL/Target during the &lt;60s while the
+                                            entry candle is forming.
                                         </div>
                                     </div>
 
-                                    <!-- 5. Max Allowed Deviation Safeguard -->
+                                    <!-- 5. Max Candle-vs-Fill Deviation Cap -->
                                     <div class="straddle-form-group">
                                         <label
                                             style="font-size:11.5px; font-weight:700; color:#cbd5e1; margin-bottom:6px; display:block;">
-                                            Max Allowed Wick Deviation (%):
+                                            Max Candle-vs-Fill Deviation Cap (%):
                                         </label>
                                         <div style="display:flex; align-items:center; gap:8px;">
                                             <input type="number" id="cfgBenchmarkMaxDevPct" class="straddle-input"
                                                 value="0" min="0" max="100" step="1" style="flex:1; font-weight:700;"
-                                                placeholder="0 = Disabled" onchange="updateBenchmarkPreview()">
+                                                placeholder="0 = Off (No Cap)" onchange="updateBenchmarkPreview()">
                                             <span style="font-size:11px; color:#94a3b8; font-weight:700;">%</span>
                                         </div>
+                                        <div style="display:flex; gap:4px; margin-top:5px; flex-wrap:wrap;">
+                                            <button type="button" class="straddle-btn btn-outline"
+                                                style="font-size:9.5px; padding:1px 6px; border-radius:3px;"
+                                                onclick="const el=document.getElementById('cfgBenchmarkMaxDevPct'); if(el){el.value=0; updateBenchmarkPreview();}">Off (0%)</button>
+                                            <button type="button" class="straddle-btn btn-outline"
+                                                style="font-size:9.5px; padding:1px 6px; border-radius:3px;"
+                                                onclick="const el=document.getElementById('cfgBenchmarkMaxDevPct'); if(el){el.value=5; updateBenchmarkPreview();}">5%</button>
+                                            <button type="button" class="straddle-btn btn-outline"
+                                                style="font-size:9.5px; padding:1px 6px; border-radius:3px;"
+                                                onclick="const el=document.getElementById('cfgBenchmarkMaxDevPct'); if(el){el.value=10; updateBenchmarkPreview();}">10%</button>
+                                            <button type="button" class="straddle-btn btn-outline"
+                                                style="font-size:9.5px; padding:1px 6px; border-radius:3px;"
+                                                onclick="const el=document.getElementById('cfgBenchmarkMaxDevPct'); if(el){el.value=15; updateBenchmarkPreview();}">15%</button>
+                                        </div>
                                         <div style="font-size:10px; color:#64748b; margin-top:4px;">
-                                            Caps extreme illiquid wick distortions. If candle close deviates by > X%,
-                                            safely falls back to fill price (0 = Off).
+                                            Caps freak candle-close spikes relative to your fill price (e.g. 10% caps a +40% wick at +10%). 0 = Off.
                                         </div>
                                     </div>
 
@@ -2994,7 +2990,7 @@
                                             style="font-weight:700;">
                                             <option value="AUTO_MODIFY" selected>Auto-Modify Resting Broker SL/Target on
                                                 Candle Close (Zero-Latency)</option>
-                                            <option value="CANCEL_REPLACE">Cancel & Re-place Orders on Broker upon
+                                            <option value="CANCEL_REPLACE">Cancel &amp; Re-place Orders on Broker upon
                                                 Candle Close</option>
                                         </select>
                                         <div style="font-size:10px; color:#64748b; margin-top:4px;">
@@ -6633,7 +6629,8 @@
 
     <!-- STRADDLE PLATFORM JAVASCRIPT BUNDLE -->
     <script src="/static/js/straddle_sound.js?v=20261203_robust_v2"></script>
-    <script src="/static/js/straddle_engine_ui.js?v=20261204_fix_v2"></script>
+    <script src="/static/js/straddle_engine_ui.js?v=20261209_v1"></script>
+    <script src="/static/js/algo_tooltips.js?v=20261209_v1"></script>
 
     <!-- STANDALONE SYSTEM & KOTAK CONTROLLER -->
     <script>

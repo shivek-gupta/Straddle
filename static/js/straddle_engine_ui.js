@@ -10728,33 +10728,44 @@ function updateBenchmarkPreview() {
 
     const bmDisplay = bmTime.length > 5 ? bmTime.substring(0, 5) : bmTime;
 
+    const reScopeSummary = scope === "ALL_ENTRIES"
+        ? "Re-Entries: Uses Exit Candle Close (e.g. exit @ 12:10:14 &rarr; re-entry @ 12:11:00 locks 12:10 Close immediately, 0s extra wait)"
+        : (scope === "REENTRY_CANDLE_OPEN"
+            ? "Re-Entries: Uses Re-Entry Minute Open (e.g. 12:11:00 Open)"
+            : (scope === "REENTRY_CANDLE_CLOSE"
+                ? "Re-Entries: Waits +1 min for Re-Entry Minute Close (e.g. 12:11 Close @ 12:12:00)"
+                : (scope === "INHERIT_INITIAL"
+                    ? "Re-Entries: Inherits Initial Entry's locked Reference Price"
+                    : "Re-Entries: Uses Actual Broker Fill Price")));
+
+    const devText = maxDev > 0 ? ` | Deviation Cap: &plusmn;${maxDev}% vs Fill` : "";
+
     if (mode === "ENTRY_PRICE") {
         if (badgeEl) badgeEl.textContent = "Standard Fill Mode";
-        formulaEl.innerHTML = "Target = Broker Traded Fill × (1 - Target %) &nbsp;|&nbsp; Stoploss = Broker Traded Fill × (1 + SL %)";
-        timingEl.innerHTML = "⏱️ <strong>Zero Latency:</strong> SL & Target placed immediately with broker upon entry. No waiting.";
+        formulaEl.innerHTML = "Target = Broker Traded Fill &times; (1 - Target %) &nbsp;|&nbsp; Stoploss = Broker Traded Fill &times; (1 + SL %)";
+        timingEl.innerHTML = `⏱️ <strong>Zero Latency:</strong> SL &amp; Target placed immediately on fill. &nbsp;|&nbsp; ${reScopeSummary}${devText}.`;
     } else if (mode === "PREV_CANDLE_CLOSE") {
         if (badgeEl) badgeEl.textContent = "T-1 Candle Close (Instant)";
-        formulaEl.innerHTML = "Target = Prev 1-Min Candle Close × (1 - Target %) &nbsp;|&nbsp; Stoploss = Prev 1-Min Close × (1 + SL %)";
-        timingEl.innerHTML = "⚡ <strong>0ms Delay:</strong> Prior minute bar is already finalized at entry. Instant orders with zero naked risk.";
+        formulaEl.innerHTML = "Target = Prev 1-Min Candle Close &times; (1 - Target %) &nbsp;|&nbsp; Stoploss = Prev 1-Min Close &times; (1 + SL %)";
+        timingEl.innerHTML = `⚡ <strong>0ms Delay:</strong> Prior minute bar is already finalized at entry. &nbsp;|&nbsp; ${reScopeSummary}${devText}.`;
     } else if (mode === "ENTRY_CANDLE_OPEN") {
         if (badgeEl) badgeEl.textContent = "Entry Candle Open";
-        formulaEl.innerHTML = "Target = Entry Minute Open × (1 - Target %) &nbsp;|&nbsp; Stoploss = Entry Minute Open × (1 + SL %)";
-        timingEl.innerHTML = "⚡ <strong>Instant:</strong> Set at first tick of the entry minute. Matches AlgoTest open price backtest.";
+        formulaEl.innerHTML = "Target = Entry Minute Open &times; (1 - Target %) &nbsp;|&nbsp; Stoploss = Entry Minute Open &times; (1 + SL %)";
+        timingEl.innerHTML = `⚡ <strong>Instant:</strong> Set at first tick of the entry minute. &nbsp;|&nbsp; ${reScopeSummary}${devText}.`;
     } else if (mode === "ENTRY_CANDLE_CLOSE") {
         if (badgeEl) badgeEl.textContent = "Entry Minute Close Parity";
-        formulaEl.innerHTML = "Target = Entry Minute Close × (1 - Target %) &nbsp;|&nbsp; Stoploss = Entry Minute Close × (1 + SL %)";
+        formulaEl.innerHTML = "Target = Reference Candle Close &times; (1 - Target %) &nbsp;|&nbsp; Stoploss = Reference Candle Close &times; (1 + SL %)";
         let interimText = interim === "WAIT_CLOSE" ? "Orders deferred until candle closes" : (interim === "CANDLE_OPEN" ? "Interim protection using candle open" : "Interim protection active with fill price");
-        let devText = maxDev > 0 ? ` (Max wick deviation capped at ${maxDev}%)` : "";
-        timingEl.innerHTML = `⏳ <strong>Candle Close Wait:</strong> Entry candle finalizes at MM:00. ${interimText}${devText}.`;
+        timingEl.innerHTML = `⏳ <strong>Initial Entry:</strong> Locks entry minute close at MM:00 (${interimText}). &nbsp;|&nbsp; <strong>${reScopeSummary}</strong>${devText}.`;
     } else if (mode === "SPECIFIC_TIME") {
         if (badgeEl) badgeEl.textContent = `Benchmark @ ${bmDisplay}`;
-        formulaEl.innerHTML = `Target = ${bmDisplay} Candle Close × (1 - Target %) &nbsp;|&nbsp; Stoploss = ${bmDisplay} Close × (1 + SL %)`;
+        formulaEl.innerHTML = `Target = ${bmDisplay} Candle Close &times; (1 - Target %) &nbsp;|&nbsp; Stoploss = ${bmDisplay} Close &times; (1 + SL %)`;
         let interimText = interim === "WAIT_CLOSE" ? "No resting orders until benchmark minute closes" : (interim === "CANDLE_OPEN" ? "Interim protection using candle open" : "Interim fill price protects open position");
-        timingEl.innerHTML = `🎯 <strong>Benchmark Locking:</strong> Locks reference at ${bmDisplay}. ${interimText}.`;
+        timingEl.innerHTML = `🎯 <strong>Benchmark Locking:</strong> Locks reference at ${bmDisplay} (${interimText}). &nbsp;|&nbsp; ${reScopeSummary}${devText}.`;
     } else if (mode === "UNDERLYING_CLOSE") {
         if (badgeEl) badgeEl.textContent = "Spot Index Close";
         formulaEl.innerHTML = "Target / SL calibrated against Underlying Spot Index 1-minute close.";
-        timingEl.innerHTML = "📊 <strong>Spot Parity:</strong> Movements tracked against the Cash Index underlying.";
+        timingEl.innerHTML = `📊 <strong>Spot Parity:</strong> Movements tracked against the Cash Index underlying. &nbsp;|&nbsp; ${reScopeSummary}.`;
     }
 }
 window.updateBenchmarkPreview = updateBenchmarkPreview;

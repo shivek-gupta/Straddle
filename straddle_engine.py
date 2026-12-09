@@ -8138,6 +8138,7 @@ class StraddleManager:
         entry_generation: int = 0,
         is_re_entry: bool = False,
         entry_reason: Optional[str] = None,
+        exit_candle_time: Optional[str] = None,
     ) -> Optional[Dict[str, Any]]:
         side = leg_cfg.get("side", "Sell").upper()
         prod = leg_cfg.get("product", "NRML")
@@ -8872,20 +8873,46 @@ class StraddleManager:
 
         entry_price = float(order_res.get("price") or ltp)
 
-        # AlgoTest Parity: Benchmark Reference Price determination
+        # AlgoTest & Stockmock Parity: Benchmark Reference Price determination
         ref_mode = adv.get("reference_price_mode", "ENTRY_PRICE")
         bm_time = str(adv.get("benchmark_time") or "09:16:00").strip()
         bm_scope = str(adv.get("benchmark_scope") or ("INITIAL_ONLY" if adv.get("benchmark_initial_only", True) else "ALL_ENTRIES")).upper()
         interim_mode = str(adv.get("benchmark_interim_mode") or "FILL_PRICE").upper()
+        re_method_l = str(adv.get("re_execute_method", "Immediate")).strip().lower()
+        is_candle_reexec = ("candle" in re_method_l or "stockmock" in re_method_l or "next minute open" in re_method_l)
+        max_dev_pct = float(adv.get("max_benchmark_deviation_pct") or 0.0)
         defer_advance_orders = False
 
         ref_price = entry_price
         ref_candle_time = None
+        ref_candle_field = "close"
         bm_pending = False
+        candle_finalize_pending = False
+        c_close = None
+
+        now_str = now_ist_str()
+        ent_hm = entry_time[:5]
+        inst_k = contract.get("instrument_key", "")
+
+        # Always register initial fill tick into our live 1-min OHLC candle cache
+        if inst_k and entry_price > 0:
+            self.record_live_minute_tick(inst_k, entry_price)
+
+        def _apply_dev_cap(candidate_p: float) -> float:
+            if max_dev_pct > 0 and entry_price > 0 and candidate_p > 0:
+                dev_pct = abs(candidate_p - entry_price) / entry_price * 100.0
+                if dev_pct > max_dev_pct:
+                    tick_g = get_tick_size_for_symbol(contract.get("trading_symbol", ""), inst_k)
+                    if candidate_p > entry_price:
+                        return round_to_tick(entry_price * (1.0 + max_dev_pct / 100.0), tick_g)
+                    return round_to_tick(entry_price * (1.0 - max_dev_pct / 100.0), tick_g)
+            return candidate_p
 
         if is_re_entry:
             if bm_scope == "INITIAL_ONLY":
                 ref_mode = "ENTRY_PRICE"
+            elif bm_scope == "REENTRY_CANDLE_OPEN":
+                ref_mode = "ENTRY_CANDLE_OPEN"
             elif bm_scope == "INHERIT_INITIAL":
                 # Stockmock parity: re-entries inherit the exact reference price of the initial leg
                 leg_id_match = leg_cfg.get("id")
@@ -8906,14 +8933,6 @@ class StraddleManager:
                         ref_mode = "INHERITED"
                         break
 
-        now_str = now_ist_str()
-        ent_hm = entry_time[:5]
-        inst_k = contract.get("instrument_key", "")
-
-        # Always register initial fill tick into our live 1-min OHLC candle cache
-        if inst_k and entry_price > 0:
-            self.record_live_minute_tick(inst_k, entry_price)
-
         if ref_mode == "ENTRY_PRICE":
             ref_price = entry_price
             bm_pending = False
@@ -8926,10 +8945,13 @@ class StraddleManager:
             except Exception:
                 prev_hm = (now_ist() - timedelta(minutes=1)).strftime("%H:%M")
             ref_candle_time = prev_hm
-            c_prev = self.get_minute_candle_close(inst_k, prev_hm, contract_meta=contract, require_closed=False)
+            ohlc_prev = self.get_minute_candle_ohlc(inst_k, prev_hm, contract_meta=contract, require_closed=False)
+            c_prev = float(ohlc_prev["close"]) if ohlc_prev and ohlc_prev.get("close", 0) > 0 else None
             if c_prev is not None and c_prev > 0:
-                ref_price = c_prev
+                c_close = c_prev
+                ref_price = _apply_dev_cap(c_prev)
                 bm_pending = False
+                candle_finalize_pending = bool(ohlc_prev and ohlc_prev.get("source") != "upstox_exchange")
             else:
                 ref_price = entry_price
                 bm_pending = False
@@ -8937,25 +8959,41 @@ class StraddleManager:
         elif ref_mode == "ENTRY_CANDLE_OPEN":
             # Opening price of the entry minute bar (AlgoTest Open parity)
             ref_candle_time = ent_hm
+            ref_candle_field = "open"
             c_open = self.get_minute_candle_open(inst_k, ent_hm, contract_meta=contract)
             if c_open is not None and c_open > 0:
-                ref_price = c_open
+                ref_price = _apply_dev_cap(c_open)
                 bm_pending = False
             else:
                 ref_price = entry_price
                 bm_pending = False
 
         elif ref_mode == "ENTRY_CANDLE_CLOSE":
-            # Deterministic: always lock the entry minute's 1-min candle close once it finishes
-            ref_candle_time = ent_hm
-            c_close = self.get_minute_candle_close(inst_k, ent_hm, contract_meta=contract, require_closed=True)
+            # For candle-close / exit-candle re-entries, reference the EXIT candle close (which just closed at MM:00),
+            # NOT the next candle MM+1:00 (unless user explicitly selected REENTRY_CANDLE_CLOSE).
+            target_hm = ent_hm
+            if is_re_entry and bm_scope in ("ALL_ENTRIES", "EXIT_CANDLE_CLOSE"):
+                ex_hm = str(exit_candle_time or "")[:5]
+                if ex_hm and re.match(r"^\d{2}:\d{2}$", ex_hm):
+                    target_hm = ex_hm
+                elif is_candle_reexec:
+                    try:
+                        target_hm = (datetime.strptime(ent_hm, "%H:%M") - timedelta(minutes=1)).strftime("%H:%M")
+                    except Exception:
+                        target_hm = ent_hm
+
+            ref_candle_time = target_hm
+            require_closed_flag = (target_hm >= ent_hm)
+            ohlc_cc = self.get_minute_candle_ohlc(inst_k, target_hm, contract_meta=contract, require_closed=require_closed_flag)
+            c_close = float(ohlc_cc["close"]) if ohlc_cc and ohlc_cc.get("close", 0) > 0 else None
 
             if c_close is not None and c_close > 0:
-                ref_price = c_close
+                ref_price = _apply_dev_cap(c_close)
                 bm_pending = False
+                candle_finalize_pending = bool(ohlc_cc and ohlc_cc.get("source") != "upstox_exchange")
             else:
                 bm_pending = True
-                bm_time = ent_hm
+                bm_time = target_hm
                 if interim_mode == "WAIT_CLOSE":
                     defer_advance_orders = True
                     ref_price = entry_price
@@ -8972,7 +9010,7 @@ class StraddleManager:
                 # Benchmark minute has already finished; fetch authentic 1-min close
                 c_close = self.get_minute_candle_close(inst_k, bm_hm, contract_meta=contract, require_closed=False)
                 if c_close is not None and c_close > 0:
-                    ref_price = c_close
+                    ref_price = _apply_dev_cap(c_close)
                     bm_pending = False
                 else:
                     ref_price = entry_price
@@ -9105,11 +9143,15 @@ class StraddleManager:
             "reference_price": ref_price,
             "reference_price_mode": ref_mode,
             "reference_candle_time": ref_candle_time,
+            "reference_candle_field": ref_candle_field,
             "benchmark_time": bm_time,
             "benchmark_scope": bm_scope,
             "benchmark_pending": bm_pending,
             "interim_protection_active": bm_pending,
             "advance_orders_deferred": defer_advance_orders,
+            "_candle_finalize_pending": candle_finalize_pending,
+            "_candle_finalize_attempts": 0,
+            "_candle_locked_epoch": time.time() if candle_finalize_pending else 0.0,
             "entry_time": entry_time,
             "_entry_epoch_ts": time.time(),
             "target_type": tgt_type,
@@ -11439,6 +11481,14 @@ class StraddleManager:
                     final_p = float(ohlc.get(c_field) or ohlc.get("close") or 0.0)
 
                 if final_p > 0:
+                    adv_s = (strat.get("advanced_settings") or strat.get("advanced") or {}) if strat else {}
+                    max_dev_s = float(adv_s.get("max_benchmark_deviation_pct") or 0.0)
+                    ent_p_s = float(pos.get("avg_ent_price") or 0.0)
+                    if max_dev_s > 0 and ent_p_s > 0:
+                        dev_s = abs(final_p - ent_p_s) / ent_p_s * 100.0
+                        if dev_s > max_dev_s:
+                            tick_g = get_tick_size_for_symbol(pos.get("symbol", ""), inst_k)
+                            final_p = round_to_tick(ent_p_s * (1.0 + max_dev_s / 100.0 if final_p > ent_p_s else 1.0 - max_dev_s / 100.0), tick_g)
                     with _ENGINE_LOCK:
                         if pos.get("status") != "OPEN":
                             pos["_candle_finalize_pending"] = False
@@ -14144,7 +14194,8 @@ class StraddleManager:
                         strategy=strat,
                         prefetched_quotes=(re_p, re_q),
                         is_re_entry=True,
-                        entry_reason=re_reason_str
+                        entry_reason=re_reason_str,
+                        exit_candle_time=pos.get("exit_time") or now_dt.strftime("%H:%M:%S"),
                     )
                     # Reactive Margin Auto-Release fallback if pre-check skipped cancellation (or only cancelled Target) and broker rejected for margin
                     if (
@@ -14165,7 +14216,8 @@ class StraddleManager:
                                 strategy=strat,
                                 prefetched_quotes=(re_p, re_q),
                                 is_re_entry=True,
-                                entry_reason=re_reason_str
+                                entry_reason=re_reason_str,
+                                exit_candle_time=pos.get("exit_time") or now_dt.strftime("%H:%M:%S"),
                             )
                     if new_pos:
                         new_pos["re_execute_leg_type"] = clean_opt
