@@ -217,11 +217,11 @@ def _init_kotak_symbol_maps():
         except Exception as e:
             logger.warning(f"[Kotak Adapter] Note indexing instruments.json.gz: {e}")
 
-        # 2. Enrich from Kotak Neo Scrip Master CSV if cached (NSE, BSE, MCX)
+        # 2. Enrich from Kotak Neo Scrip Master CSV if cached (NSE, BSE, MCX, NSE_COM)
         try:
             import neo_api_client.utils.scrip_cache as sc
             import pandas as pd
-            for seg in ("nse_fo", "bse_fo", "mcx_fo"):
+            for seg in ("nse_fo", "bse_fo", "mcx_fo", "nse_com"):
                 try:
                     csv_bytes = sc.read_csv(seg)
                     if csv_bytes:

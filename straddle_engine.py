@@ -419,7 +419,7 @@ def normalize_underlying_code(underlying: str) -> str:
 def get_segment_for_underlying(underlying: str) -> str:
     """Return canonical instrument segment (NSE_FO, BSE_FO, MCX_FO, NSE_COM) for an underlying."""
     clean = normalize_underlying_code(underlying)
-    if clean == "CRUDEOIL_NSE":
+    if clean in ("CRUDEOIL_NSE", "CRUDEOILM_NSE"):
         return "NSE_COM"
     if clean in COMMODITY_SYMBOLS or any(c in clean for c in ("CRUDE", "NATURAL", "NATGAS", "GOLD", "SILVER", "COPPER")):
         return "MCX_FO"
@@ -430,10 +430,26 @@ def get_segment_for_underlying(underlying: str) -> str:
 
 def get_pnl_multiplier(underlying: str, instrument_key: str = "") -> float:
     """Return contract P&L multiplier per unit of lot_size (1.0 for NIFTY and most contracts)."""
-    if "NSE_COM" in str(instrument_key).upper():
-        return float(PNL_MULTIPLIERS.get("CRUDEOIL_NSE", 100.0))
     clean = normalize_underlying_code(underlying)
+    if clean in PNL_MULTIPLIERS:
+        return float(PNL_MULTIPLIERS[clean])
+    if "NSE_COM" in str(instrument_key).upper():
+        return float(PNL_MULTIPLIERS.get("CRUDEOILM_NSE" if "CRUDEOILM" in clean else "CRUDEOIL_NSE", 100.0))
     return float(PNL_MULTIPLIERS.get(clean, 1.0))
+
+
+def compute_trade_pnl(
+    side: str,
+    entry_price: float,
+    exit_price: float,
+    quantity: int,
+    underlying: str = "",
+    instrument_key: str = "",
+) -> float:
+    """Compute realized/unrealized P&L in INR accounting for contract PNL_MULTIPLIERS (GOLD, GOLDM, CRUDEOIL_NSE)."""
+    diff = (float(exit_price) - float(entry_price)) if str(side or "").upper() == "BUY" else (float(entry_price) - float(exit_price))
+    mult = get_pnl_multiplier(underlying, instrument_key)
+    return round(diff * abs(int(quantity or 0)) * mult, 2)
 
 
 # ==========================================================
@@ -1278,7 +1294,10 @@ class StraddleManager:
                 slippage_pts = round(paper_price - broker_price, 2)
             else:
                 slippage_pts = round(broker_price - paper_price, 2)
-            slippage_inr = round(slippage_pts * quantity, 2)
+            bmk_und = (strat.get("underlying") if strat else None) or (pos.get("underlying") if pos else None) or ""
+            bmk_ikey = (pos.get("instrument_key") if pos else None) or ""
+            bmk_mult = get_pnl_multiplier(bmk_und, bmk_ikey)
+            slippage_inr = round(slippage_pts * quantity * bmk_mult, 2)
 
             broker_sent_time = str(broker_order_res.get("broker_sent_time") or "")
             broker_send_ms = broker_order_res.get("broker_send_ms")
@@ -3846,8 +3865,8 @@ class StraddleManager:
             "MIDCPNIFTY", "BANKNIFTY", "FINNIFTY", "BANKEX", "SENSEX", "NIFTY"
         ]
         sym_check = (symbol or "").upper()
-        if "NSE_COM" in str(instrument_key).upper() or "CRUDEOIL_NSE" in sym_check:
-            und = "CRUDEOIL_NSE"
+        if "NSE_COM" in str(instrument_key).upper() or "CRUDEOILM_NSE" in sym_check or "CRUDEOIL_NSE" in sym_check:
+            und = "CRUDEOILM_NSE" if ("CRUDEOILM" in sym_check or "CRUDEOILM" in und) else "CRUDEOIL_NSE"
         elif und == "NIFTY":
             for candidate in all_candidates:
                 if candidate in sym_check:
@@ -4417,8 +4436,8 @@ class StraddleManager:
                             )
                             if c:
                                 pre_count += 1
-                        except Exception:
-                            pass
+                        except Exception as e_bmk_oco:
+                            logger.warning(f"Failed to record passive OCO benchmark for {sym_to_match}: {e_bmk_oco}")
         logger.info(f"Pre-cached strike contracts in memory for {clean_und} (ATM {atm_strike}) -> {pre_count} contracts hot in RAM.")
 
     def get_active_underlying(self) -> str:
@@ -4485,8 +4504,8 @@ class StraddleManager:
                     if adv_sl_oid and not str(adv_sl_oid).startswith("ORD_"):
                         try:
                             broker.cancel_order(str(adv_sl_oid))
-                        except Exception:
-                            pass
+                        except Exception as e_bmk_oco:
+                            logger.warning(f"Failed to record passive OCO benchmark for {sym_to_match}: {e_bmk_oco}")
                         pos["sl_broker_order_id"] = None
 
             if self._active_strategy_id and str(self._active_strategy_id).strip() == str(strat.get("strategy_id")).strip():
@@ -4534,8 +4553,8 @@ class StraddleManager:
                     if adv_tgt_oid and not str(adv_tgt_oid).startswith("ORD_"):
                         try:
                             broker.cancel_order(str(adv_tgt_oid))
-                        except Exception:
-                            pass
+                        except Exception as e_bmk_oco:
+                            logger.warning(f"Failed to record passive OCO benchmark for {sym_to_match}: {e_bmk_oco}")
                         pos["target_broker_order_id"] = None
 
             if self._active_strategy_id and str(self._active_strategy_id).strip() == str(strat.get("strategy_id")).strip():
@@ -6953,13 +6972,15 @@ class StraddleManager:
 
         und = str(strat.get("underlying", "NIFTY")).upper()
         is_comm = und in COMMODITY_SYMBOLS or any(c in und for c in ("CRUDE", "NATURAL", "NATGAS", "GOLD", "SILVER", "COPPER"))
+        mcx_h, mcx_m = getattr(config, "get_mcx_close_hm", lambda: (23, 30))()
+        mcx_close_str = f"{mcx_h:02d}:{mcx_m:02d}:00"
         default_st = "09:00:00" if is_comm else "09:15:56"
-        default_et = "23:30:00" if is_comm else "15:29:50"
+        default_et = mcx_close_str if is_comm else "15:29:50"
 
         raw_st = strat.get("start_time")
         raw_et = strat.get("end_time")
         if is_comm and (not raw_et or "15:30" in str(raw_et) or "15:29" in str(raw_et)):
-            raw_et = "23:30:00"
+            raw_et = mcx_close_str
         if is_comm and (not raw_st or "09:15" in str(raw_st)):
             raw_st = "09:00:00"
 
@@ -6967,7 +6988,7 @@ class StraddleManager:
         et_str = normalize_time_str(raw_et or default_et, default_et)
 
         st_sec = parse_time_to_seconds(st_str, (9 * 3600) if is_comm else (9 * 3600 + 15 * 60 + 56))
-        et_sec = parse_time_to_seconds(et_str, (23 * 3600 + 30 * 60) if is_comm else (15 * 3600 + 29 * 60 + 50))
+        et_sec = parse_time_to_seconds(et_str, (mcx_h * 3600 + mcx_m * 60) if is_comm else (15 * 3600 + 29 * 60 + 50))
 
         ist_now_dt = now_ist()
         now_sec = ist_now_dt.hour * 3600 + ist_now_dt.minute * 60 + ist_now_dt.second
@@ -8238,9 +8259,10 @@ class StraddleManager:
             raw_limit = base_p + buf
 
             # Clamp against exchange Daily Price Range / upper circuit limit if returned in quote
+            tick_sz_h = get_tick_size_for_symbol(contract.get("trading_symbol", ""), contract.get("instrument_key", ""))
             high_range = float(q.get("high_price_range") or q.get("upper_circuit_limit") or 0.0)
             if high_range > 0 and raw_limit >= high_range:
-                raw_limit = max(0.05, high_range - 0.05)
+                raw_limit = max(tick_sz_h, high_range - tick_sz_h)
 
             limit_price = round_to_tick(raw_limit, symbol=contract.get("trading_symbol", ""), instrument_key=contract.get("instrument_key", ""))
         else:
@@ -8258,32 +8280,39 @@ class StraddleManager:
                     if best_ask > 0.0:
                         anchor_p = max(ltp, best_ask) if ltp > 0.0 else best_ask
 
+            # Opening-window volatility guard: widen marketable buffer by 1.5x during first 15s of market open
+            _now_op = now_ist()
+            _cur_sec_op = _now_op.hour * 3600 + _now_op.minute * 60 + _now_op.second
+            _is_open_burst = (9 * 3600 + 15 * 60 <= _cur_sec_op <= 9 * 3600 + 15 * 60 + 15) or (9 * 3600 <= _cur_sec_op <= 9 * 3600 + 15)
+            _open_mult = 1.5 if _is_open_burst else 1.0
+
             if effective_order_type == "LIMIT":
                 if "Points" in buffer_type:
-                    effective_buf = max(buffer_val, 0.20 if (side == "BUY" and anchor_p < 15.0) else (0.15 if side == "SELL" else 0.05))
+                    effective_buf = max(buffer_val * _open_mult, 0.20 if (side == "BUY" and anchor_p < 15.0) else (0.15 if side == "SELL" else 0.05))
                     raw_limit = anchor_p + effective_buf if side == "BUY" else max(0.05, anchor_p - effective_buf)
                 else:
-                    pct_buf = anchor_p * (max(buffer_val, 0.5 if side == "SELL" else 0.25) / 100.0)
+                    pct_buf = anchor_p * (max(buffer_val * _open_mult, 0.5 if side == "SELL" else 0.25) / 100.0)
                     effective_buf = max(pct_buf, 0.20 if (side == "BUY" and anchor_p < 15.0) else (0.15 if side == "SELL" else 0.05))
                     raw_limit = anchor_p + effective_buf if side == "BUY" else max(0.05, anchor_p - effective_buf)
             else:
                 effective_order_type = "LIMIT"
                 # Marketable spread buffer capped by configurable mkt_max_buffer_inr to cross bid/ask immediately
                 # without drifting outside LPP bands
-                marketable_buf = max(1.00, min(mkt_cap_inr, anchor_p * 0.035))
+                marketable_buf = max(1.00, min(mkt_cap_inr, anchor_p * 0.035 * _open_mult))
                 raw_limit = (anchor_p - marketable_buf) if side == "SELL" else (anchor_p + marketable_buf)
 
             # Clamp within exchange Daily Price Range / circuit limits if present in quote
+            tick_sz_l = get_tick_size_for_symbol(contract.get("trading_symbol", ""), contract.get("instrument_key", ""))
             if side == "SELL":
                 low_range = float(q.get("low_price_range") or q.get("lower_circuit_limit") or 0.0)
                 if low_range > 0 and raw_limit <= low_range:
-                    raw_limit = low_range + 0.05
+                    raw_limit = low_range + tick_sz_l
             else:
                 high_range = float(q.get("high_price_range") or q.get("upper_circuit_limit") or 0.0)
                 if high_range > 0 and raw_limit >= high_range:
-                    raw_limit = max(0.05, high_range - 0.05)
+                    raw_limit = max(tick_sz_l, high_range - tick_sz_l)
 
-            limit_price = round_to_tick(max(0.05, raw_limit), symbol=contract.get("trading_symbol", ""), instrument_key=contract.get("instrument_key", ""))
+            limit_price = round_to_tick(max(tick_sz_l, raw_limit), symbol=contract.get("trading_symbol", ""), instrument_key=contract.get("instrument_key", ""))
 
         # Guarantee strict positive price floor for Limit orders to eliminate any 0-price rejection
         if effective_order_type == "LIMIT":
@@ -10574,8 +10603,8 @@ class StraddleManager:
                             ltp = float(q_item.get("ltp") or q_item.get("last_price") or 0.0)
                             if ltp > 0:
                                 mkt_price = round_to_tick(ltp * 1.05 if side == "BUY" else max(0.05, ltp * 0.95))
-                        except Exception:
-                            pass
+                        except Exception as e_bmk_oco:
+                            logger.warning(f"Failed to record passive OCO benchmark for {sym_to_match}: {e_bmk_oco}")
                         broker.place_order(
                             symbol=symbol,
                             instrument_key=instrument_key,
@@ -12761,6 +12790,8 @@ class StraddleManager:
         exit_side = "BUY" if pos.get("side") == "SELL" else "SELL"
         qty = pos.get("quantity", 0)
         ltp = float(pos.get("ltp", pos.get("avg_ent_price", 100.0)))
+        t_exit_dispatch = time.perf_counter()
+        exit_dispatch_ist = now_ist_ms_str()
 
         # Verify broker position FIRST (force=True) before cancelling OCO orders or placing exit order
         mode = self._state.get("execution_mode", "LIVE_BROKER")
@@ -12843,7 +12874,7 @@ class StraddleManager:
                         side = (pos.get("side") or "SELL").upper()
                         qty_val = abs(int(pos.get("quantity") or qty or 1))
                         if ent_p > 0 and exit_p > 0:
-                            pnl = round((exit_p - ent_p) * qty_val if side == "BUY" else (ent_p - exit_p) * qty_val, 2)
+                            pnl = compute_trade_pnl(side, ent_p, exit_p, qty_val, pos.get("underlying", ""), key_to_match)
                         else:
                             pnl = float(broker_pos.get("pnl") or broker_pos.get("realized_pnl") or 0.0)
 
@@ -12926,8 +12957,8 @@ class StraddleManager:
                                 },
                                 daemon=True,
                             ).start()
-                        except Exception:
-                            pass
+                        except Exception as e_bmk_oco:
+                            logger.warning(f"Failed to record passive OCO benchmark for {sym_to_match}: {e_bmk_oco}")
 
                         return {"success": True, "order_id": matched_exit_oid, "filled": True, "price": pos["avg_exit_price"], "pos": pos}
                     else:
@@ -13161,8 +13192,8 @@ class StraddleManager:
                                         p_obj["mtm"] = round((p_obj.get("avg_ent_price", 0.0) - float(f["price"])) * q_val, 2)
                                     else:
                                         p_obj["mtm"] = round((float(f["price"]) - p_obj.get("avg_ent_price", 0.0)) * q_val, 2)
-                        except Exception:
-                            pass
+                        except Exception as e_bmk_oco:
+                            logger.warning(f"Failed to record passive OCO benchmark for {sym_to_match}: {e_bmk_oco}")
                     threading.Thread(target=_bg_reconcile_fill, args=(broker, order_id, pos, qty, pos.get("side", "SELL")), daemon=True).start()
                 else:
                     fill_res = broker.wait_for_order_fill(order_id, timeout_sec=3.0, poll_interval_sec=0.05)
@@ -13175,8 +13206,8 @@ class StraddleManager:
                         )
                         try:
                             broker.cancel_order(order_id)
-                        except Exception:
-                            pass
+                        except Exception as e_bmk_oco:
+                            logger.warning(f"Failed to record passive OCO benchmark for {sym_to_match}: {e_bmk_oco}")
                         # Check remaining actual open qty on broker before firing MARKET fallback
                         rem_mkt_qty = int(order_res.get("remaining_qty") or qty)
                         try:
@@ -13185,8 +13216,8 @@ class StraddleManager:
                                 if _is_same_instrument(pos.get("symbol"), pos.get("instrument_key"), bp_c.get("symbol") or bp_c.get("trading_symbol") or "", bp_c.get("instrument_key") or bp_c.get("token") or ""):
                                     rem_mkt_qty = abs(int(bp_c.get("net_qty") or bp_c.get("quantity") or 0))
                                     break
-                        except Exception:
-                            pass
+                        except Exception as e_bmk_oco:
+                            logger.warning(f"Failed to record passive OCO benchmark for {sym_to_match}: {e_bmk_oco}")
                         if rem_mkt_qty > 0:
                             mkt_res = broker.place_order(
                                 symbol=pos.get("symbol", ""),
@@ -13244,10 +13275,14 @@ class StraddleManager:
             pos["_exit_retry_count"] = 0
 
             ent_p = float(pos.get("avg_ent_price", 0.0) or 0.0)
-            if pos.get("side") == "SELL":
-                pos["mtm"] = round((ent_p - exit_price) * qty, 2)
-            else:
-                pos["mtm"] = round((exit_price - ent_p) * qty, 2)
+            pos["mtm"] = compute_trade_pnl(
+                pos.get("side", "SELL"),
+                ent_p,
+                exit_price,
+                qty,
+                pos.get("underlying", ""),
+                pos.get("instrument_key", ""),
+            )
 
             exit_cat = "Square Off" if "SQUARE OFF" in reason.upper() else ("Target" if "TARGET" in reason.upper() else "Stoploss")
 
@@ -14943,8 +14978,8 @@ class StraddleManager:
                             c_sym = _resolve_kotak_trading_symbol(sym, p.get("instrument_key", ""))
                             if c_sym:
                                 strat_map[c_sym] = (s_name, s_id, "Entry")
-                        except Exception:
-                            pass
+                        except Exception as e_bmk_oco:
+                            logger.warning(f"Failed to record passive OCO benchmark for {sym_to_match}: {e_bmk_oco}")
 
             unified_orders = []
             seen_order_ids = set()
@@ -15683,8 +15718,8 @@ class StraddleManager:
                             q = adapter.get_live_quotes([sym_tok])
                             if sym_tok in q and float(q[sym_tok].get("ltp", 0)) > 0:
                                 prc = float(q[sym_tok]["ltp"])
-                        except Exception:
-                            pass
+                        except Exception as e_bmk_oco:
+                            logger.warning(f"Failed to record passive OCO benchmark for {sym_to_match}: {e_bmk_oco}")
                 if prc <= 0:
                     prc = 100.0  # sensible average option premium fallback so required margin is accurate
                 side = str(o.get("transaction_type") or o.get("side") or "BUY").upper()
@@ -17518,16 +17553,20 @@ class StraddleManager:
         now_dt = now_ist()
         weekday = now_dt.weekday() # 0 = Monday, 6 = Sunday
         is_weekend = weekday in (5, 6)
-        is_mcx = ("MCX" in clean_und) or any(c in clean_und for c in ("CRUDE", "NATURAL", "GOLD", "SILVER", "COPPER"))
+        is_mcx = ("MCX" in clean_und) or (
+            any(c in clean_und for c in ("CRUDE", "NATURAL", "GOLD", "SILVER", "COPPER"))
+            and "NSE" not in clean_und
+        )
         cur_min = now_dt.hour * 60 + now_dt.minute
         if is_weekend:
             market_open = False
-        elif is_mcx:
-            market_open = (9 * 60 <= cur_min < 23 * 60 + 30)
+        elif is_mcx or "NSE_COM" in str(clean_und) or clean_und in ("CRUDEOIL_NSE", "CRUDEOILM_NSE"):
+            mcx_h, mcx_m = getattr(config, "get_mcx_close_hm", lambda: (23, 30))()
+            market_open = (9 * 60 <= cur_min < mcx_h * 60 + mcx_m)
         else:
             market_open = (9 * 60 + 15 <= cur_min < 15 * 60 + 30)
 
-        tick_size = 0.05
+        tick_size = get_tick_size_for_symbol(clean_sym, "")
         now_ts = time.time()
 
         if market_open:
@@ -17846,8 +17885,8 @@ class StraddleManager:
                                     if m_hms:
                                         real_entry_time = m_hms.group(1)
                                     break
-                        except Exception:
-                            pass
+                        except Exception as e_bmk_oco:
+                            logger.warning(f"Failed to record passive OCO benchmark for {sym_to_match}: {e_bmk_oco}")
 
                         reg_entry = getattr(self, "_order_registry", {}).get(real_oid) if real_oid else None
                         if isinstance(reg_entry, dict) and ("is_hedge" in reg_entry or "role" in reg_entry or "category" in reg_entry):
@@ -18248,7 +18287,10 @@ class StraddleManager:
 
                                 qty_val = abs(int(p.get("quantity") or 1))
                                 if ent_price > 0 and exit_price > 0:
-                                    pnl = round((exit_price - ent_price) * qty_val if side == "BUY" else (ent_price - exit_price) * qty_val, 2)
+                                    pnl = compute_trade_pnl(
+                                        side, ent_price, exit_price, qty_val,
+                                        p.get("underlying", ""), p.get("instrument_key", "")
+                                    )
                                 else:
                                     pnl = float(matched_bp.get("pnl") or matched_bp.get("realized_pnl") or 0.0)
 
@@ -18570,7 +18612,7 @@ class StraddleManager:
                         if p_f.get("status") == "OPEN" and p_f.get("_candle_finalize_pending"):
                             locked_ep = float(p_f.get("_candle_locked_epoch") or 0.0)
                             attempts = int(p_f.get("_candle_finalize_attempts") or 0)
-                            wait_req = 6.0 if attempts == 0 else 16.0
+                            wait_req = 2.0 if attempts == 0 else 5.0
                             if (now_ts - locked_ep) >= wait_req:
                                 self._reconcile_finalized_candle_ref(s_f, p_f, broker)
             except Exception as e_rec:
@@ -19487,8 +19529,8 @@ class StraddleManager:
                                 },
                                 daemon=True,
                             ).start()
-                        except Exception:
-                            pass
+                        except Exception as e_bmk_oco:
+                            logger.warning(f"Failed to record passive OCO benchmark for {sym_to_match}: {e_bmk_oco}")
                         self._save_strategies()
                         self._save_state(force=True)
                         self._handle_leg_re_entry(strat, pos, trigger="TARGET", exit_order_id=str(adv_tgt_oid))
@@ -19547,8 +19589,8 @@ class StraddleManager:
                                 },
                                 daemon=True,
                             ).start()
-                        except Exception:
-                            pass
+                        except Exception as e_bmk_oco:
+                            logger.warning(f"Failed to record passive OCO benchmark for {sym_to_match}: {e_bmk_oco}")
                         self._save_strategies()
                         self._save_state(force=True)
                         self._handle_leg_re_entry(strat, pos, trigger="STOPLOSS", exit_order_id=str(adv_sl_oid))
@@ -19876,7 +19918,8 @@ class StraddleManager:
                 for fut in concurrent.futures.as_completed(v_futs):
                     pass
 
-            self._log_event(f"[{strat.get('name')}] All Short Sell positions squared off. Closing Buy hedges...")
+            if buys:
+                self._log_event(f"[{strat.get('name')}] All Short Sell positions squared off. Closing Buy hedges...")
 
             if buys and exit_delay_sec > 0 and not is_urgent:
                 self._log_event(f"Waiting {exit_delay_sec}s before squaring off Long Buy (Hedge) positions...")

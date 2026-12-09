@@ -215,7 +215,7 @@ def _sync_instruments_from_kotak_locked(force: bool = False, target_file: Option
 
                 try:
                     import config as _cfg
-                    q_mult = float(getattr(_cfg, "PNL_MULTIPLIERS", {}).get(canonical_name, 1.0)) if seg == "NSE_COM" else 1.0
+                    q_mult = float(getattr(_cfg, "PNL_MULTIPLIERS", {}).get(canonical_name, 1.0))
                 except Exception:
                     q_mult = 100.0 if seg == "NSE_COM" else 1.0
 
@@ -258,12 +258,13 @@ def _sync_instruments_from_kotak_locked(force: bool = False, target_file: Option
         try:
             with gzip.open(target_file, "rt", encoding="utf-8") as f:
                 existing = json.load(f)
-            # Keep all existing non-target records
+            # Keep all existing non-target records (including deduplicating NSE_COM CRUDEOIL_NSE)
+            target_names_all = TARGET_UNDERLYINGS | {"CRUDEOIL_NSE", "CRUDEOILM_NSE"}
             kept = [
                 r for r in existing
                 if not (
-                    r.get("segment") in ("NSE_FO", "BSE_FO", "MCX_FO") and
-                    str(r.get("name", "")).upper().replace(" ", "") in TARGET_UNDERLYINGS
+                    r.get("segment") in ("NSE_FO", "BSE_FO", "MCX_FO", "NSE_COM") and
+                    str(r.get("name", "")).upper().replace(" ", "") in target_names_all
                 )
             ]
             merged_instruments.extend(kept)

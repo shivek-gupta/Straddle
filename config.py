@@ -334,8 +334,8 @@ ALL_UNDERLYINGS_LIST = [
         "lot_size": 1250,
         "strike_step": 5,
         "tick_size": 0.10,
-        "freeze_limit": 50000,
-        "market_hours": "09:00 - 23:30",
+        "freeze_limit": 60000,
+        "market_hours": "09:00 - 23:30/23:55",
         "quote_unit": "₹/mmBtu"
     },
     {
@@ -406,8 +406,8 @@ ALL_UNDERLYINGS_LIST = [
         "lot_size": 250,
         "strike_step": 5,
         "tick_size": 0.10,
-        "freeze_limit": 50000,
-        "market_hours": "09:00 - 23:30",
+        "freeze_limit": 60000,
+        "market_hours": "09:00 - 23:30/23:55",
         "quote_unit": "₹/mmBtu"
     },
     {
@@ -492,6 +492,28 @@ UNDERLYING_SYMBOLS = {
 # Telegram Alerts Configuration
 TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "8742400395:AAGiPqmr0EqGFr2LSoYrL2d5b_Gh6GQJrOM")
 TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "595111539")
+
+
+def get_mcx_close_hm(dt=None) -> tuple:
+    """
+    Return MCX non-agri commodity close (hour, minute) in IST.
+    During US Daylight Saving Time (2nd Sunday of March to 1st Sunday of November), MCX closes at 23:30 IST.
+    During US Standard Time (November to March), MCX closes at 23:55 IST.
+    """
+    import datetime as _dt
+    if dt is None:
+        dt = _dt.datetime.now(_dt.timezone(_dt.timedelta(hours=5, minutes=30)))
+    y, m, d = dt.year, dt.month, dt.day
+    # 2nd Sunday of March
+    mar1_wd = _dt.date(y, 3, 1).weekday()  # Mon=0 .. Sun=6
+    dst_start_day = 1 + ((6 - mar1_wd) % 7) + 7
+    # 1st Sunday of November
+    nov1_wd = _dt.date(y, 11, 1).weekday()
+    dst_end_day = 1 + ((6 - nov1_wd) % 7)
+    cur_date = _dt.date(y, m, d)
+    if _dt.date(y, 3, dst_start_day) <= cur_date < _dt.date(y, 11, dst_end_day):
+        return (23, 30)
+    return (23, 55)
 
 
 def get_kotak_credentials() -> dict:
