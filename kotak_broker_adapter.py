@@ -1511,12 +1511,12 @@ class KotakNeoBrokerAdapter(BaseBrokerAdapter):
 
         while time.time() - start_t < timeout_sec:
             poll_count += 1
-            if poll_count == 1:
-                ob_fast = _check_ob_for_oid(force_ob=False, max_age=0.25)
-                if ob_fast:
-                    return ob_fast
+            # Use single-flight shared orderbook first (40ms max age) so parallel leg fills never hit 100025 rate limits
+            ob_fast = _check_ob_for_oid(force_ob=(poll_count > 1), max_age=0.04)
+            if ob_fast:
+                return ob_fast
             rate_limited = time.time() < getattr(self, "_hist_rl_until", 0.0)
-            if not rate_limited:
+            if not rate_limited and poll_count % 3 == 0:
                 try:
                     hist = client.order_history(order_id=oid_str)
                     if isinstance(hist, dict) and (
@@ -1920,13 +1920,30 @@ class KotakNeoBrokerAdapter(BaseBrokerAdapter):
             # If Kotak recently returned 429 Too Many Requests, serve from cache to prevent API flooding
             if (now_ts - getattr(self, "_last_429_ts", 0.0)) < 2.0:
                 cached_res = {}
-                for tok in instrument_tokens:
+                for tok in remaining_tokens:
                     raw_tok = str(tok).strip()
                     if raw_tok in self._quotes_cache:
                         cached_res[raw_tok] = self._quotes_cache[raw_tok]
                 return cached_res
 
             quotes_data = {}
+            # 0. Ultra-Fast Upstox Primary Data Feed (frees Kotak Neo 100% for order execution)
+            remaining_tokens = list(instrument_tokens)
+            try:
+                from upstox_feed import get_upstox_quotes
+                upx_res = get_upstox_quotes(remaining_tokens, ttl_sec=0.15)
+                if upx_res:
+                    now_u = time.time()
+                    for uk, uq in upx_res.items():
+                        quotes_data[uk] = uq
+                        self._quotes_cache[uk] = uq
+                        self._quotes_cache_ts[uk] = now_u
+                    remaining_tokens = [t for t in remaining_tokens if str(t).strip() not in quotes_data]
+                    if not remaining_tokens:
+                        return quotes_data
+            except Exception:
+                pass
+
             req_tokens = []
             tokens_to_fetch = []
 
@@ -1958,7 +1975,7 @@ class KotakNeoBrokerAdapter(BaseBrokerAdapter):
                 "COPPER": ("578634", "mcx_fo"),
             }
 
-            for tok in instrument_tokens:
+            for tok in remaining_tokens:
                 raw_tok = str(tok).strip()
                 if not raw_tok:
                     continue
@@ -1987,8 +2004,6 @@ class KotakNeoBrokerAdapter(BaseBrokerAdapter):
                     if not token_id.isdigit():
                         continue
                     seg = get_exchange_segment_for_symbol(raw_tok, raw_tok)
-                    if seg == "nse_com":
-                        continue
                     req_tokens.append({"instrument_token": token_id, "exchange_segment": seg})
                     tokens_to_fetch.append(raw_tok)
 

@@ -10593,12 +10593,12 @@ input[type="checkbox"]:checked + .tradeable-toggle-switch .toggle-circle {
         box-sizing: border-box !important;
     }
 
-    /* 1. Topbar Navigation (Non-Sticky on Mobile, Single Row No-Wrap) */
+    /* 1. Topbar Navigation (Non-Sticky on Mobile, Clean Wrap) */
     .straddle-topbar {
         position: relative !important;
         top: auto !important;
-        padding: 5px 8px !important;
-        flex-wrap: nowrap !important;
+        padding: 6px 8px !important;
+        flex-wrap: wrap !important;
         overflow: visible !important;
         gap: 6px !important;
         height: auto !important;
@@ -10608,14 +10608,16 @@ input[type="checkbox"]:checked + .tradeable-toggle-switch .toggle-circle {
     }
 
     .straddle-topbar-left {
-        flex-shrink: 0 !important;
-        flex-wrap: nowrap !important;
+        flex-shrink: 1 !important;
+        min-width: 0 !important;
+        flex-wrap: wrap !important;
         gap: 6px !important;
     }
 
     .topbar-pills-cluster {
-        flex-shrink: 0 !important;
-        flex-wrap: nowrap !important;
+        flex-shrink: 1 !important;
+        min-width: 0 !important;
+        flex-wrap: wrap !important;
         gap: 4px !important;
     }
 
@@ -10632,8 +10634,10 @@ input[type="checkbox"]:checked + .tradeable-toggle-switch .toggle-circle {
 
     .straddle-header-controls {
         gap: 5px !important;
-        flex-wrap: nowrap !important;
-        flex-shrink: 0 !important;
+        flex-wrap: wrap !important;
+        flex-shrink: 1 !important;
+        min-width: 0 !important;
+        max-width: 100% !important;
         overflow: visible !important;
     }
 
@@ -10827,13 +10831,41 @@ input[type="checkbox"]:checked + .tradeable-toggle-switch .toggle-circle {
         display: block !important;
     }
 
-    /* 6. Strategy Settings & Builder Panel */
+    /* 6. Strategy Settings, Algo Filter Strip & Builder Panel (Prevent Mobile Right Cutoff) */
+    #straddleSubView_algos > div:first-child,
+    #straddleSubView_algos > div:first-child > div {
+        flex-wrap: wrap !important;
+        max-width: 100% !important;
+        min-width: 0 !important;
+    }
+
+    #straddleAlgosSearch {
+        width: 100% !important;
+        min-width: 0 !important;
+        max-width: 100% !important;
+        flex: 1 1 160px !important;
+    }
+
+    .straddle-header-card,
+    .straddle-title-group,
+    .straddle-indicators-group {
+        flex-wrap: wrap !important;
+        max-width: 100% !important;
+        min-width: 0 !important;
+    }
+
+    #straddleStrategySelect {
+        min-width: 0 !important;
+        width: 100% !important;
+        max-width: 100% !important;
+    }
+
     .straddle-settings-panel {
         padding: 10px 8px !important;
         width: 100% !important;
         max-width: 100% !important;
         box-sizing: border-box !important;
-        overflow-x: hidden !important;
+        overflow-x: auto !important;
     }
 
     .straddle-settings-section {

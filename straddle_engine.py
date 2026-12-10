@@ -2168,8 +2168,12 @@ class StraddleManager:
             }
             logs = self._state.setdefault("logs", [])
             logs.insert(0, entry)
-            if len(logs) > 1000:
-                self._state["logs"] = logs[:1000]
+            if len(logs) > 4000:
+                today_str = today_ist_str()
+                today_logs = [l for l in logs if l.get("date") == today_str]
+                older_logs = [l for l in logs if l.get("date") != today_str]
+                keep_older = max(0, 4000 - len(today_logs))
+                self._state["logs"] = today_logs + older_logs[:keep_older]
 
         # Instant Quantiply-style Telegram Error Alert Dispatch
         if level == "ERROR" or any(k in message.upper() for k in ("ORDER REJECTED", "EXECUTION FAILED", "SL PLACEMENT FAILED", "TARGET PLACEMENT FAILED", "FAILED TO PLACE", "TERMINATED DUE TO ERROR")):
@@ -2305,8 +2309,9 @@ class StraddleManager:
             "errors": True,
             "unexpected_cancellations": True,
             "margin_safety": True,
-            "sl_target_hits": False,
-            "order_fills": False,
+            "sl_target_hits": True,
+            "order_fills": True,
+            "parity_benchmark": False,
             "auth_events": False,
             "system_events": False,
         },
@@ -2452,6 +2457,53 @@ class StraddleManager:
                     logger.debug(f"[Telegram Alert] Failed to dispatch notification: {e2}")
 
         threading.Thread(target=_post_telegram, daemon=True).start()
+
+    def _send_trade_telegram_alert(
+        self,
+        event_type: str,
+        strat_name: str,
+        underlying: str,
+        symbol: str,
+        side: str,
+        qty: int,
+        price: float,
+        entry_price: float = 0.0,
+        sl_price: float = 0.0,
+        target_price: float = 0.0,
+        pnl: Optional[float] = None,
+        order_id: str = "",
+        reason: str = "",
+        category: str = "order_fills",
+    ):
+        """Send structured, high-signal trade entry/exit/SL/target notification to Telegram."""
+        try:
+            ev_u = str(event_type or "TRADE").upper()
+            icon = "🟢" if "ENTRY" in ev_u else ("🎯" if "TARGET" in ev_u else ("🔴" if "SL" in ev_u or "STOPLOSS" in ev_u else "⚪"))
+            lines = [
+                f"{icon} *[{ev_u}] {underlying} ({strat_name})*",
+                f"• Leg: `{symbol}`",
+                f"• Side / Qty: *{side}* `{qty}` qty",
+            ]
+            if "ENTRY" in ev_u:
+                lines.append(f"• Fill Price: *₹{price:.2f}*")
+                if sl_price > 0 or target_price > 0:
+                    lines.append(f"• SL: `₹{sl_price:.2f}` | TGT: `₹{target_price:.2f}`")
+            else:
+                if entry_price > 0:
+                    lines.append(f"• Entry → Exit: `₹{entry_price:.2f}` → *₹{price:.2f}*")
+                else:
+                    lines.append(f"• Exit Price: *₹{price:.2f}*")
+                if pnl is not None:
+                    pnl_sign = "+" if pnl >= 0 else ""
+                    lines.append(f"• Leg P&L: *{pnl_sign}₹{pnl:.2f}*")
+                if reason:
+                    lines.append(f"• Reason: {reason}")
+            if order_id and not str(order_id).startswith(("ORD_", "PAPER_")):
+                lines.append(f"• Order ID: `{order_id}`")
+            lines.append(f"• Time: `{now_ist_str()}`")
+            self._send_telegram_alert("\n".join(lines), category=category)
+        except Exception as e_tg_t:
+            logger.debug(f"Trade Telegram alert error: {e_tg_t}")
 
     def send_telegram_error_alert(
         self,
@@ -9379,6 +9431,20 @@ class StraddleManager:
             "option_type": contract.get("option_type", leg_cfg.get("option_type", "")),
         })
 
+        self._send_trade_telegram_alert(
+            event_type=("HEDGE ENTRY" if (is_hedge_leg or is_buy_hedge) else ("RE-ENTRY" if is_re_entry else "ENTRY")),
+            strat_name=strat_name,
+            underlying=und_name,
+            symbol=contract.get("trading_symbol", ""),
+            side=side,
+            qty=logged_qty,
+            price=entry_price,
+            sl_price=float(sl_price or 0.0),
+            target_price=float(target_price or 0.0),
+            order_id=str(pos_record.get("order_id") or ""),
+            category="order_fills",
+        )
+
         self._log_event(
             log_msg,
             details=log_details,
@@ -10753,6 +10819,30 @@ class StraddleManager:
                         self._save_state()
                         return
 
+                # Pre-check orderbook to adopt any existing live SL order and prevent duplicates
+                try:
+                    if hasattr(broker, "get_order_book"):
+                        ob_chk = broker.get_order_book(force=True, max_age_sec=0.2) or []
+                        for ob_o in ob_chk:
+                            ob_st = str(ob_o.get("status") or "").upper()
+                            if any(w in ob_st for w in ("OPEN", "PEND", "TRIG")) and not any(w in ob_st for w in ("CANC", "REJ", "COMP", "TRAD")):
+                                if _is_same_instrument(ob_o.get("trading_symbol"), ob_o.get("instrument_token"), sym, pos.get("instrument_key", "")) and str(ob_o.get("transaction_type", "")).upper() == sl_side:
+                                    existing_oid = str(ob_o.get("order_id") or "").strip()
+                                    if existing_oid:
+                                        pos["sl_broker_order_id"] = existing_oid
+                                        pos["last_sl_broker_order_id"] = existing_oid
+                                        pos["sl_order_placement"] = "Place in advance"
+                                        pos["sl_cancelled_unexpectedly"] = False
+                                        pos["sl_all_slices_placed"] = True
+                                        pos.pop("sl_cancel_notice", None)
+                                        pos.pop("sl_placement_error", None)
+                                        logger.info(f"[Advance SL] Adopted existing live broker SL order #{existing_oid} for {sym}.")
+                                        self._save_strategies()
+                                        self._save_state()
+                                        return
+                except Exception:
+                    pass
+
                 sl_tag = None if force else f"sl{int(time.time()*10)%100000:05d}"
                 res = broker.place_order(
                     symbol=sym,
@@ -10765,20 +10855,21 @@ class StraddleManager:
                     trigger_price=sl_price,
                     tag=sl_tag
                 )
-                # If broker rejects SL-Limit, fallback to SL-M (if supported)
-                if not res.get("success"):
-                    logger.info(f"[Advance SL] SL-Limit rejected ({res.get('error')}). Trying SL-M...")
-                    res = broker.place_order(
-                        symbol=sym,
-                        instrument_key=pos.get("instrument_key", ""),
-                        transaction_type=sl_side,
-                        quantity=qty,
-                        product=pos.get("product", "NRML"),
-                        order_type="SL-M",
-                        price=0.0,
-                        trigger_price=sl_price,
-                        tag=None
-                    )
+                # Never fall back to SL-M on options (banned on NSE/MCX/BSE). Check orderbook in case SL-L landed despite API error.
+                if not res.get("success") and hasattr(broker, "get_order_book"):
+                    try:
+                        ob_chk2 = broker.get_order_book(force=True) or []
+                        for ob_o in ob_chk2:
+                            ob_st = str(ob_o.get("status") or "").upper()
+                            if any(w in ob_st for w in ("OPEN", "PEND", "TRIG")) and not any(w in ob_st for w in ("CANC", "REJ", "COMP", "TRAD")):
+                                if _is_same_instrument(ob_o.get("trading_symbol"), ob_o.get("instrument_token"), sym, pos.get("instrument_key", "")) and str(ob_o.get("transaction_type", "")).upper() == sl_side:
+                                    rec_oid = str(ob_o.get("order_id") or "").strip()
+                                    if rec_oid:
+                                        res = {"success": True, "order_id": rec_oid}
+                                        logger.info(f"[Advance SL] Recovered SL-Limit order #{rec_oid} from broker orderbook for {sym}.")
+                                        break
+                    except Exception:
+                        pass
 
                 if res.get("success") and res.get("order_id"):
                     pos["sl_broker_order_id"] = str(res.get("order_id"))
@@ -11485,7 +11576,7 @@ class StraddleManager:
             f"• Candle Close Ref Price: *₹{ref_price:.2f}* (Entry Fill: ₹{ent_p:.2f})\n"
             f"• New Stoploss: *₹{pos.get('sl_price', 0):.2f}*\n"
             f"• New Target: *₹{pos.get('target_price', 0):.2f}*",
-            category="order_fills"
+            category="parity_benchmark"
         )
         self._save_strategies()
         self._save_state(force=True)
@@ -12867,6 +12958,24 @@ class StraddleManager:
                                 exit_p = sl_fill
                                 matched_exit_oid = sl_oid_cand
                                 oco_trigger = "STOPLOSS"
+                        if exit_p <= 0 and hasattr(broker, "get_order_book"):
+                            try:
+                                ob_fills = broker.get_order_book(force=True) or []
+                                ent_oid = str(pos.get("order_id") or pos.get("broker_order_id") or "").strip()
+                                for ob_o in ob_fills:
+                                    ob_st = str(ob_o.get("status") or "").upper()
+                                    ob_id = str(ob_o.get("order_id") or "").strip()
+                                    if ("COMP" in ob_st or "TRAD" in ob_st) and ob_id and ob_id != ent_oid:
+                                        if _is_same_instrument(ob_o.get("trading_symbol"), ob_o.get("instrument_token"), sym_to_match, key_to_match) and str(ob_o.get("transaction_type", "")).upper() == exit_side:
+                                            fp = float(ob_o.get("average_price") or ob_o.get("price") or 0.0)
+                                            if fp > 0:
+                                                exit_p = fp
+                                                matched_exit_oid = ob_id
+                                                if float(ob_o.get("trigger_price") or 0.0) > 0:
+                                                    oco_trigger = "STOPLOSS"
+                                                break
+                            except Exception:
+                                pass
                         if exit_p <= 0:
                             exit_p = float(broker_pos.get("sell_avg") if pos.get("side") == "BUY" else (broker_pos.get("buy_avg") or ltp))
 
@@ -12919,6 +13028,12 @@ class StraddleManager:
                         pos["benchmark_pending"] = False
                         pos["interim_protection_active"] = False
                         pos["_exit_in_progress"] = False
+                        pos["sl_cancelled_unexpectedly"] = False
+                        pos["target_cancelled_unexpectedly"] = False
+                        pos.pop("sl_cancel_notice", None)
+                        pos.pop("target_cancel_notice", None)
+                        pos.pop("sl_placement_error", None)
+                        pos.pop("target_placement_error", None)
 
                         # Record passive OCO / Broker Exit in Execution Benchmark (prevents missing OCO orders)
                         try:
@@ -13273,6 +13388,12 @@ class StraddleManager:
             pos["avg_exit_price"] = exit_price
             pos["exit_time"] = now_ist_str()
             pos["_exit_retry_count"] = 0
+            pos["sl_cancelled_unexpectedly"] = False
+            pos["target_cancelled_unexpectedly"] = False
+            pos.pop("sl_cancel_notice", None)
+            pos.pop("target_cancel_notice", None)
+            pos.pop("sl_placement_error", None)
+            pos.pop("target_placement_error", None)
 
             ent_p = float(pos.get("avg_ent_price", 0.0) or 0.0)
             pos["mtm"] = compute_trade_pnl(
@@ -13318,6 +13439,22 @@ class StraddleManager:
             self._log_event(
                 f"Exited {pos['symbol']} @ ₹{exit_price:.2f} [{reason}]. Leg MTM: ₹{pos['mtm']:.2f}",
                 details=order_res,
+            )
+            _tg_ev = "TARGET HIT" if "TARGET" in reason.upper() else ("SL HIT" if "STOPLOSS" in reason.upper() else "EXIT")
+            _tg_cat = "sl_target_hits" if _tg_ev in ("TARGET HIT", "SL HIT") else "order_fills"
+            self._send_trade_telegram_alert(
+                event_type=_tg_ev,
+                strat_name=strat_name,
+                underlying=pos.get("underlying") or "",
+                symbol=pos.get("symbol", ""),
+                side=exit_side,
+                qty=qty,
+                price=exit_price,
+                entry_price=ent_p,
+                pnl=float(pos.get("mtm") or 0.0),
+                order_id=str(order_id or ""),
+                reason=reason,
+                category=_tg_cat,
             )
             pos["_exit_in_progress"] = False
             return {"success": True, "order_id": order_id, "filled": fill_res.get("filled", False), "price": exit_price, "pos": pos}
@@ -13785,11 +13922,13 @@ class StraddleManager:
                     self._auto_square_off_associated_hedge(strat, pos, broker_w, reason="End Time cutoff reached before order placement")
                     return
 
+                ref_spot_re = self.get_strategy_reference_price(strat, und)
                 contract = self.resolve_strike_and_contract(
                     underlying=und,
                     strike_selection=strike_sel,
                     option_type=opt_type,
                     expiry_type=leg_cfg.get("expiry", "Weekly"),
+                    spot_override=ref_spot_re if ref_spot_re > 0 else None,
                 )
                 if not contract:
                     self._log_event(f"Re-Execute contract resolution failed for {und} {opt_type}", level="ERROR")
@@ -19487,6 +19626,12 @@ class StraddleManager:
                         oco_pnl = round(((exit_p_oco - entry_price) if side == "BUY" else (entry_price - exit_p_oco)) * qty * pos_pnl_mult, 2) if entry_price > 0 and exit_p_oco > 0 else float(pos.get("mtm") or 0.0)
                         pos["status"] = "COMPLETE"
                         pos["_exit_in_progress"] = False
+                        pos["sl_cancelled_unexpectedly"] = False
+                        pos["target_cancelled_unexpectedly"] = False
+                        pos.pop("sl_cancel_notice", None)
+                        pos.pop("target_cancel_notice", None)
+                        pos.pop("sl_placement_error", None)
+                        pos.pop("target_placement_error", None)
                         pos["avg_exit_price"] = exit_p_oco
                         pos["exit_qty"] = qty
                         pos["mtm"] = oco_pnl
@@ -19498,6 +19643,20 @@ class StraddleManager:
                         if not any((cp.get("id") and cp.get("id") == pos.get("id")) or (pos.get("exit_order_id") and cp.get("exit_order_id") == pos.get("exit_order_id")) for cp in c_list):
                             c_list.append(pos)
                         self._log_event(f"Target order {adv_tgt_oid} FILLED for {pos['symbol']} @ ₹{exit_p_oco:.2f}. SL cancelled. P&L: ₹{oco_pnl:.2f}")
+                        self._send_trade_telegram_alert(
+                            event_type="TARGET HIT",
+                            strat_name=strat.get("name") or "",
+                            underlying=pos.get("underlying") or strat.get("underlying") or "",
+                            symbol=pos.get("symbol", ""),
+                            side=("BUY" if side == "SELL" else "SELL"),
+                            qty=qty,
+                            price=exit_p_oco,
+                            entry_price=entry_price,
+                            pnl=oco_pnl,
+                            order_id=str(adv_tgt_oid or ""),
+                            reason="TARGET HIT (Broker OCO)",
+                            category="sl_target_hits",
+                        )
                         try:
                             _oco_exit_side = "BUY" if side == "SELL" else "SELL"
                             _oco_ref_p = float(pos.get("target_price") or exit_p_oco)
@@ -19547,6 +19706,12 @@ class StraddleManager:
                         oco_pnl = round(((exit_p_oco - entry_price) if side == "BUY" else (entry_price - exit_p_oco)) * qty * pos_pnl_mult, 2) if entry_price > 0 and exit_p_oco > 0 else float(pos.get("mtm") or 0.0)
                         pos["status"] = "COMPLETE"
                         pos["_exit_in_progress"] = False
+                        pos["sl_cancelled_unexpectedly"] = False
+                        pos["target_cancelled_unexpectedly"] = False
+                        pos.pop("sl_cancel_notice", None)
+                        pos.pop("target_cancel_notice", None)
+                        pos.pop("sl_placement_error", None)
+                        pos.pop("target_placement_error", None)
                         pos["avg_exit_price"] = exit_p_oco
                         pos["exit_qty"] = qty
                         pos["mtm"] = oco_pnl
@@ -19558,6 +19723,20 @@ class StraddleManager:
                         if not any((cp.get("id") and cp.get("id") == pos.get("id")) or (pos.get("exit_order_id") and cp.get("exit_order_id") == pos.get("exit_order_id")) for cp in c_list):
                             c_list.append(pos)
                         self._log_event(f"Stoploss order {adv_sl_oid} FILLED for {pos['symbol']} @ ₹{exit_p_oco:.2f}. Target cancelled. P&L: ₹{oco_pnl:.2f}")
+                        self._send_trade_telegram_alert(
+                            event_type="SL HIT",
+                            strat_name=strat.get("name") or "",
+                            underlying=pos.get("underlying") or strat.get("underlying") or "",
+                            symbol=pos.get("symbol", ""),
+                            side=("BUY" if side == "SELL" else "SELL"),
+                            qty=qty,
+                            price=exit_p_oco,
+                            entry_price=entry_price,
+                            pnl=oco_pnl,
+                            order_id=str(adv_sl_oid or ""),
+                            reason="STOPLOSS HIT (Broker OCO)",
+                            category="sl_target_hits",
+                        )
                         try:
                             _oco_exit_side = "BUY" if side == "SELL" else "SELL"
                             _oco_ref_p = float(pos.get("sl_price") or exit_p_oco)

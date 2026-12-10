@@ -580,6 +580,12 @@ def api_straddle_download_audit_logs():
     mgr = get_straddle_manager()
     sort_order = request.args.get("sort", "desc").lower()
     raw_logs = mgr.get_logs(limit=int(request.args.get("limit", 5000)), sort_order=sort_order)
+    date_filter = str(request.args.get("date") or "today").strip().lower()
+    if date_filter == "today":
+        today_str = datetime.now().strftime("%Y-%m-%d")
+        raw_logs = [l for l in raw_logs if str(l.get("date") or "").strip() == today_str]
+    elif date_filter and date_filter != "all":
+        raw_logs = [l for l in raw_logs if str(l.get("date") or "").strip() == date_filter]
     logs = [l for l in raw_logs if "focused underlying switched to" not in str(l.get("message") or "").lower()]
     req_format = request.args.get("format", "xlsx").lower()
     strat_filter = str(request.args.get("strategy") or "").strip()

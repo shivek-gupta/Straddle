@@ -6861,7 +6861,7 @@ function renderStraddlePositions(positions, groupMtm, totalMtm) {
             // Per Leg Target (Interactive ONLY for live filled/partially filled trades)
             const isTgtBroker = (pos.target_order_placement === "Place in advance" || pos.target_order_placement === "With Broker" || pos.target_order_placement === "BROKER" || !!pos.target_broker_order_id || !!pos.last_target_broker_order_id);
             let tgtStatusHtml = "";
-            if (pos.target_cancelled_unexpectedly) {
+            if (pos.target_cancelled_unexpectedly && isOpen && !isClosed) {
                 tgtStatusHtml = `
                         <div style="margin-top:2px; display:flex; flex-direction:column; gap:2px;">
                             <span style="font-size:9px; color:#f87171; font-weight:800; background:rgba(239,68,68,0.15); border:1px solid rgba(239,68,68,0.4); border-radius:3px; padding:1px 4px; display:inline-block;" title="Target order was cancelled on broker! Algo has taken over and is monitoring on platform.">⚠️ CANCELLED ON BROKER</span>
@@ -6878,7 +6878,7 @@ function renderStraddlePositions(positions, groupMtm, totalMtm) {
                 const isMultiLT = lastTOidStr.includes(",");
                 const dispLT = isMultiLT ? `${lastTOidStr.split(",")[0]} (+${lastTOidStr.split(",").length - 1} slices)` : lastTOidStr;
                 tgtStatusHtml = `<span style="font-size:9px; color:#10b981; font-weight:700;" title="Kotak Neo Target Orders #${lastTOidStr}">🏦 #${dispLT}</span>`;
-            } else if (pos.target_placement_error && isTgtBroker) {
+            } else if (pos.target_placement_error && isTgtBroker && isOpen && !isClosed) {
                 tgtStatusHtml = `
                         <div style="margin-top:2px; display:flex; flex-direction:column; gap:2px;">
                             <span style="font-size:9px; color:#f59e0b; font-weight:800; background:rgba(245,158,11,0.15); border:1px solid rgba(245,158,11,0.4); border-radius:3px; padding:1px 4px; display:inline-block;" title="${pos.target_placement_error}">⚠️ BROKER PLACEMENT FAILED</span>
@@ -6935,7 +6935,7 @@ function renderStraddlePositions(positions, groupMtm, totalMtm) {
             // Per Leg Stoploss (Interactive ONLY for live filled/partially filled trades)
             const isSlBroker = (pos.sl_order_placement === "Place in advance" || pos.sl_order_placement === "With Broker" || pos.sl_order_placement === "BROKER" || !!pos.sl_broker_order_id || !!pos.last_sl_broker_order_id);
             let slStatusHtml = "";
-            if (pos.sl_cancelled_unexpectedly) {
+            if (pos.sl_cancelled_unexpectedly && isOpen && !isClosed) {
                 slStatusHtml = `
                         <div style="margin-top:2px; display:flex; flex-direction:column; gap:2px;">
                             <span style="font-size:9px; color:#f87171; font-weight:800; background:rgba(239,68,68,0.15); border:1px solid rgba(239,68,68,0.4); border-radius:3px; padding:1px 4px; display:inline-block;" title="Stoploss order was cancelled on broker! Algo has taken over and is monitoring on platform.">⚠️ CANCELLED ON BROKER</span>
@@ -6952,7 +6952,7 @@ function renderStraddlePositions(positions, groupMtm, totalMtm) {
                 const isMultiLS = lastSOidStr.includes(",");
                 const dispLS = isMultiLS ? `${lastSOidStr.split(",")[0]} (+${lastSOidStr.split(",").length - 1} slices)` : lastSOidStr;
                 slStatusHtml = `<span style="font-size:9px; color:#10b981; font-weight:700;" title="Kotak Neo Stoploss Orders #${lastSOidStr}">🏦 #${dispLS}</span>`;
-            } else if (pos.sl_placement_error && isSlBroker) {
+            } else if (pos.sl_placement_error && isSlBroker && isOpen && !isClosed) {
                 slStatusHtml = `
                         <div style="margin-top:2px; display:flex; flex-direction:column; gap:2px;">
                             <span style="font-size:9px; color:#f59e0b; font-weight:800; background:rgba(245,158,11,0.15); border:1px solid rgba(245,158,11,0.4); border-radius:3px; padding:1px 4px; display:inline-block;" title="${pos.sl_placement_error}">⚠️ BROKER PLACEMENT FAILED</span>
@@ -7234,8 +7234,8 @@ function renderStraddlePositions(positions, groupMtm, totalMtm) {
                 }
             }
 
-            // Check if cancellation toast needs to be shown
-            if (pos.target_cancelled_unexpectedly || pos.sl_cancelled_unexpectedly) {
+            // Check if cancellation toast needs to be shown (ONLY for OPEN legs)
+            if ((pos.target_cancelled_unexpectedly || pos.sl_cancelled_unexpectedly) && isOpen && !isClosed) {
                 if (!window._straddleToastedCancellations) window._straddleToastedCancellations = new Set();
                 const cKey = `${sym}_${pos.target_cancelled_unexpectedly ? 'TGT' : ''}_${pos.sl_cancelled_unexpectedly ? 'SL' : ''}_${pos.entry_time || ''}`;
                 if (!window._straddleToastedCancellations.has(cKey)) {
@@ -7283,8 +7283,8 @@ function renderStraddlePositions(positions, groupMtm, totalMtm) {
                     </tr>
                 `;
 
-            // Quantiply Unexpected Order Cancellation Warning Banner (for OPEN legs)
-            if ((pos.sl_cancelled_unexpectedly || pos.target_cancelled_unexpectedly) && !isError) {
+            // Quantiply Unexpected Order Cancellation Warning Banner (ONLY for OPEN legs)
+            if ((pos.sl_cancelled_unexpectedly || pos.target_cancelled_unexpectedly) && isOpen && !isClosed && !isError) {
                 const legId = pos.id || '';
                 const isBothCancelled = pos.sl_cancelled_unexpectedly && pos.target_cancelled_unexpectedly;
                 const isSlCancelled = pos.sl_cancelled_unexpectedly;
