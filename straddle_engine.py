@@ -16448,12 +16448,17 @@ class StraddleManager:
             open_mtm = 0.0
 
             if target_strat:
-                open_mtm = float(target_strat.get("mtm", 0.0) or 0.0)
-                realised_pnl = float(sum(
-                    float(p.get("pnl", 0.0) or p.get("realised_pnl", 0.0) or 0.0)
-                    for p in target_strat.get("positions", [])
+                strat_pos_all = target_strat.get("positions", []) or []
+                open_mtm = round(sum(
+                    float(p.get("mtm", 0.0) or 0.0)
+                    for p in strat_pos_all
+                    if p.get("status") in ("OPEN", "LIVE OPEN")
+                ), 2)
+                realised_pnl = round(sum(
+                    float(p.get("pnl", 0.0) or p.get("realised_pnl", 0.0) or p.get("mtm", 0.0) or 0.0)
+                    for p in strat_pos_all
                     if p.get("status") in ("COMPLETE", "CLOSED")
-                ))
+                ), 2)
                 final_pnl = round(realised_pnl + open_mtm, 2)
                 name_display = target_strat.get("name", entity_id)
                 strategy_id_val = target_strat.get("strategy_id", entity_id)
@@ -16491,9 +16496,19 @@ class StraddleManager:
                     if not ed or ed == target_date:
                         hist_map[entry["time"]] = float(entry.get("pnl", 0.0))
 
-            # Generate intraday timeline
+            # Generate intraday timeline (extend to 23:30 if strategy or portfolio has MCX commodities or post-15:30 points)
             target_und = str((target_strat.get("underlying") if target_strat else self._state.get("underlying_symbol", "NIFTY")) or "NIFTY").upper().replace(" ", "")
             is_comm = target_und in COMMODITY_SYMBOLS or any(c in target_und for c in ("CRUDE", "NATURAL", "NATGAS", "GOLD", "SILVER", "COPPER"))
+            if not is_comm and not target_strat:
+                has_comm_strat = any(
+                    (str(s.get("underlying") or "").upper().replace(" ", "") in COMMODITY_SYMBOLS)
+                    or any(c in str(s.get("underlying") or "").upper() for c in ("CRUDE", "NATURAL", "NATGAS", "GOLD", "SILVER", "COPPER"))
+                    for s in (self._strategies or [])
+                    if s.get("enabled") or s.get("positions")
+                )
+                has_evening_pts = any(str(t) > "15:35" for t in hist_map.keys())
+                if has_comm_strat or has_evening_pts:
+                    is_comm = True
 
             start_h = 9
             start_m = 0 if is_comm else 15
@@ -17064,8 +17079,8 @@ class StraddleManager:
         # 2. Option Price Calibration / Synthetic Option Modeling
         # ----------------------------------------------------
         # If Upstox returned authentic option candles, keep them untouched!
-        # Only synthesize if candles fetched were spot index candles (sample_price > 50% of spot).
-        if is_opt and candles:
+        # Only synthesize if candles fetched were spot index candles (live_spot > 0 and sample_price > 50% of spot).
+        if is_opt and candles and live_spot > 0:
             sample_price = float(candles[-1]["close"])
             if sample_price > (live_spot * 0.5):
                 opt_strike = float(meta.get("opt_strike", 0.0))
@@ -17420,10 +17435,11 @@ class StraddleManager:
 
             if combined_candles and combined_ltp > 0 and all(l["ltp"] > 0 for l in legs_info):
                 lc = dict(combined_candles[-1])
-                lc["close"] = round(combined_ltp, 2)
-                lc["high"] = max(lc["high"], round(combined_ltp, 2))
-                lc["low"] = min(lc["low"], round(combined_ltp, 2))
-                combined_candles[-1] = lc
+                if lc["close"] <= 0 or abs(combined_ltp - lc["close"]) / lc["close"] < 0.35:
+                    lc["close"] = round(combined_ltp, 2)
+                    lc["high"] = max(lc["high"], round(combined_ltp, 2))
+                    lc["low"] = min(lc["low"], round(combined_ltp, 2))
+                    combined_candles[-1] = lc
 
         final_ltp = round(combined_ltp, 2) if combined_ltp > 0 else (round(combined_candles[-1]["close"], 2) if combined_candles else 0.0)
         return {

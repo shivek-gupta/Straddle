@@ -349,13 +349,15 @@
                         onclick="toggleStraddleExecutionMode(); closeTopbarSettingsDropdown();"
                         style="display:flex; align-items:center; justify-content:space-between; padding:10px 14px; border-bottom:1px solid rgba(255,255,255,0.06); cursor:pointer; transition:background 0.15s ease;"
                         onmouseenter="this.style.background='#161822'"
-                        onmouseleave="this.style.background='transparent'" title="Switch between Kotak Neo Live Broker and Paper Trading">
+                        onmouseleave="this.style.background='transparent'"
+                        title="Switch between Kotak Neo Live Broker and Paper Trading">
                         <div style="display:flex; align-items:center; gap:8px;">
                             <span>⚡</span>
                             <span style="font-weight:700; color:#f8fafc; font-size:12px;">Trading Mode</span>
                         </div>
                         <span id="settingsModeBadge"
-                            style="background:rgba(16,185,129,0.15); color:#10b981; border:1px solid #059669; border-radius:4px; padding:1px 6px; font-size:10px; font-weight:800;">🟢 LIVE BROKER</span>
+                            style="background:rgba(16,185,129,0.15); color:#10b981; border:1px solid #059669; border-radius:4px; padding:1px 6px; font-size:10px; font-weight:800;">🟢
+                            LIVE BROKER</span>
                     </div>
                     <!-- Kotak API Credentials -->
                     <div id="kotakAuthStatusPill"
@@ -408,8 +410,7 @@
                             ON</span>
                     </div>
                     <!-- Background Push Notifications (PWA) -->
-                    <div id="settingsMenuPushRow"
-                        onclick="openPushSettingsModal(); closeTopbarSettingsDropdown();"
+                    <div id="settingsMenuPushRow" onclick="openPushSettingsModal(); closeTopbarSettingsDropdown();"
                         style="display:flex; align-items:center; justify-content:space-between; padding:10px 14px; border-bottom:1px solid rgba(255,255,255,0.06); cursor:pointer; transition:background 0.15s ease;"
                         onmouseenter="this.style.background='#161822'"
                         onmouseleave="this.style.background='transparent'"
@@ -436,7 +437,7 @@
                     </div>
                     <!-- Git Cloud Sync -->
                     <div id="gitStatusBtn" onclick="openSystemUpdateModal(); closeTopbarSettingsDropdown();"
-                        style="display:flex; align-items:center; justify-content:space-between; padding:10px 14px; border-bottom:1px solid rgba(255,255,255,0.06); cursor:pointer; transition:background 0.15s ease;"
+                        style="display:flex; align-items:center; justify-content:space-between; padding:10px 14px; cursor:pointer; transition:background 0.15s ease;"
                         onmouseenter="this.style.background='#161822'"
                         onmouseleave="this.style.background='transparent'" title="Git Cloud Sync & Updates">
                         <div style="display:flex; align-items:center; gap:8px;">
@@ -445,19 +446,6 @@
                         </div>
                         <span id="gitBranchBadge"
                             style="background:rgba(56,189,248,0.15); color:#38bdf8; border:1px solid #0284c7; border-radius:4px; padding:1px 6px; font-size:10.5px; font-weight:800; font-family:var(--font-mono);">main</span>
-                    </div>
-                    <!-- Broker Execution Mode -->
-                    <div id="topbarModeToggleBtn"
-                        onclick="toggleStraddleExecutionMode(); closeTopbarSettingsDropdown();"
-                        style="display:flex; align-items:center; justify-content:space-between; padding:10px 14px; cursor:pointer; transition:background 0.15s ease;"
-                        onmouseenter="this.style.background='#161822'"
-                        onmouseleave="this.style.background='transparent'" title="Toggle Execution Mode">
-                        <div style="display:flex; align-items:center; gap:8px;">
-                            <span id="topbarModeIcon">⚡</span>
-                            <span style="font-weight:700; color:#f8fafc; font-size:12px;">Trading Mode</span>
-                        </div>
-                        <span id="topbarModeLabel" style="font-size:10.5px; color:#10b981; font-weight:700;">Live
-                            Broker</span>
                     </div>
                 </div>
             </div>
@@ -493,8 +481,7 @@
             var dd = document.getElementById("topbarSettingsDropdown");
             if (dd && wrap && !wrap.contains(e.target)) {
                 closeTopbarSettingsDropdown();
-            }
-        });
+                  });
     </script>
 
     <!-- MAIN STRADDLE PLATFORM BODY -->
@@ -1080,15 +1067,18 @@
                                     0.00</span>
                             </div>
                         </div>
-                        <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap; min-width:0; flex:1 1 auto; justify-content:flex-end;">
+                        <div
+                            style="display:flex; align-items:center; gap:10px; flex-wrap:wrap; min-width:0; flex:1 1 auto; justify-content:flex-end;">
                             <div style="display:none; align-items:center; gap:8px;">
                                 <span id="algosFocusedUnderlyingBadge"
-                                    style="font-size:12px; font-weight:800; background:rgba(56,189,248,0.15); border:1px solid rgba(56,189,248,0.4); color:#38bdf8; padding:5px 12px; border-radius:6px;">All Assets</span>
+                                    style="font-size:12px; font-weight:800; background:rgba(56,189,248,0.15); border:1px solid rgba(56,189,248,0.4); color:#38bdf8; padding:5px 12px; border-radius:6px;">All
+                                    Assets</span>
                                 <button type="button" id="btnToggleShowAllAlgos" class="straddle-btn btn-outline"
                                     style="padding:5px 10px; font-size:11.5px; font-weight:700;"
                                     onclick="toggleShowAllUnderlyingsAlgos()">Show All Assets</button>
                             </div>
-                            <div style="position:relative; display:inline-flex; align-items:center; flex:1 1 180px; max-width:260px; min-width:0;">
+                            <div
+                                style="position:relative; display:inline-flex; align-items:center; flex:1 1 180px; max-width:260px; min-width:0;">
                                 <input type="text" id="straddleAlgosSearch" class="straddle-input"
                                     placeholder="Search by Algo, Status, Client..."
                                     style="width:100%; min-width:0; padding-right:24px; box-sizing:border-box;"
@@ -2875,12 +2865,18 @@
                                         </label>
                                         <select id="cfgRefPriceMode" class="straddle-select"
                                             style="font-weight:700; color:#38bdf8;" onchange="onRefPriceModeChange()">
-                                            <option value="ENTRY_PRICE" selected>Actual Broker Fill Price (Standard - No Wait)</option>
-                                            <option value="ENTRY_CANDLE_CLOSE">Entry Minute Candle Close (e.g. 09:15:10 &rarr; 09:15 Close @ 09:16:00)</option>
-                                            <option value="PREV_CANDLE_CLOSE">Previous 1-Min Candle Close (T-1 Close - 0ms Delay)</option>
-                                            <option value="ENTRY_CANDLE_OPEN">Entry Minute Candle Open (e.g. 09:15:00 Open)</option>
-                                            <option value="SPECIFIC_TIME">Specific Benchmark Time Candle Close (AlgoTest Parity)</option>
-                                            <option value="UNDERLYING_CLOSE">Underlying Index Spot Close (AlgoTest Spot Parity)</option>
+                                            <option value="ENTRY_PRICE" selected>Actual Broker Fill Price (Standard - No
+                                                Wait)</option>
+                                            <option value="ENTRY_CANDLE_CLOSE">Entry Minute Candle Close (e.g. 09:15:10
+                                                &rarr; 09:15 Close @ 09:16:00)</option>
+                                            <option value="PREV_CANDLE_CLOSE">Previous 1-Min Candle Close (T-1 Close -
+                                                0ms Delay)</option>
+                                            <option value="ENTRY_CANDLE_OPEN">Entry Minute Candle Open (e.g. 09:15:00
+                                                Open)</option>
+                                            <option value="SPECIFIC_TIME">Specific Benchmark Time Candle Close (AlgoTest
+                                                Parity)</option>
+                                            <option value="UNDERLYING_CLOSE">Underlying Index Spot Close (AlgoTest Spot
+                                                Parity)</option>
                                         </select>
                                         <div id="cfgRefPriceModeHelp"
                                             style="font-size:10px; color:#64748b; margin-top:4px;">
@@ -2923,16 +2919,23 @@
                                             style="font-size:11.5px; font-weight:700; color:#cbd5e1; margin-bottom:6px; display:block;">
                                             Re-Entry SL/Target Anchor:
                                         </label>
-                                        <input type="checkbox" id="cfgBenchmarkInitialOnly" checked style="display:none;">
+                                        <input type="checkbox" id="cfgBenchmarkInitialOnly" checked
+                                            style="display:none;">
                                         <select id="cfgBenchmarkScope" class="straddle-select"
                                             style="font-weight:700; color:#f59e0b;"
                                             onchange="if (document.getElementById('cfgBenchmarkInitialOnly')) { document.getElementById('cfgBenchmarkInitialOnly').checked = (this.value === 'INITIAL_ONLY'); } if (typeof updateBenchmarkPreview === 'function') updateBenchmarkPreview();">
-                                            <option value="EXIT_CANDLE_CLOSE">Exit Minute Candle Close (e.g. exit @ 12:10:14 &rarr; 12:10 Close @ 12:11:00)</option>
-                                            <option value="REENTRY_CANDLE_OPEN">Re-Entry Minute Candle Open (Next Candle Open @ :00)</option>
-                                            <option value="INITIAL_ONLY" selected>Actual Broker Fill Price (Re-Entries Use Fill Price)</option>
-                                            <option value="REENTRY_PREV_CLOSE">Previous 1-Min Candle Close (T-1 Close - 0ms Delay)</option>
-                                            <option value="INHERIT_INITIAL">Inherit Initial Entry Anchor (Reuse 1st Ref)</option>
-                                            <option value="REENTRY_CANDLE_CLOSE">Wait for Re-Entry Candle Close (+1 Min Wait)</option>
+                                            <option value="EXIT_CANDLE_CLOSE">Exit Minute Candle Close (e.g. exit @
+                                                12:10:14 &rarr; 12:10 Close @ 12:11:00)</option>
+                                            <option value="REENTRY_CANDLE_OPEN">Re-Entry Minute Candle Open (Next Candle
+                                                Open @ :00)</option>
+                                            <option value="INITIAL_ONLY" selected>Actual Broker Fill Price (Re-Entries
+                                                Use Fill Price)</option>
+                                            <option value="REENTRY_PREV_CLOSE">Previous 1-Min Candle Close (T-1 Close -
+                                                0ms Delay)</option>
+                                            <option value="INHERIT_INITIAL">Inherit Initial Entry Anchor (Reuse 1st Ref)
+                                            </option>
+                                            <option value="REENTRY_CANDLE_CLOSE">Wait for Re-Entry Candle Close (+1 Min
+                                                Wait)</option>
                                         </select>
                                         <div style="font-size:10px; color:#64748b; margin-top:4px;">
                                             Independent SL &amp; Target anchor for all follow-up / re-entry trades.
@@ -2978,7 +2981,8 @@
                                         <div style="display:flex; gap:4px; margin-top:5px; flex-wrap:wrap;">
                                             <button type="button" class="straddle-btn btn-outline"
                                                 style="font-size:9.5px; padding:1px 6px; border-radius:3px;"
-                                                onclick="const el=document.getElementById('cfgBenchmarkMaxDevPct'); if(el){el.value=0; updateBenchmarkPreview();}">Off (0%)</button>
+                                                onclick="const el=document.getElementById('cfgBenchmarkMaxDevPct'); if(el){el.value=0; updateBenchmarkPreview();}">Off
+                                                (0%)</button>
                                             <button type="button" class="straddle-btn btn-outline"
                                                 style="font-size:9.5px; padding:1px 6px; border-radius:3px;"
                                                 onclick="const el=document.getElementById('cfgBenchmarkMaxDevPct'); if(el){el.value=5; updateBenchmarkPreview();}">5%</button>
@@ -2990,7 +2994,8 @@
                                                 onclick="const el=document.getElementById('cfgBenchmarkMaxDevPct'); if(el){el.value=15; updateBenchmarkPreview();}">15%</button>
                                         </div>
                                         <div style="font-size:10px; color:#64748b; margin-top:4px;">
-                                            Caps freak candle-close spikes relative to your fill price (e.g. 10% caps a +40% wick at +10%). 0 = Off.
+                                            Caps freak candle-close spikes relative to your fill price (e.g. 10% caps a
+                                            +40% wick at +10%). 0 = Off.
                                         </div>
                                     </div>
 
@@ -5164,103 +5169,143 @@
                 <button type="button" class="straddle-modal-close" onclick="closePushSettingsModal()">✕</button>
             </div>
             <div class="straddle-modal-body" style="max-height:76vh; overflow-y:auto;">
-                <div style="background:rgba(56,189,248,0.08); border:1px solid rgba(56,189,248,0.28); border-radius:8px; padding:11px 13px; margin-bottom:14px; font-size:11.5px; color:#cbd5e1; line-height:1.45;">
-                    <b style="color:#38bdf8;">How Background Alerts Work:</b> Mobile &amp; desktop browsers pause background tabs to save battery. Subscribing this device to <b>Server Web Push</b> lets your Oracle Cloud backend wake up the Straddle PWA and deliver instant alerts even when Chrome is minimized or your phone is locked.
+                <div
+                    style="background:rgba(56,189,248,0.08); border:1px solid rgba(56,189,248,0.28); border-radius:8px; padding:11px 13px; margin-bottom:14px; font-size:11.5px; color:#cbd5e1; line-height:1.45;">
+                    <b style="color:#38bdf8;">How Background Alerts Work:</b> Mobile &amp; desktop browsers pause
+                    background tabs to save battery. Subscribing this device to <b>Server Web Push</b> lets your Oracle
+                    Cloud backend wake up the Straddle PWA and deliver instant alerts even when Chrome is minimized or
+                    your phone is locked.
                 </div>
 
                 <!-- This Device Push Subscription Card -->
-                <div style="display:flex; align-items:center; justify-content:space-between; gap:10px; background:#0c111d; border:1px solid #1e293b; border-radius:8px; padding:12px 14px; margin-bottom:12px;">
+                <div
+                    style="display:flex; align-items:center; justify-content:space-between; gap:10px; background:#0c111d; border:1px solid #1e293b; border-radius:8px; padding:12px 14px; margin-bottom:12px;">
                     <div>
                         <div style="font-size:13px; font-weight:800; color:#f8fafc;">This Device Push Alerts</div>
-                        <div id="pushDeviceStatusText" style="font-size:11px; color:#94a3b8;">Checking browser support...</div>
+                        <div id="pushDeviceStatusText" style="font-size:11px; color:#94a3b8;">Checking browser
+                            support...</div>
                     </div>
                     <button type="button" id="pushDeviceToggleBtn" class="straddle-btn btn-primary"
                         onclick="toggleCurrentDevicePush()" style="white-space:nowrap;">Enable Push</button>
                 </div>
 
                 <!-- Master Global Push Toggle -->
-                <div style="display:flex; align-items:center; justify-content:space-between; background:#0c111d; border:1px solid #1e293b; border-radius:8px; padding:10px 14px; margin-bottom:12px;">
+                <div
+                    style="display:flex; align-items:center; justify-content:space-between; background:#0c111d; border:1px solid #1e293b; border-radius:8px; padding:10px 14px; margin-bottom:12px;">
                     <div>
                         <div style="font-size:12.5px; font-weight:800; color:#f8fafc;">Master Web Push Broadcast</div>
-                        <div style="font-size:11px; color:#94a3b8;">Enable or pause push delivery to all registered devices</div>
+                        <div style="font-size:11px; color:#94a3b8;">Enable or pause push delivery to all registered
+                            devices</div>
                     </div>
                     <label style="display:inline-flex; align-items:center; gap:8px; cursor:pointer;">
-                        <input type="checkbox" id="pushCfgEnabled" checked style="width:18px; height:18px; accent-color:#10b981;">
+                        <input type="checkbox" id="pushCfgEnabled" checked
+                            style="width:18px; height:18px; accent-color:#10b981;">
                         <span style="font-size:11.5px; font-weight:800; color:#10b981;">ACTIVE</span>
                     </label>
                 </div>
 
                 <!-- Screen Wake Lock (Keep Awake While Open) -->
-                <div style="display:flex; align-items:center; justify-content:space-between; background:#0c111d; border:1px solid #1e293b; border-radius:8px; padding:10px 14px; margin-bottom:14px;">
+                <div
+                    style="display:flex; align-items:center; justify-content:space-between; background:#0c111d; border:1px solid #1e293b; border-radius:8px; padding:10px 14px; margin-bottom:14px;">
                     <div>
-                        <div style="font-size:12.5px; font-weight:800; color:#f8fafc;">Keep Screen Awake (While App Open)</div>
-                        <div id="pushWakeLockStatus" style="font-size:11px; color:#94a3b8;">Prevents laptop/phone screen sleep while dashboard is visible</div>
+                        <div style="font-size:12.5px; font-weight:800; color:#f8fafc;">Keep Screen Awake (While App
+                            Open)</div>
+                        <div id="pushWakeLockStatus" style="font-size:11px; color:#94a3b8;">Prevents laptop/phone screen
+                            sleep while dashboard is visible</div>
                     </div>
                     <label style="display:inline-flex; align-items:center; gap:8px; cursor:pointer;">
-                        <input type="checkbox" id="pushWakeLockToggle" onchange="toggleWakeLockKeepAwake(this.checked)" style="width:18px; height:18px; accent-color:#38bdf8;">
+                        <input type="checkbox" id="pushWakeLockToggle" onchange="toggleWakeLockKeepAwake(this.checked)"
+                            style="width:18px; height:18px; accent-color:#38bdf8;">
                         <span style="font-size:11px; font-weight:800; color:#38bdf8;">AWAKE</span>
                     </label>
                 </div>
 
-                <div style="font-size:11px; font-weight:800; color:#38bdf8; text-transform:uppercase; letter-spacing:0.6px; margin-bottom:8px;">
+                <div
+                    style="font-size:11px; font-weight:800; color:#38bdf8; text-transform:uppercase; letter-spacing:0.6px; margin-bottom:8px;">
                     Push Alert Categories
                 </div>
                 <div style="display:grid; grid-template-columns:1fr 1fr; gap:8px; margin-bottom:14px;">
-                    <label style="display:flex; align-items:center; justify-content:space-between; padding:8px 10px; background:#0b0f19; border:1px solid #1e293b; border-radius:8px; cursor:pointer; font-size:11.5px; color:#f87171; font-weight:700;">
+                    <label
+                        style="display:flex; align-items:center; justify-content:space-between; padding:8px 10px; background:#0b0f19; border:1px solid #1e293b; border-radius:8px; cursor:pointer; font-size:11.5px; color:#f87171; font-weight:700;">
                         <span>🚨 Errors &amp; Rejects</span>
-                        <input type="checkbox" id="pushCat_errors" checked style="width:16px; height:16px; accent-color:#ef4444;">
+                        <input type="checkbox" id="pushCat_errors" checked
+                            style="width:16px; height:16px; accent-color:#ef4444;">
                     </label>
-                    <label style="display:flex; align-items:center; justify-content:space-between; padding:8px 10px; background:#0b0f19; border:1px solid #1e293b; border-radius:8px; cursor:pointer; font-size:11.5px; color:#fbbf24; font-weight:700;">
+                    <label
+                        style="display:flex; align-items:center; justify-content:space-between; padding:8px 10px; background:#0b0f19; border:1px solid #1e293b; border-radius:8px; cursor:pointer; font-size:11.5px; color:#fbbf24; font-weight:700;">
                         <span>⚠️ Cancellations</span>
-                        <input type="checkbox" id="pushCat_unexpected_cancellations" checked style="width:16px; height:16px; accent-color:#f59e0b;">
+                        <input type="checkbox" id="pushCat_unexpected_cancellations" checked
+                            style="width:16px; height:16px; accent-color:#f59e0b;">
                     </label>
-                    <label style="display:flex; align-items:center; justify-content:space-between; padding:8px 10px; background:#0b0f19; border:1px solid #1e293b; border-radius:8px; cursor:pointer; font-size:11.5px; color:#fb923c; font-weight:700;">
+                    <label
+                        style="display:flex; align-items:center; justify-content:space-between; padding:8px 10px; background:#0b0f19; border:1px solid #1e293b; border-radius:8px; cursor:pointer; font-size:11.5px; color:#fb923c; font-weight:700;">
                         <span>🛡️ Margin Safety</span>
-                        <input type="checkbox" id="pushCat_margin_safety" checked style="width:16px; height:16px; accent-color:#f97316;">
+                        <input type="checkbox" id="pushCat_margin_safety" checked
+                            style="width:16px; height:16px; accent-color:#f97316;">
                     </label>
-                    <label style="display:flex; align-items:center; justify-content:space-between; padding:8px 10px; background:#0b0f19; border:1px solid #1e293b; border-radius:8px; cursor:pointer; font-size:11.5px; color:#34d399; font-weight:700;">
+                    <label
+                        style="display:flex; align-items:center; justify-content:space-between; padding:8px 10px; background:#0b0f19; border:1px solid #1e293b; border-radius:8px; cursor:pointer; font-size:11.5px; color:#34d399; font-weight:700;">
                         <span>🎯 SL / Target Hits</span>
-                        <input type="checkbox" id="pushCat_sl_target_hits" checked style="width:16px; height:16px; accent-color:#10b981;">
+                        <input type="checkbox" id="pushCat_sl_target_hits" checked
+                            style="width:16px; height:16px; accent-color:#10b981;">
                     </label>
-                    <label style="display:flex; align-items:center; justify-content:space-between; padding:8px 10px; background:#0b0f19; border:1px solid #1e293b; border-radius:8px; cursor:pointer; font-size:11.5px; color:#38bdf8; font-weight:700;">
+                    <label
+                        style="display:flex; align-items:center; justify-content:space-between; padding:8px 10px; background:#0b0f19; border:1px solid #1e293b; border-radius:8px; cursor:pointer; font-size:11.5px; color:#38bdf8; font-weight:700;">
                         <span>⚡ Order Fills</span>
-                        <input type="checkbox" id="pushCat_order_fills" checked style="width:16px; height:16px; accent-color:#0ea5e9;">
+                        <input type="checkbox" id="pushCat_order_fills" checked
+                            style="width:16px; height:16px; accent-color:#0ea5e9;">
                     </label>
-                    <label style="display:flex; align-items:center; justify-content:space-between; padding:8px 10px; background:#0b0f19; border:1px solid #1e293b; border-radius:8px; cursor:pointer; font-size:11.5px; color:#c084fc; font-weight:700;">
+                    <label
+                        style="display:flex; align-items:center; justify-content:space-between; padding:8px 10px; background:#0b0f19; border:1px solid #1e293b; border-radius:8px; cursor:pointer; font-size:11.5px; color:#c084fc; font-weight:700;">
                         <span>🔐 Auth Events</span>
-                        <input type="checkbox" id="pushCat_auth_events" checked style="width:16px; height:16px; accent-color:#a855f7;">
+                        <input type="checkbox" id="pushCat_auth_events" checked
+                            style="width:16px; height:16px; accent-color:#a855f7;">
                     </label>
-                    <label style="display:flex; align-items:center; justify-content:space-between; padding:8px 10px; background:#0b0f19; border:1px solid #1e293b; border-radius:8px; cursor:pointer; font-size:11.5px; color:#94a3b8; font-weight:700; grid-column:span 2;">
+                    <label
+                        style="display:flex; align-items:center; justify-content:space-between; padding:8px 10px; background:#0b0f19; border:1px solid #1e293b; border-radius:8px; cursor:pointer; font-size:11.5px; color:#94a3b8; font-weight:700; grid-column:span 2;">
                         <span>⚙️ System Events (Startup / Sync)</span>
-                        <input type="checkbox" id="pushCat_system_events" style="width:16px; height:16px; accent-color:#64748b;">
+                        <input type="checkbox" id="pushCat_system_events"
+                            style="width:16px; height:16px; accent-color:#64748b;">
                     </label>
                 </div>
 
                 <!-- Registered Devices -->
-                <div style="font-size:11px; font-weight:800; color:#38bdf8; text-transform:uppercase; letter-spacing:0.6px; margin-bottom:6px;">
+                <div
+                    style="font-size:11px; font-weight:800; color:#38bdf8; text-transform:uppercase; letter-spacing:0.6px; margin-bottom:6px;">
                     Subscribed Devices (<span id="pushDeviceCount">0</span>)
                 </div>
-                <div id="pushDevicesList" style="background:#090a0e; border:1px solid #1e293b; border-radius:8px; padding:8px 10px; font-size:11px; color:#94a3b8; margin-bottom:12px; max-height:110px; overflow-y:auto;">
+                <div id="pushDevicesList"
+                    style="background:#090a0e; border:1px solid #1e293b; border-radius:8px; padding:8px 10px; font-size:11px; color:#94a3b8; margin-bottom:12px; max-height:110px; overflow-y:auto;">
                     No devices subscribed yet.
                 </div>
 
                 <!-- OS & Chrome Background Tips -->
-                <details style="background:#090a0e; border:1px solid #1e293b; border-radius:8px; padding:9px 12px; margin-bottom:10px; font-size:11px; color:#94a3b8;">
-                    <summary style="cursor:pointer; font-weight:800; color:#e2e8f0;">📋 Desktop &amp; Mobile Background Setup Checklist</summary>
+                <details
+                    style="background:#090a0e; border:1px solid #1e293b; border-radius:8px; padding:9px 12px; margin-bottom:10px; font-size:11px; color:#94a3b8;">
+                    <summary style="cursor:pointer; font-weight:800; color:#e2e8f0;">📋 Desktop &amp; Mobile Background
+                        Setup Checklist</summary>
                     <ul style="margin:8px 0 0 16px; padding:0; line-height:1.55;">
-                        <li><b>HTTPS Required:</b> Web Push requires <code>https://</code> (or <code>localhost</code>). Use your Oracle Cloud HTTPS domain (e.g. DuckDNS/Cloudflare/Nginx SSL) on mobile &amp; desktop.</li>
-                        <li><b>Desktop Chrome:</b> Open <code>chrome://settings/performance</code> → add this site under <b>Always keep these sites active</b>.</li>
-                        <li><b>Android:</b> Long-press the <b>StraddlePro</b> app icon → <b>App info</b> → <b>Battery</b> → select <b>Unrestricted</b>.</li>
-                        <li><b>iPhone (iOS 16.4+):</b> Open in Safari → Share → <b>Add to Home Screen</b>, then open the installed icon and tap <b>Enable Push</b>.</li>
+                        <li><b>HTTPS Required:</b> Web Push requires <code>https://</code> (or <code>localhost</code>).
+                            Use your Oracle Cloud HTTPS domain (e.g. DuckDNS/Cloudflare/Nginx SSL) on mobile &amp;
+                            desktop.</li>
+                        <li><b>Desktop Chrome:</b> Open <code>chrome://settings/performance</code> → add this site under
+                            <b>Always keep these sites active</b>.</li>
+                        <li><b>Android:</b> Long-press the <b>StraddlePro</b> app icon → <b>App info</b> →
+                            <b>Battery</b> → select <b>Unrestricted</b>.</li>
+                        <li><b>iPhone (iOS 16.4+):</b> Open in Safari → Share → <b>Add to Home Screen</b>, then open the
+                            installed icon and tap <b>Enable Push</b>.</li>
                     </ul>
                 </details>
 
-                <div id="pushTestResultBox" style="display:none; padding:9px 12px; border-radius:6px; font-size:11.5px; font-weight:700;"></div>
+                <div id="pushTestResultBox"
+                    style="display:none; padding:9px 12px; border-radius:6px; font-size:11.5px; font-weight:700;"></div>
             </div>
             <div class="straddle-modal-footer">
                 <button type="button" class="straddle-btn btn-outline" onclick="closePushSettingsModal()">Close</button>
-                <button type="button" class="straddle-btn btn-warning" onclick="testPushAlert()">🔔 Send Test Push</button>
-                <button type="button" class="straddle-btn btn-primary" onclick="savePushSettings()">💾 Save Push Settings</button>
+                <button type="button" class="straddle-btn btn-warning" onclick="testPushAlert()">🔔 Send Test
+                    Push</button>
+                <button type="button" class="straddle-btn btn-primary" onclick="savePushSettings()">💾 Save Push
+                    Settings</button>
             </div>
         </div>
     </div>
@@ -5282,23 +5327,12 @@
                         style="margin-top:4px; font-size:10.5px; color:#cbd5e1; white-space:pre-wrap; max-height:100px; overflow-y:auto;">Loading...</pre>
                 </div>
 
-                <div style="display:flex; flex-direction:column; gap:10px;">
-                    <div>
-                        <label style="font-size:11px; font-weight:700; color:#cbd5e1;">Commit & Push Message
-                            (Optional)</label>
-                        <input type="text" id="gitCommitMsg" class="straddle-form-input"
-                            placeholder="e.g. Added new BankNifty Iron Condor algo">
-                    </div>
-                </div>
-
                 <div id="gitActionOutput"
                     style="margin-top:12px; font-size:11.5px; font-family:var(--font-mono); display:none; padding:10px; border-radius:6px; max-height:120px; overflow-y:auto;">
                 </div>
             </div>
             <div class="straddle-modal-footer">
                 <button type="button" class="straddle-btn btn-outline" onclick="closeSystemUpdateModal()">Close</button>
-                <button type="button" class="straddle-btn btn-success" onclick="executeGitCommitPush()">🚀 Commit & Push
-                    to Cloud</button>
                 <button type="button" class="straddle-btn btn-primary" onclick="executeSafeGitPull()">📥 Fetch & Reload
                     (Zero Data Loss)</button>
             </div>
@@ -5313,24 +5347,30 @@
                 <div style="display:flex; align-items:center; gap:10px;">
                     <span style="font-size:18px;">🕯️</span>
                     <div>
-                        <div style="font-size:14.5px; font-weight:800; color:#f8fafc;">1-Minute Candle Reference Inspector</div>
-                        <div id="candleRefModalSub" style="font-size:11px; color:#94a3b8;">Select exact exchange 1m OHLC anchor to recalculate Target & Stoploss</div>
+                        <div style="font-size:14.5px; font-weight:800; color:#f8fafc;">1-Minute Candle Reference
+                            Inspector</div>
+                        <div id="candleRefModalSub" style="font-size:11px; color:#94a3b8;">Select exact exchange 1m OHLC
+                            anchor to recalculate Target & Stoploss</div>
                     </div>
                 </div>
                 <button type="button" class="straddle-modal-close" onclick="closeCandleRefPickerModal()">✕</button>
             </div>
             <div class="straddle-modal-body" style="padding:16px 20px;">
-                <div style="display:grid; grid-template-columns:1fr 1fr 1fr; gap:10px; margin-bottom:14px; background:rgba(15,23,42,0.7); border:1px solid rgba(56,189,248,0.18); border-radius:8px; padding:10px 12px;">
+                <div
+                    style="display:grid; grid-template-columns:1fr 1fr 1fr; gap:10px; margin-bottom:14px; background:rgba(15,23,42,0.7); border:1px solid rgba(56,189,248,0.18); border-radius:8px; padding:10px 12px;">
                     <div>
-                        <div style="font-size:10px; color:#94a3b8; text-transform:uppercase; font-weight:700;">Selected Anchor</div>
+                        <div style="font-size:10px; color:#94a3b8; text-transform:uppercase; font-weight:700;">Selected
+                            Anchor</div>
                         <div id="candleRefPreviewPrice" style="font-size:15px; font-weight:800; color:#38bdf8;">-</div>
                     </div>
                     <div>
-                        <div style="font-size:10px; color:#94a3b8; text-transform:uppercase; font-weight:700;">New Target</div>
+                        <div style="font-size:10px; color:#94a3b8; text-transform:uppercase; font-weight:700;">New
+                            Target</div>
                         <div id="candleRefPreviewTgt" style="font-size:15px; font-weight:800; color:#34d399;">-</div>
                     </div>
                     <div>
-                        <div style="font-size:10px; color:#94a3b8; text-transform:uppercase; font-weight:700;">New Stoploss</div>
+                        <div style="font-size:10px; color:#94a3b8; text-transform:uppercase; font-weight:700;">New
+                            Stoploss</div>
                         <div id="candleRefPreviewSl" style="font-size:15px; font-weight:800; color:#f87171;">-</div>
                     </div>
                 </div>
@@ -5338,13 +5378,15 @@
                 <div style="display:flex; flex-wrap:wrap; gap:8px; align-items:center; margin-bottom:12px;">
                     <div style="display:flex; align-items:center; gap:6px;">
                         <label style="font-size:11px; color:#cbd5e1; font-weight:700;">Time (HH:MM):</label>
-                        <input type="text" id="candleRefTimeInput" class="straddle-input" placeholder="09:41" maxlength="5"
+                        <input type="text" id="candleRefTimeInput" class="straddle-input" placeholder="09:41"
+                            maxlength="5"
                             style="width:74px; padding:4px 8px; font-size:12px; font-weight:700; text-align:center;"
                             oninput="onCandleRefManualInput()">
                     </div>
                     <div style="display:flex; align-items:center; gap:6px;">
                         <label style="font-size:11px; color:#cbd5e1; font-weight:700;">OHLC Field:</label>
-                        <select id="candleRefFieldSelect" class="straddle-select" style="padding:4px 8px; font-size:12px; font-weight:700;"
+                        <select id="candleRefFieldSelect" class="straddle-select"
+                            style="padding:4px 8px; font-size:12px; font-weight:700;"
                             onchange="updateCandleRefPreview()">
                             <option value="close" selected>Close</option>
                             <option value="open">Open</option>
@@ -5356,7 +5398,8 @@
                     </div>
                     <div style="display:flex; align-items:center; gap:6px; margin-left:auto;">
                         <label style="font-size:11px; color:#cbd5e1; font-weight:700;">Or Custom ₹:</label>
-                        <input type="number" step="0.05" min="0.05" id="candleRefCustomInput" class="straddle-input" placeholder="e.g. 113.25"
+                        <input type="number" step="0.05" min="0.05" id="candleRefCustomInput" class="straddle-input"
+                            placeholder="e.g. 113.25"
                             style="width:100px; padding:4px 8px; font-size:12px; font-weight:700;"
                             oninput="onCandleRefCustomInput()">
                     </div>
@@ -5364,8 +5407,10 @@
 
                 <div id="candleRefQuickPills" style="display:flex; flex-wrap:wrap; gap:6px; margin-bottom:10px;"></div>
 
-                <div id="candleRefLoading" style="text-align:center; padding:24px; color:#94a3b8; font-size:12px;">Loading 1-minute exchange candles...</div>
-                <div id="candleRefTableWrap" style="display:none; max-height:260px; overflow-y:auto; border:1px solid rgba(148,163,184,0.18); border-radius:8px;">
+                <div id="candleRefLoading" style="text-align:center; padding:24px; color:#94a3b8; font-size:12px;">
+                    Loading 1-minute exchange candles...</div>
+                <div id="candleRefTableWrap"
+                    style="display:none; max-height:260px; overflow-y:auto; border:1px solid rgba(148,163,184,0.18); border-radius:8px;">
                     <table style="width:100%; border-collapse:collapse; font-size:11.5px;">
                         <thead style="position:sticky; top:0; background:#0f172a; color:#94a3b8; text-align:right;">
                             <tr>
@@ -5381,9 +5426,12 @@
                     </table>
                 </div>
             </div>
-            <div class="straddle-modal-footer" style="padding:12px 20px; display:flex; justify-content:flex-end; gap:8px;">
-                <button type="button" class="straddle-btn btn-outline" onclick="closeCandleRefPickerModal()">Cancel</button>
-                <button type="button" class="straddle-btn btn-primary" id="btnApplyCandleRef" onclick="applyCandleRefPickerModal()" style="font-weight:800;">✅ Apply Reference Price</button>
+            <div class="straddle-modal-footer"
+                style="padding:12px 20px; display:flex; justify-content:flex-end; gap:8px;">
+                <button type="button" class="straddle-btn btn-outline"
+                    onclick="closeCandleRefPickerModal()">Cancel</button>
+                <button type="button" class="straddle-btn btn-primary" id="btnApplyCandleRef"
+                    onclick="applyCandleRefPickerModal()" style="font-weight:800;">✅ Apply Reference Price</button>
             </div>
         </div>
     </div>
@@ -7414,7 +7462,7 @@
                         }
                     }
                 }
-            }, 1000);
+           1000);
         });
     </script>
 
@@ -7688,11 +7736,15 @@
     <!-- FULL-SCREEN MULTI-CHART GRID MODAL (Upstox Live Feed) -->
     <div id="modalMultiStraddleChart" class="straddle-modal-backdrop hidden"
         style="display:none !important; z-index:10080; padding:0 !important;">
-        <div style="width:100vw; height:100vh; background:#05070e; display:flex; flex-direction:column; overflow:hidden;">
-            <div style="display:flex; justify-content:space-between; align-items:center; padding:8px 14px; background:#090d16; border-bottom:1px solid #1e293b; flex-wrap:wrap; gap:8px;">
+        <div
+            style="width:100vw; height:100vh; background:#05070e; display:flex; flex-direction:column; overflow:hidden;">
+            <div
+                style="display:flex; justify-content:space-between; align-items:center; padding:8px 14px; background:#090d16; border-bottom:1px solid #1e293b; flex-wrap:wrap; gap:8px;">
                 <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
                     <span style="font-weight:900; font-size:13px; color:#38bdf8;">⚡ STRADDLE MULTI-CHART (UPSTOX)</span>
-                    <select id="mcAssetSelect" class="straddle-select" style="padding:3px 8px; font-size:12px; font-weight:800; background:#111827; color:#60a5fa; border:1px solid #2563eb;" onchange="onMcAssetChange(this.value)">
+                    <select id="mcAssetSelect" class="straddle-select"
+                        style="padding:3px 8px; font-size:12px; font-weight:800; background:#111827; color:#60a5fa; border:1px solid #2563eb;"
+                        onchange="onMcAssetChange(this.value)">
                         <option value="NIFTY">NIFTY 50</option>
                         <option value="BANKNIFTY">BANKNIFTY</option>
                         <option value="FINNIFTY">FINNIFTY</option>
@@ -7711,7 +7763,9 @@
                         <option value="NATGASMINI">Natural Gas Mini (MCX)</option>
                         <option value="COPPER">Copper (MCX)</option>
                     </select>
-                    <select id="mcTfSelect" class="straddle-select" style="padding:3px 8px; font-size:11.5px; font-weight:700; background:#111827; color:#e2e8f0; border:1px solid #334155;" onchange="onMcTfChange(this.value)">
+                    <select id="mcTfSelect" class="straddle-select"
+                        style="padding:3px 8px; font-size:11.5px; font-weight:700; background:#111827; color:#e2e8f0; border:1px solid #334155;"
+                        onchange="onMcTfChange(this.value)">
                         <option value="1m">1m</option>
                         <option value="3m">3m</option>
                         <option value="5m" selected>5m</option>
@@ -7721,14 +7775,20 @@
                         <option value="1d">1D</option>
                     </select>
                     <div style="display:inline-flex; gap:4px;">
-                        <button type="button" id="mcLayoutBtn_1x1" onclick="setMcLayout('1x1')" style="padding:3px 8px; font-size:11px; font-weight:700; border:1px solid #334155; border-radius:4px; cursor:pointer;">1x1</button>
-                        <button type="button" id="mcLayoutBtn_1x2" onclick="setMcLayout('1x2')" style="padding:3px 8px; font-size:11px; font-weight:700; border:1px solid #334155; border-radius:4px; cursor:pointer;">1x2</button>
-                        <button type="button" id="mcLayoutBtn_2x2" onclick="setMcLayout('2x2')" style="padding:3px 8px; font-size:11px; font-weight:700; border:1px solid #334155; border-radius:4px; cursor:pointer;">2x2</button>
+                        <button type="button" id="mcLayoutBtn_1x1" onclick="setMcLayout('1x1')"
+                            style="padding:3px 8px; font-size:11px; font-weight:700; border:1px solid #334155; border-radius:4px; cursor:pointer;">1x1</button>
+                        <button type="button" id="mcLayoutBtn_1x2" onclick="setMcLayout('1x2')"
+                            style="padding:3px 8px; font-size:11px; font-weight:700; border:1px solid #334155; border-radius:4px; cursor:pointer;">1x2</button>
+                        <button type="button" id="mcLayoutBtn_2x2" onclick="setMcLayout('2x2')"
+                            style="padding:3px 8px; font-size:11px; font-weight:700; border:1px solid #334155; border-radius:4px; cursor:pointer;">2x2</button>
                     </div>
                 </div>
-                <button type="button" class="straddle-btn btn-danger" style="padding:4px 12px; font-size:11.5px;" onclick="closeMultiStraddleChartModal()">✕ Close</button>
+                <button type="button" class="straddle-btn btn-danger" style="padding:4px 12px; font-size:11.5px;"
+                    onclick="closeMultiStraddleChartModal()">✕ Close</button>
             </div>
-            <div id="mcGridContainer" style="flex:1; display:grid; grid-template-columns:1fr 1fr; grid-template-rows:1fr 1fr; gap:8px; padding:8px; min-height:0;"></div>
+            <div id="mcGridContainer"
+                style="flex:1; display:grid; grid-template-columns:1fr 1fr; grid-template-rows:1fr 1fr; gap:8px; padding:8px; min-height:0;">
+            </div>
         </div>
     </div>
 

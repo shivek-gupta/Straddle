@@ -589,9 +589,12 @@ function updateSpotPriceDisplay(spot, atm, und) {
             }
         }
 
-        // Live update active strategy terminal spot badge
+        // Live update active strategy terminal spot badge ONLY if tick matches active strategy's underlying
         const termSpotEl = document.getElementById("straddleTerminalSpotBadge");
-        if (termSpotEl) {
+        const activeStratUnd = (window._straddleState && window._straddleState.activeStrategy && window._straddleState.activeStrategy.underlying)
+            ? String(window._straddleState.activeStrategy.underlying).toUpperCase().replace(/\s+/g, "")
+            : "";
+        if (termSpotEl && (!activeStratUnd || clean === activeStratUnd)) {
             termSpotEl.textContent = "₹" + fmtPrice;
             if (prev > 0 && Math.abs(numSpot - prev) > 0.01) {
                 const isUp = numSpot > prev;
@@ -662,14 +665,18 @@ async function fetchLiveSpotTick() {
         const termEl = document.getElementById("straddleSubView_terminal");
         const inTerminal = termEl && termEl.style.display !== "none";
         const stratUnd = window._straddleState && window._straddleState.activeStrategy && window._straddleState.activeStrategy.underlying;
-        const und = (inTerminal && stratUnd) ? stratUnd : (window._activeGlobalUnderlying || stratUnd || "NIFTY");
+        const und = (inTerminal && stratUnd) ? String(stratUnd).toUpperCase().replace(/\s+/g, "") : (window._activeGlobalUnderlying || stratUnd || "NIFTY");
         const ctrl = new AbortController();
         const tid = setTimeout(() => ctrl.abort(), 2000);
         const resp = await fetch(`/api/straddle/spot?underlying=${encodeURIComponent(und)}`, { signal: ctrl.signal });
         clearTimeout(tid);
         const data = await resp.json();
         if (data && data.success && data.spot > 0) {
-            updateSpotPriceDisplay(data.spot, data.atm, data.underlying || und);
+            const respUnd = String(data.underlying || und).toUpperCase().replace(/\s+/g, "");
+            if (inTerminal && stratUnd && respUnd !== String(stratUnd).toUpperCase().replace(/\s+/g, "")) {
+                return;
+            }
+            updateSpotPriceDisplay(data.spot, data.atm, respUnd);
             const activeChart = String(window._activeChartUnderlying || "");
             const isOptionChart = activeChart.includes("CE") || activeChart.includes("PE");
             if (!isOptionChart && typeof updateLiveCandleTick === "function" && activeChart === und) {
