@@ -589,6 +589,20 @@ function updateSpotPriceDisplay(spot, atm, und) {
             }
         }
 
+        // Live update active strategy terminal spot badge
+        const termSpotEl = document.getElementById("straddleTerminalSpotBadge");
+        if (termSpotEl) {
+            termSpotEl.textContent = "₹" + fmtPrice;
+            if (prev > 0 && Math.abs(numSpot - prev) > 0.01) {
+                const isUp = numSpot > prev;
+                termSpotEl.classList.remove("tick-flash-up", "tick-flash-down");
+                termSpotEl.classList.add(isUp ? "tick-flash-up" : "tick-flash-down");
+                setTimeout(() => {
+                    if (termSpotEl) termSpotEl.classList.remove("tick-flash-up", "tick-flash-down");
+                }, 300);
+            }
+        }
+
         // Live update focused asset hero card LTP and ATM
         const heroLtpEl = document.getElementById("activeUndLtp");
         if (heroLtpEl) {
@@ -645,7 +659,10 @@ async function fetchLiveSpotTick() {
     if (_spotPollInFlight) return;
     _spotPollInFlight = true;
     try {
-        const und = window._activeGlobalUnderlying || (window._straddleState.activeStrategy && window._straddleState.activeStrategy.underlying) || "NIFTY";
+        const termEl = document.getElementById("straddleSubView_terminal");
+        const inTerminal = termEl && termEl.style.display !== "none";
+        const stratUnd = window._straddleState && window._straddleState.activeStrategy && window._straddleState.activeStrategy.underlying;
+        const und = (inTerminal && stratUnd) ? stratUnd : (window._activeGlobalUnderlying || stratUnd || "NIFTY");
         const ctrl = new AbortController();
         const tid = setTimeout(() => ctrl.abort(), 2000);
         const resp = await fetch(`/api/straddle/spot?underlying=${encodeURIComponent(und)}`, { signal: ctrl.signal });
@@ -11971,7 +11988,21 @@ function updateExecutionModeUI(mode) {
         }
     }
 
-    // Settings Dropdown Mode Label
+    // Settings Dropdown Mode Badge & Label
+    const settingsModeBadge = document.getElementById("settingsModeBadge");
+    if (settingsModeBadge) {
+        if (isPaper) {
+            settingsModeBadge.textContent = "🧪 PAPER";
+            settingsModeBadge.style.background = "rgba(168,85,247,0.15)";
+            settingsModeBadge.style.color = "#c084fc";
+            settingsModeBadge.style.borderColor = "#a855f7";
+        } else {
+            settingsModeBadge.textContent = "🟢 LIVE BROKER";
+            settingsModeBadge.style.background = "rgba(16,185,129,0.15)";
+            settingsModeBadge.style.color = "#10b981";
+            settingsModeBadge.style.borderColor = "#059669";
+        }
+    }
     const topbarLabel = document.getElementById("topbarModeLabel");
     if (topbarLabel) {
         topbarLabel.textContent = isPaper ? "Paper Simulation" : "Live Broker";

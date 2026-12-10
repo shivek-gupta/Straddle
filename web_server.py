@@ -2058,12 +2058,61 @@ def api_straddle_chart_candles():
         und = request.args.get("underlying") or request.args.get("symbol") or "NIFTY"
         tf = request.args.get("timeframe") or request.args.get("interval") or "5m"
         rng = request.args.get("range") or "1d"
+        ikey = request.args.get("instrument_key") or None
         mgr = get_straddle_manager()
-        candles_res = mgr.get_chart_candles(underlying=und, timeframe=tf, range_str=rng)
+        candles_res = mgr.get_chart_candles(underlying=und, timeframe=tf, range_str=rng, instrument_key=ikey)
         return jsonify(candles_res)
     except Exception as e:
         logger.error(f"Error in api_straddle_chart_candles: {e}")
         return jsonify({"status": "error", "success": False, "error": str(e), "candles": []}), 500
+
+
+@app.route("/api/straddle/combined_chart_candles", methods=["GET", "POST"])
+def api_straddle_combined_chart_candles():
+    try:
+        if request.method == "POST":
+            data = request.get_json(silent=True) or {}
+            und = data.get("underlying") or "NIFTY"
+            tf = data.get("timeframe") or "5m"
+            rng = data.get("range") or "1d"
+            exp_raw = data.get("expiry_ms")
+            exp_ms = int(exp_raw) if exp_raw and str(exp_raw).isdigit() else None
+            legs_spec = data.get("legs") or data.get("legs_spec") or "ATM_STRADDLE"
+        else:
+            und = request.args.get("underlying") or "NIFTY"
+            tf = request.args.get("timeframe") or "5m"
+            rng = request.args.get("range") or "1d"
+            exp_raw = request.args.get("expiry_ms")
+            exp_ms = int(exp_raw) if exp_raw and str(exp_raw).isdigit() else None
+            legs_spec = request.args.get("legs") or request.args.get("legs_spec") or "ATM_STRADDLE"
+        mgr = get_straddle_manager()
+        res = mgr.get_combined_chart_candles(
+            underlying=und,
+            timeframe=tf,
+            range_str=rng,
+            expiry_ms=exp_ms,
+            legs_spec=legs_spec,
+        )
+        return jsonify(res)
+    except Exception as e:
+        logger.error(f"Error in api_straddle_combined_chart_candles: {e}")
+        return jsonify({"status": "error", "success": False, "error": str(e), "candles": []}), 500
+
+
+@app.route("/api/straddle/live_ticks", methods=["GET", "POST"])
+def api_straddle_live_ticks():
+    try:
+        if request.method == "POST":
+            data = request.get_json(silent=True) or {}
+            keys = data.get("instrument_keys") or data.get("keys") or []
+        else:
+            raw_k = request.args.get("keys") or request.args.get("instrument_keys") or ""
+            keys = [k.strip() for k in raw_k.split(",") if k.strip()]
+        mgr = get_straddle_manager()
+        return jsonify(mgr.get_live_ticks(keys))
+    except Exception as e:
+        logger.error(f"Error in api_straddle_live_ticks: {e}")
+        return jsonify({"status": "error", "ticks": {}}), 500
 
 
 @app.route("/api/straddle/kronos_forecast", methods=["GET"])

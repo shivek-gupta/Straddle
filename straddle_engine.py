@@ -16874,32 +16874,46 @@ class StraddleManager:
             "opt_type": "",
         }
 
-    def get_chart_candles(self, underlying: str = "NIFTY", timeframe: str = "5m", range_str: str = "1d") -> Dict[str, Any]:
+    def get_chart_candles(
+        self,
+        underlying: str = "NIFTY",
+        timeframe: str = "5m",
+        range_str: str = "1d",
+        instrument_key: Optional[str] = None,
+        skip_live_tick: bool = False,
+    ) -> Dict[str, Any]:
         """
         Fetches authentic, broker-accurate continuous OHLCV candlestick data for NIFTY,
-        BANKNIFTY, and all MCX Commodities (GOLD, CRUDEOIL, NATURALGAS, SILVER, COPPER, etc.).
-        Always uses the latest active expiry contract for commodities and futures.
-        Supports timeframes: 1m, 3m, 5m, 15m, 1h, 1D.
-        Calibrates with real-time Kotak Neo broker tick feeds.
+        BANKNIFTY, and all MCX Commodities (GOLD, CRUDEOIL, NATURALGAS, SILVER, COPPER, etc.)
+        from Upstox API v2. Supports timeframes: 1m, 3m, 5m, 15m, 30m, 1h, 1D.
         """
         clean_und = str(underlying or "NIFTY").upper().replace(" ", "")
         tf = str(timeframe or "5m").lower()
         if tf not in ("1m", "3m", "5m", "15m", "30m", "1h", "60m", "1d"):
             tf = "5m"
 
-        meta = self._resolve_chart_instrument_key(underlying)
-        inst_key = meta.get("instrument_key")
-        disp_symbol = meta.get("display_symbol")
-        expiry_str = meta.get("expiry_str")
-        segment = meta.get("segment", "MCX_FO")
-        is_comm = meta.get("is_commodity", False)
-        is_opt = meta.get("is_option", False)
+        if instrument_key:
+            inst_key = str(instrument_key).strip()
+            disp_symbol = underlying
+            expiry_str = "OPTION"
+            segment = inst_key.split("|")[0] if "|" in inst_key else "NSE_FO"
+            is_comm = "MCX" in segment
+            is_opt = any(x in str(underlying).upper() for x in ("CE", "PE"))
+            meta = {"instrument_key": inst_key, "display_symbol": disp_symbol, "expiry_str": expiry_str, "segment": segment, "is_commodity": is_comm, "is_option": is_opt, "opt_root": clean_und}
+        else:
+            meta = self._resolve_chart_instrument_key(underlying)
+            inst_key = meta.get("instrument_key")
+            disp_symbol = meta.get("display_symbol")
+            expiry_str = meta.get("expiry_str")
+            segment = meta.get("segment", "MCX_FO")
+            is_comm = meta.get("is_commodity", False)
+            is_opt = meta.get("is_option", False)
 
         base_und = meta.get("opt_root") or clean_und
-        live_spot = self._get_underlying_spot_price(base_und)
+        live_spot = 0.0 if skip_live_tick else self._get_underlying_spot_price(base_und)
 
         # In-memory sub-second cache to prevent redundant HTTP requests to Upstox
-        cache_key = f"{clean_und}_{tf}_{range_str}"
+        cache_key = f"{inst_key or clean_und}_{tf}_{range_str}"
         now_ts = time.time()
         if hasattr(self, "_chart_candles_cache") and cache_key in self._chart_candles_cache:
             c_ts, c_res = self._chart_candles_cache[cache_key]
@@ -16924,6 +16938,13 @@ class StraddleManager:
         try:
             import requests
             headers = {"Accept": "application/json", "User-Agent": "Mozilla/5.0"}
+            try:
+                from upstox_feed import _get_upstox_token
+                upx_tok = _get_upstox_token()
+                if upx_tok:
+                    headers["Authorization"] = f"Bearer {upx_tok}"
+            except Exception:
+                pass
 
             today_dt = now_ist().date()
             today_str = today_dt.strftime("%Y-%m-%d")
@@ -17142,6 +17163,281 @@ class StraddleManager:
         if hasattr(self, "_chart_candles_cache"):
             self._chart_candles_cache[cache_key] = (now_ts, result)
         return result
+
+    def get_live_ticks(self, instrument_keys: List[str]) -> Dict[str, Any]:
+        """Fetch live LTP/ticks prioritizing Upstox feed, with Kotak Neo fallback for remaining keys."""
+        if not instrument_keys:
+            return {"status": "success", "ticks": {}}
+        ticks: Dict[str, Dict[str, Any]] = {}
+        try:
+            prices, raw_q = self._fetch_live_quotes(list(instrument_keys))
+            for k in instrument_keys:
+                q = raw_q.get(k) or {}
+                p = float(prices.get(k) or (q.get("ltp") if isinstance(q, dict) else 0.0) or 0.0)
+                if p > 0:
+                    ticks[k] = {"ltp": round(p, 2), "source": q.get("source", "live") if isinstance(q, dict) else "live"}
+        except Exception as e_lt:
+            logger.debug(f"get_live_ticks note: {e_lt}")
+        return {"status": "success", "ticks": ticks}
+
+    def get_combined_chart_candles(
+        self,
+        underlying: str = "NIFTY",
+        timeframe: str = "5m",
+        range_str: str = "1d",
+        expiry_ms: Optional[int] = None,
+        legs_spec: Any = "ATM_STRADDLE"
+    ) -> Dict[str, Any]:
+        """
+        Computes aligned combined option premium candles for ATM Straddle, OTM Strangles,
+        or custom multi-strike combinations, fed from Upstox historical/intraday candles + live ticks.
+        """
+        from concurrent.futures import ThreadPoolExecutor
+        clean_und = str(underlying or "NIFTY").upper().replace(" ", "")
+        tf = str(timeframe or "5m").lower()
+        if tf not in ("1m", "3m", "5m", "15m", "30m", "1h", "60m", "1d"):
+            tf = "5m"
+
+        # Support International Commodity Benchmarks (e.g., XAUUSD / GC=F for Gold International)
+        if isinstance(legs_spec, str) and legs_spec.upper().startswith("INTL:"):
+            intl_sym = legs_spec.split(":", 1)[1].strip() or "GC=F"
+            try:
+                import requests
+                yf_url = f"https://query1.finance.yahoo.com/v8/finance/chart/{intl_sym}"
+                yf_res = requests.get(
+                    yf_url,
+                    params={"interval": ("5m" if tf not in ("1m", "15m", "30m", "1h", "1d") else tf), "range": "5d"},
+                    headers={"User-Agent": "Mozilla/5.0"},
+                    timeout=4.0,
+                )
+                if yf_res.status_code == 200:
+                    meta_y = (yf_res.json().get("chart", {}).get("result") or [{}])[0]
+                    ts_list = meta_y.get("timestamp") or []
+                    quote_y = ((meta_y.get("indicators") or {}).get("quote") or [{}])[0]
+                    opens = quote_y.get("open") or []
+                    highs = quote_y.get("high") or []
+                    lows = quote_y.get("low") or []
+                    closes = quote_y.get("close") or []
+                    vols = quote_y.get("volume") or []
+                    intl_candles = []
+                    for i_t, t_ep in enumerate(ts_list):
+                        if i_t < len(closes) and closes[i_t] is not None:
+                            intl_candles.append({
+                                "time": int(t_ep),
+                                "open": round(float(opens[i_t] or closes[i_t]), 2),
+                                "high": round(float(highs[i_t] or closes[i_t]), 2),
+                                "low": round(float(lows[i_t] or closes[i_t]), 2),
+                                "close": round(float(closes[i_t]), 2),
+                                "volume": int(vols[i_t] or 0) if i_t < len(vols) and vols[i_t] is not None else 0,
+                            })
+                    cur_p = intl_candles[-1]["close"] if intl_candles else 0.0
+                    return {
+                        "status": "success",
+                        "underlying": clean_und,
+                        "legs": [],
+                        "combined_ltp": cur_p,
+                        "spot_price": cur_p,
+                        "atm_strike": 0,
+                        "available_strikes": [],
+                        "expiry_ms": None,
+                        "timeframe": tf,
+                        "candles": intl_candles,
+                        "currency": "USD",
+                    }
+            except Exception as e_intl:
+                logger.debug(f"Intl chart fetch note ({intl_sym}): {e_intl}")
+
+        step = STRIKE_STEPS.get(clean_und, 50)
+        spot_price = self._get_underlying_spot_price(clean_und)
+        if spot_price <= 0:
+            try:
+                spot_c = self.get_chart_candles(clean_und, "5m", "1d").get("candles", [])
+                if spot_c:
+                    spot_price = float(spot_c[-1]["close"])
+            except Exception:
+                pass
+        atm_strike = round(spot_price / step) * step if spot_price > 0 else 0
+
+        all_expiries = self.get_expiries_for_underlying(clean_und)
+        if expiry_ms and any(e["expiry_ms"] == expiry_ms for e in all_expiries):
+            target_expiry_ms = expiry_ms
+        else:
+            target_expiry_ms = all_expiries[0]["expiry_ms"] if all_expiries else None
+
+        resolved_legs: List[Dict[str, Any]] = []
+        if isinstance(legs_spec, str):
+            upper_spec = legs_spec.upper().strip()
+            if upper_spec in ("ATM_STRADDLE", "STRADDLE", "ATM"):
+                resolved_legs = [{"offset": 0, "type": "CE", "label": "ATM CE"}, {"offset": 0, "type": "PE", "label": "ATM PE"}]
+            elif upper_spec in ("OTM1_STRANGLE", "OTM1", "STRANGLE"):
+                resolved_legs = [{"offset": 1, "type": "CE", "label": "OTM1 CE"}, {"offset": -1, "type": "PE", "label": "OTM1 PE"}]
+            elif upper_spec in ("OTM2_STRANGLE", "OTM2"):
+                resolved_legs = [{"offset": 2, "type": "CE", "label": "OTM2 CE"}, {"offset": -2, "type": "PE", "label": "OTM2 PE"}]
+            elif upper_spec in ("OTM3_STRANGLE", "OTM3"):
+                resolved_legs = [{"offset": 3, "type": "CE", "label": "OTM3 CE"}, {"offset": -3, "type": "PE", "label": "OTM3 PE"}]
+            else:
+                try:
+                    parsed = json.loads(legs_spec)
+                    if isinstance(parsed, list):
+                        resolved_legs = parsed
+                except Exception:
+                    resolved_legs = [{"offset": 0, "type": "CE", "label": "ATM CE"}, {"offset": 0, "type": "PE", "label": "ATM PE"}]
+        elif isinstance(legs_spec, list):
+            resolved_legs = legs_spec
+        else:
+            resolved_legs = [{"offset": 0, "type": "CE", "label": "ATM CE"}, {"offset": 0, "type": "PE", "label": "ATM PE"}]
+
+        instruments = self._load_instruments_data()
+        und_options = [
+            r for r in instruments
+            if str(r.get("name", "")).upper() == clean_und
+            and str(r.get("instrument_type", "")).upper() in ("CE", "PE")
+        ]
+        expiry_options = [r for r in und_options if target_expiry_ms is None or r.get("expiry") == target_expiry_ms] or und_options
+        available_strikes = sorted({float(r.get("strike_price", 0.0)) for r in expiry_options if r.get("strike_price")})
+        if available_strikes and spot_price > 0:
+            atm_idx = min(range(len(available_strikes)), key=lambda i: abs(available_strikes[i] - spot_price))
+            atm_strike = available_strikes[atm_idx]
+        else:
+            atm_idx = 0
+
+        opt_lookup: Dict[Tuple[float, str], Dict[str, Any]] = {}
+        for r in expiry_options:
+            st = float(r.get("strike_price", 0.0))
+            it = str(r.get("instrument_type", "")).upper()
+            if (st, it) not in opt_lookup:
+                opt_lookup[(st, it)] = r
+
+        legs_info = []
+        leg_keys_for_ltp = []
+        for leg in resolved_legs:
+            opt_type = str(leg.get("type", "CE")).upper()
+            if "offset" in leg and available_strikes:
+                t_idx = max(0, min(len(available_strikes) - 1, atm_idx + int(leg["offset"])))
+                opt_strike = available_strikes[t_idx]
+            elif "offset" in leg:
+                opt_strike = float(atm_strike + int(leg["offset"]) * step)
+            else:
+                req_strike = float(leg.get("strike", atm_strike))
+                opt_strike = min(available_strikes, key=lambda s: abs(s - req_strike)) if available_strikes else req_strike
+
+            matched_inst = opt_lookup.get((opt_strike, opt_type))
+            if not matched_inst and und_options:
+                cands = [r for r in und_options if str(r.get("instrument_type", "")).upper() == opt_type]
+                if cands:
+                    matched_inst = min(cands, key=lambda r: abs(float(r.get("strike_price", 0.0)) - opt_strike))
+            if matched_inst:
+                ik = matched_inst.get("instrument_key")
+                actual_strike = float(matched_inst.get("strike_price", opt_strike))
+                st_str = str(int(actual_strike)) if actual_strike.is_integer() else str(actual_strike)
+                legs_info.append({
+                    "instrument_key": ik,
+                    "trading_symbol": matched_inst.get("trading_symbol"),
+                    "label": leg.get("label") or f"{st_str} {opt_type}",
+                    "strike": actual_strike,
+                    "type": opt_type,
+                    "expiry_ms": matched_inst.get("expiry"),
+                    "lot_size": matched_inst.get("lot_size") or DEFAULT_LOT_SIZES.get(clean_und, 65),
+                    "ltp": 0.0,
+                })
+                leg_keys_for_ltp.append(ik)
+
+        fetch_tf = "1d" if tf == "1d" else "1m"
+        legs_candles: List[Dict[int, Dict[str, Any]]] = []
+        if legs_info:
+            def _fetch_leg_c(l_info):
+                res_c = self.get_chart_candles(
+                    underlying=l_info["trading_symbol"],
+                    timeframe=fetch_tf,
+                    range_str=range_str,
+                    instrument_key=l_info["instrument_key"],
+                    skip_live_tick=True,
+                )
+                return {c["time"]: c for c in (res_c.get("candles") or [])}
+            with ThreadPoolExecutor(max_workers=min(6, len(legs_info))) as pool:
+                legs_candles = list(pool.map(_fetch_leg_c, legs_info))
+
+        ticks_map = self.get_live_ticks(leg_keys_for_ltp).get("ticks") or {}
+        combined_ltp = 0.0
+        for l_info in legs_info:
+            p = float(ticks_map.get(l_info["instrument_key"], {}).get("ltp") or 0.0)
+            if p > 0:
+                l_info["ltp"] = round(p, 2)
+                combined_ltp += p
+
+        combined_candles: List[Dict[str, Any]] = []
+        if legs_candles:
+            all_ts = sorted({ts for cmap in legs_candles for ts in cmap.keys()})
+            last_seen: List[Optional[Dict[str, Any]]] = [None] * len(legs_candles)
+            fine_combined: List[Dict[str, Any]] = []
+            for ts in all_ts:
+                has_d = False
+                for i_l, cmap in enumerate(legs_candles):
+                    c = cmap.get(ts)
+                    if c:
+                        last_seen[i_l] = c
+                        has_d = True
+                if not has_d or any(x is None for x in last_seen):
+                    continue
+                co = ch = cl = cc = 0.0
+                cv = 0
+                for i_l, cmap in enumerate(legs_candles):
+                    c = cmap.get(ts)
+                    if c:
+                        co += float(c["open"]); ch += float(c["high"]); cl += float(c["low"]); cc += float(c["close"])
+                        cv += int(c.get("volume", 0))
+                    else:
+                        pc = float(last_seen[i_l]["close"])
+                        co += pc; ch += pc; cl += pc; cc += pc
+                if cc > 0:
+                    fine_combined.append({
+                        "time": ts,
+                        "open": round(co, 2),
+                        "high": round(max(co, cc, ch), 2),
+                        "low": round(max(0.05, min(co, cc, cl)), 2),
+                        "close": round(cc, 2),
+                        "volume": cv,
+                    })
+
+            if tf == fetch_tf or tf == "1d":
+                combined_candles = fine_combined
+            else:
+                sec_map = {"1m": 60, "3m": 180, "5m": 300, "15m": 900, "30m": 1800, "1h": 3600, "60m": 3600}
+                b_sec = sec_map.get(tf, 300)
+                agg: Dict[int, Dict[str, Any]] = {}
+                for bar in fine_combined:
+                    ist_ep = bar["time"] + 19800
+                    be = (ist_ep - (ist_ep % b_sec)) - 19800
+                    if be not in agg:
+                        agg[be] = {"time": be, "open": bar["open"], "high": bar["high"], "low": bar["low"], "close": bar["close"], "volume": bar["volume"]}
+                    else:
+                        b = agg[be]
+                        b["high"] = max(b["high"], bar["high"])
+                        b["low"] = min(b["low"], bar["low"])
+                        b["close"] = bar["close"]
+                        b["volume"] += bar["volume"]
+                combined_candles = [agg[k] for k in sorted(agg.keys())]
+
+            if combined_candles and combined_ltp > 0 and all(l["ltp"] > 0 for l in legs_info):
+                lc = dict(combined_candles[-1])
+                lc["close"] = round(combined_ltp, 2)
+                lc["high"] = max(lc["high"], round(combined_ltp, 2))
+                lc["low"] = min(lc["low"], round(combined_ltp, 2))
+                combined_candles[-1] = lc
+
+        final_ltp = round(combined_ltp, 2) if combined_ltp > 0 else (round(combined_candles[-1]["close"], 2) if combined_candles else 0.0)
+        return {
+            "status": "success",
+            "underlying": clean_und,
+            "legs": legs_info,
+            "combined_ltp": final_ltp,
+            "spot_price": round(spot_price, 2),
+            "atm_strike": atm_strike,
+            "available_strikes": available_strikes,
+            "expiry_ms": target_expiry_ms,
+            "timeframe": tf,
+            "candles": combined_candles,
+        }
 
     def _extract_derivatives_intelligence(self, underlying: str, model_projected_range: float = 0.0) -> Dict[str, Any]:
         """
@@ -19964,11 +20260,17 @@ class StraddleManager:
                             strat["mtm_locked_floor"] = cur_locked_profit
 
                         # Check if locked profit floor is hit on market pullback/reversal
-                        if is_lock_active and cur_locked_profit is not None and strat.get("status") == "TRADE_ACTIVE":
+                        if is_lock_active and cur_locked_profit is not None and strat.get("status") in ("TRADE_ACTIVE", "ACTIVE") and not strat.get("_exit_in_progress"):
                             if strat_mtm <= cur_locked_profit:
                                 self._log_event(
                                     f"[{strat.get('name')}] 🎯 Lock & Trail Profit Triggered! Current MTM ₹{strat_mtm:.2f} fell to/below locked floor ₹{cur_locked_profit:.2f}. "
                                     f"Securing profit and squaring off all positions!"
+                                )
+                                self._send_telegram_alert(
+                                    f"🔒 *[LOCK & TRAIL HIT] {strat.get('underlying', '')} ({strat.get('name')})*\n"
+                                    f"• MTM: *₹{strat_mtm:.2f}* <= Locked Floor: *₹{cur_locked_profit:.2f}*\n"
+                                    f"• Action: Squaring off all positions to secure profit.",
+                                    category="sl_target_hits",
                                 )
                                 action = mtm_tgt.get("action", "Square off all positions")
                                 strat["status"] = "TERMINATED"
@@ -19984,8 +20286,14 @@ class StraddleManager:
 
                     elif tgt_type in ("MTM in total amount", "Fixed Amount", "Fixed Target (Amount)", "Fixed Target"):
                         tgt_val = abs(float(mtm_tgt.get("value", 0.0))) * strat_lots
-                        if tgt_val > 0 and strat_mtm >= tgt_val and strat.get("status") == "TRADE_ACTIVE":
+                        if tgt_val > 0 and strat_mtm >= tgt_val and strat.get("status") in ("TRADE_ACTIVE", "ACTIVE") and not strat.get("_exit_in_progress"):
                             self._log_event(f"MTM Target reached for '{strat.get('name')}'. Current MTM: ₹{strat_mtm:.2f} >= ₹{tgt_val:.2f}. Squaring off.")
+                            self._send_telegram_alert(
+                                f"🎯 *[MTM TARGET HIT] {strat.get('underlying', '')} ({strat.get('name')})*\n"
+                                f"• MTM: *₹{strat_mtm:.2f}* >= Target: *₹{tgt_val:.2f}*\n"
+                                f"• Action: Squaring off all positions.",
+                                category="sl_target_hits",
+                            )
                             action = mtm_tgt.get("action", "Square off all positions")
                             strat["status"] = "TERMINATED"
                             if "terminate" in str(action).lower():
@@ -19998,21 +20306,38 @@ class StraddleManager:
                                 daemon=True
                             ).start()
 
-                # Check Strategy-level MTM Stoploss
+                # Check Strategy-level MTM Stoploss (Fixed & Trailing Stoploss)
                 mtm_sl = strat.get("mtm_stoploss") or strat.get("mtm_sl") or {}
                 mtm_sl_enabled = mtm_sec_enabled and mtm_sl.get("enabled", True)
-                sl_type = mtm_sl.get("type", "None")
+                sl_type = str(mtm_sl.get("type") or "None")
 
                 if mtm_sl_enabled and sl_type not in ("None", None, ""):
-                    if sl_type in ("MTM in total amount", "Fixed Amount"):
-                        sl_val = abs(float(mtm_sl.get("value", 0.0))) * strat_lots
+                    if sl_type in ("MTM in total amount", "Fixed Amount", "Trailing Stoploss", "Trailing SL"):
+                        base_sl_val = abs(float(mtm_sl.get("value", 0.0))) * strat_lots
+                        eff_sl_floor = -base_sl_val
+                        if "trail" in sl_type.lower() and base_sl_val > 0:
+                            t_step_sl = float(mtm_sl.get("trail_step") or mtm_tgt.get("trail_step") or 0.0) * strat_lots
+                            t_val_sl = float(mtm_sl.get("trail_val") or mtm_tgt.get("trail_val") or 0.0) * strat_lots
+                            peak_sl_mtm = max(float(strat.get("_mtm_sl_peak_profit") or 0.0), strat_mtm)
+                            strat["_mtm_sl_peak_profit"] = peak_sl_mtm
+                            if t_step_sl > 0 and t_val_sl > 0 and peak_sl_mtm >= t_step_sl:
+                                sl_steps = int(peak_sl_mtm // t_step_sl)
+                                eff_sl_floor = round(-base_sl_val + (sl_steps * t_val_sl), 2)
+                            strat["mtm_sl_effective_floor"] = eff_sl_floor
+
                         adv_cfg = strat.get("advanced_settings") or strat.get("advanced") or {}
                         mtm_delay = int(adv_cfg.get("mtm_sl_delay_sec") or 0)
                         trade_ts = float(strat.get("_trade_active_ts") or strat.get("_last_entry_attempt_ts") or 0.0)
                         delay_active = (mtm_delay > 0 and trade_ts > 0 and (time.time() - trade_ts) < mtm_delay)
 
-                        if sl_val > 0 and strat_mtm <= -sl_val and strat.get("status") == "TRADE_ACTIVE" and not delay_active:
-                            self._log_event(f"MTM Stoploss breached for '{strat.get('name')}'. Current MTM: ₹{strat_mtm:.2f} <= -₹{sl_val:.2f}. Squaring off.")
+                        if base_sl_val > 0 and strat_mtm <= eff_sl_floor and strat.get("status") in ("TRADE_ACTIVE", "ACTIVE") and not strat.get("_exit_in_progress") and not delay_active:
+                            self._log_event(f"MTM Stoploss breached for '{strat.get('name')}'. Current MTM: ₹{strat_mtm:.2f} <= ₹{eff_sl_floor:.2f}. Squaring off.")
+                            self._send_telegram_alert(
+                                f"🔴 *[MTM STOPLOSS HIT] {strat.get('underlying', '')} ({strat.get('name')})*\n"
+                                f"• MTM: *₹{strat_mtm:.2f}* <= SL Floor: *₹{eff_sl_floor:.2f}*\n"
+                                f"• Action: Squaring off all positions.",
+                                category="sl_target_hits",
+                            )
                             action = mtm_sl.get("action", "Square off all positions")
                             strat["status"] = "TERMINATED"
                             if "terminate" in str(action).lower():
@@ -20021,7 +20346,7 @@ class StraddleManager:
                             self._save_strategies()
                             threading.Thread(
                                 target=self._run_bg_square_off,
-                                args=(strat, broker, "MTM STOPLOSS BREACHED", action),
+                                args=(strat, broker, f"MTM STOPLOSS BREACHED (₹{eff_sl_floor:.2f})", action),
                                 daemon=True
                             ).start()
 

@@ -273,10 +273,9 @@
 
         <div class="straddle-header-controls"
             style="display:flex; align-items:center; gap:6px; flex-wrap:nowrap; flex-shrink:0;">
-            <!-- Interactive Live / Paper Trading Mode Pill (Compact Green Dot) -->
+            <!-- Interactive Live / Paper Trading Mode Pill (Moved into Settings Menu) -->
             <button type="button" id="topbarModePillBtn" onclick="toggleStraddleExecutionMode()"
-                style="display:inline-flex; align-items:center; justify-content:center; background:rgba(16,185,129,0.12); border:1px solid #10b981; padding:4px 8px; border-radius:6px; font-family:var(--font-mono); font-size:12px; font-weight:800; cursor:pointer; color:#10b981; transition:all 0.2s ease; flex-shrink:0;"
-                title="Kotak Neo Live Broker Connected (Click to switch to Paper)">
+                style="display:none !important;">
                 <span id="topbarModePillIcon">🟢</span>
                 <span id="topbarModePillText" style="display:none;">LIVE BROKER</span>
             </button>
@@ -345,6 +344,19 @@
                         </button>
                     </div>
 
+                    <!-- Execution Mode Switch (Live Broker / Paper Trading) -->
+                    <div id="settingsMenuModeRow"
+                        onclick="toggleStraddleExecutionMode(); closeTopbarSettingsDropdown();"
+                        style="display:flex; align-items:center; justify-content:space-between; padding:10px 14px; border-bottom:1px solid rgba(255,255,255,0.06); cursor:pointer; transition:background 0.15s ease;"
+                        onmouseenter="this.style.background='#161822'"
+                        onmouseleave="this.style.background='transparent'" title="Switch between Kotak Neo Live Broker and Paper Trading">
+                        <div style="display:flex; align-items:center; gap:8px;">
+                            <span>⚡</span>
+                            <span style="font-weight:700; color:#f8fafc; font-size:12px;">Trading Mode</span>
+                        </div>
+                        <span id="settingsModeBadge"
+                            style="background:rgba(16,185,129,0.15); color:#10b981; border:1px solid #059669; border-radius:4px; padding:1px 6px; font-size:10px; font-weight:800;">🟢 LIVE BROKER</span>
+                    </div>
                     <!-- Kotak API Credentials -->
                     <div id="kotakAuthStatusPill"
                         class="{% if not (auth_status and auth_status.is_authenticated) %}disconnected{% endif %}"
@@ -1058,7 +1070,7 @@
                     <!-- Filter & Action Strip -->
                     <div
                         style="display:flex; justify-content:space-between; align-items:center; background:#090a0e; border:1px solid rgba(255,255,255,0.08); border-radius:8px; padding:8px 14px; margin-bottom:12px; flex-wrap:wrap; gap:10px; max-width:100%; box-sizing:border-box;">
-                        <div style="display:flex; align-items:center; gap:12px; flex-wrap:wrap; min-width:0;">
+                        <div style="display:none; align-items:center; gap:12px; flex-wrap:wrap; min-width:0;">
                             <div
                                 style="display:flex; align-items:center; gap:6px; background:#111726; border:1px solid rgba(255,255,255,0.1); border-radius:6px; padding:4px 10px;">
                                 <span id="lblStraddleAlgosTotalMtm"
@@ -1200,6 +1212,9 @@
                             <span class="straddle-title-text" id="straddleTerminalStrategyTitle">straddle</span>
                             <span id="straddleTerminalUnderlyingBadge" class="algo-underlying-pill"
                                 style="font-size:11px; font-weight:800; padding:2px 8px; border-radius:4px; background:rgba(56,189,248,0.15); color:#38bdf8; border:1px solid rgba(56,189,248,0.35); margin-left:4px;">NIFTY</span>
+                            <span id="straddleTerminalSpotBadge"
+                                style="font-size:11.5px; font-weight:800; font-family:var(--font-mono); padding:2px 8px; border-radius:4px; background:rgba(16,185,129,0.12); color:#34d399; border:1px solid rgba(16,185,129,0.35);"
+                                title="Live Underlying Price (Upstox Feed)">₹ --</span>
                             <span id="straddleStatusBadge" class="straddle-pill-badge straddle-badge-active">Trade
                                 Active</span>
 
@@ -6122,8 +6137,14 @@
                     </div>
                 </div>
 
-                <!-- Right: Action Buttons (Fullscreen, Compact, Refresh, Close) -->
+                <!-- Right: Action Buttons (Multi-Chart, Fullscreen, Compact, Refresh, Close) -->
                 <div style="display:flex; align-items:center; gap:6px;">
+                    <button type="button" class="straddle-btn"
+                        onclick="if(typeof openMultiStraddleChartModal==='function'){ closeLiveChartModal(); openMultiStraddleChartModal(); }"
+                        style="padding:3px 9px; font-size:11px; font-weight:800; background:linear-gradient(135deg,#0284c7,#2563eb); border:1px solid #38bdf8; color:#fff; border-radius:5px; cursor:pointer; display:inline-flex; align-items:center; gap:4px;"
+                        title="Open Full-Screen Multi-Chart Grid (Spot, Gold Intl, ATM Straddle, OTM Strangle, Custom Strikes)">
+                        <span>⚡ Multi-Chart Grid</span>
+                    </button>
                     <button type="button" id="btnToggleChartFullscreen" class="straddle-btn"
                         onclick="toggleChartFullscreen()"
                         style="padding:3px 9px; font-size:11px; font-weight:700; background:#161822; border:1px solid rgba(255,255,255,0.18); color:#cbd5e1; border-radius:5px; cursor:pointer; display:inline-flex; align-items:center; gap:4px;"
@@ -7664,6 +7685,54 @@
         </div>
     </div>
 
+    <!-- FULL-SCREEN MULTI-CHART GRID MODAL (Upstox Live Feed) -->
+    <div id="modalMultiStraddleChart" class="straddle-modal-backdrop hidden"
+        style="display:none !important; z-index:10080; padding:0 !important;">
+        <div style="width:100vw; height:100vh; background:#05070e; display:flex; flex-direction:column; overflow:hidden;">
+            <div style="display:flex; justify-content:space-between; align-items:center; padding:8px 14px; background:#090d16; border-bottom:1px solid #1e293b; flex-wrap:wrap; gap:8px;">
+                <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
+                    <span style="font-weight:900; font-size:13px; color:#38bdf8;">⚡ STRADDLE MULTI-CHART (UPSTOX)</span>
+                    <select id="mcAssetSelect" class="straddle-select" style="padding:3px 8px; font-size:12px; font-weight:800; background:#111827; color:#60a5fa; border:1px solid #2563eb;" onchange="onMcAssetChange(this.value)">
+                        <option value="NIFTY">NIFTY 50</option>
+                        <option value="BANKNIFTY">BANKNIFTY</option>
+                        <option value="FINNIFTY">FINNIFTY</option>
+                        <option value="MIDCPNIFTY">MIDCPNIFTY</option>
+                        <option value="SENSEX">SENSEX</option>
+                        <option value="BANKEX">BANKEX</option>
+                        <option value="CRUDEOIL">Crude Oil (MCX)</option>
+                        <option value="CRUDEOILM">Crude Oil Mini (MCX)</option>
+                        <option value="CRUDEOIL_NSE">Crude Oil (NSE)</option>
+                        <option value="CRUDEOILM_NSE">Crude Oil Mini (NSE)</option>
+                        <option value="GOLD">Gold (MCX)</option>
+                        <option value="GOLDM">Gold Mini (MCX)</option>
+                        <option value="SILVER">Silver (MCX)</option>
+                        <option value="SILVERM">Silver Mini (MCX)</option>
+                        <option value="NATURALGAS">Natural Gas (MCX)</option>
+                        <option value="NATGASMINI">Natural Gas Mini (MCX)</option>
+                        <option value="COPPER">Copper (MCX)</option>
+                    </select>
+                    <select id="mcTfSelect" class="straddle-select" style="padding:3px 8px; font-size:11.5px; font-weight:700; background:#111827; color:#e2e8f0; border:1px solid #334155;" onchange="onMcTfChange(this.value)">
+                        <option value="1m">1m</option>
+                        <option value="3m">3m</option>
+                        <option value="5m" selected>5m</option>
+                        <option value="15m">15m</option>
+                        <option value="30m">30m</option>
+                        <option value="1h">1h</option>
+                        <option value="1d">1D</option>
+                    </select>
+                    <div style="display:inline-flex; gap:4px;">
+                        <button type="button" id="mcLayoutBtn_1x1" onclick="setMcLayout('1x1')" style="padding:3px 8px; font-size:11px; font-weight:700; border:1px solid #334155; border-radius:4px; cursor:pointer;">1x1</button>
+                        <button type="button" id="mcLayoutBtn_1x2" onclick="setMcLayout('1x2')" style="padding:3px 8px; font-size:11px; font-weight:700; border:1px solid #334155; border-radius:4px; cursor:pointer;">1x2</button>
+                        <button type="button" id="mcLayoutBtn_2x2" onclick="setMcLayout('2x2')" style="padding:3px 8px; font-size:11px; font-weight:700; border:1px solid #334155; border-radius:4px; cursor:pointer;">2x2</button>
+                    </div>
+                </div>
+                <button type="button" class="straddle-btn btn-danger" style="padding:4px 12px; font-size:11.5px;" onclick="closeMultiStraddleChartModal()">✕ Close</button>
+            </div>
+            <div id="mcGridContainer" style="flex:1; display:grid; grid-template-columns:1fr 1fr; grid-template-rows:1fr 1fr; gap:8px; padding:8px; min-height:0;"></div>
+        </div>
+    </div>
+
+    <script src="/static/js/straddle_multi_chart.js?v=1"></script>
 </body>
 
 </html>
