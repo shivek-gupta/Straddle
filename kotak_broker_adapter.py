@@ -579,10 +579,21 @@ class KotakNeoBrokerAdapter(BaseBrokerAdapter):
                             continue
                         mc = getattr(mgr, "_minute_candles", {}).get(k)
                         if mc:
-                            last_b = list(mc.values())[-1]
-                            v = float(last_b.get("close") or last_b.get("ltp") or 0.0)
-                            if v > 0:
-                                return v
+                            today_s = time.strftime("%Y-%m-%d")
+                            try:
+                                from straddle_engine import today_ist_str
+                                today_s = today_ist_str()
+                            except Exception:
+                                pass
+                            valid_keys = [
+                                hm for hm, bar in mc.items()
+                                if isinstance(bar, dict) and (not bar.get("date") or bar.get("date") == today_s)
+                            ]
+                            if valid_keys:
+                                last_b = mc[max(valid_keys)]
+                                v = float(last_b.get("close") or last_b.get("ltp") or 0.0)
+                                if v > 0:
+                                    return v
             except Exception:
                 pass
             if instrument_key or symbol:
@@ -612,22 +623,22 @@ class KotakNeoBrokerAdapter(BaseBrokerAdapter):
                     mkt_price = p_flt + buf
                 else:
                     mkt_price = 5.0  # Safe non-zero fallback instead of 100.0
-                clean_price = str(round_to_tick(max(0.05, mkt_price), tick_size=tick_size))
+                clean_price = str(round_to_tick(max(tick_size, mkt_price), tick_size=tick_size))
             else:
                 # Marketable Sell limit order: scaled buffer so order crosses bid immediately even during opening volatility
                 if p_flt > 0:
                     buf = 0.25 if p_flt < 5.0 else (0.60 if p_flt < 20.0 else max(1.00, min(mkt_cap, p_flt * 0.035)))
-                    mkt_price = max(0.05, p_flt - buf)
+                    mkt_price = max(tick_size, p_flt - buf)
                 else:
-                    mkt_price = 0.05
-                clean_price = str(round_to_tick(max(0.05, mkt_price), tick_size=tick_size))
+                    mkt_price = tick_size
+                clean_price = str(round_to_tick(max(tick_size, mkt_price), tick_size=tick_size))
         elif clean_ot in ("L", "SL"):
             p_flt = float(price or 0.0)
             if p_flt <= 0:
                 p_flt = _fast_ltp_lookup()
                 if p_flt <= 0:
-                    p_flt = 5.0 if clean_tt == "B" else 0.05
-            clean_price = str(round_to_tick(max(0.05, p_flt), tick_size=tick_size))
+                    p_flt = 5.0 if clean_tt == "B" else tick_size
+            clean_price = str(round_to_tick(max(tick_size, p_flt), tick_size=tick_size))
         else:
             clean_price = "0"
 

@@ -8339,17 +8339,27 @@ class StraddleManager:
                 base_p = 5.0
 
             # Controlled marketable buffer to cross the spread and fill instantaneously (<10ms)
-            # while strictly staying within exchange Limit Price Protection (LPP) bands
+            # while strictly staying within exchange Limit Price Protection (LPP) bands.
+            # Widen during first 60s of session open (NSE 09:15, MCX 09:00 & 15:30) so deep-OTM hedges
+            # never sit resting behind wide opening spreads and stall short straddle entry.
+            _now_h_op = now_ist()
+            _cur_h_sec = _now_h_op.hour * 3600 + _now_h_op.minute * 60 + _now_h_op.second
+            _is_hedge_open = (
+                (9 * 3600 + 15 * 60 <= _cur_h_sec <= 9 * 3600 + 16 * 60)
+                or (9 * 3600 <= _cur_h_sec <= 9 * 3600 + 60)
+                or (15 * 3600 + 30 * 60 <= _cur_h_sec <= 15 * 3600 + 31 * 60)
+            )
+            _h_open_mult = 1.6 if _is_hedge_open else 1.0
             if base_p < 1.0:
-                buf = 0.25
+                buf = 0.35 * _h_open_mult
             elif base_p < 5.0:
-                buf = 0.50
+                buf = 0.75 * _h_open_mult
             elif base_p < 20.0:
-                buf = 0.80
+                buf = max(1.25, base_p * 0.12) * _h_open_mult
             elif base_p < 50.0:
-                buf = 1.50
+                buf = max(2.00, base_p * 0.08) * _h_open_mult
             else:
-                buf = max(1.50, min(3.50, base_p * 0.035))
+                buf = max(2.00, min(mkt_cap_inr, base_p * 0.04 * _h_open_mult))
 
             raw_limit = base_p + buf
 
@@ -8359,7 +8369,7 @@ class StraddleManager:
             if high_range > 0 and raw_limit >= high_range:
                 raw_limit = max(tick_sz_h, high_range - tick_sz_h)
 
-            limit_price = round_to_tick(raw_limit, symbol=contract.get("trading_symbol", ""), instrument_key=contract.get("instrument_key", ""))
+            limit_price = round_to_tick(max(tick_sz_h, raw_limit), symbol=contract.get("trading_symbol", ""), instrument_key=contract.get("instrument_key", ""))
         else:
             effective_order_type = "LIMIT" if "Limit" in order_type_cfg else "MARKET"
             # Anchor SELL to live best_bid (or min(ltp, bid)) and BUY to live best_ask (or max(ltp, ask))
@@ -8375,10 +8385,14 @@ class StraddleManager:
                     if best_ask > 0.0:
                         anchor_p = max(ltp, best_ask) if ltp > 0.0 else best_ask
 
-            # Opening-window volatility guard: widen marketable buffer by 1.5x during first 15s of market open
+            # Opening-window volatility guard: widen marketable buffer by 1.5x during first 60s of NSE/MCX open
             _now_op = now_ist()
             _cur_sec_op = _now_op.hour * 3600 + _now_op.minute * 60 + _now_op.second
-            _is_open_burst = (9 * 3600 + 15 * 60 <= _cur_sec_op <= 9 * 3600 + 15 * 60 + 15) or (9 * 3600 <= _cur_sec_op <= 9 * 3600 + 15)
+            _is_open_burst = (
+                (9 * 3600 + 15 * 60 <= _cur_sec_op <= 9 * 3600 + 16 * 60)
+                or (9 * 3600 <= _cur_sec_op <= 9 * 3600 + 60)
+                or (15 * 3600 + 30 * 60 <= _cur_sec_op <= 15 * 3600 + 31 * 60)
+            )
             _open_mult = 1.5 if _is_open_burst else 1.0
 
             if effective_order_type == "LIMIT":
@@ -8409,16 +8423,16 @@ class StraddleManager:
 
             limit_price = round_to_tick(max(tick_sz_l, raw_limit), symbol=contract.get("trading_symbol", ""), instrument_key=contract.get("instrument_key", ""))
 
-        # Guarantee strict positive price floor for Limit orders to eliminate any 0-price rejection
+        # Guarantee strict positive price floor for Limit orders respecting exchange tick size (0.05/0.10/0.50/1.00)
         if effective_order_type == "LIMIT":
-            limit_price = round_to_tick(max(0.05, float(limit_price or 0.05)), symbol=contract.get("trading_symbol", ""), instrument_key=contract.get("instrument_key", ""))
+            _tick_floor = get_tick_size_for_symbol(contract.get("trading_symbol", ""), contract.get("instrument_key", ""))
+            limit_price = round_to_tick(max(_tick_floor, float(limit_price or _tick_floor)), symbol=contract.get("trading_symbol", ""), instrument_key=contract.get("instrument_key", ""))
 
         tag_prefix = "re" if is_re_entry else "ent"
         und_name = contract.get("underlying") or leg_cfg.get("underlying") or "NIFTY"
         total_lots = lots * multiplier
         sliced_lots = slice_lots_by_freeze(total_lots, und_name)
         t_entry_dispatch = time.perf_counter()
-        entry_dispatch_ist = now_ist_str()
         entry_dispatch_ist = now_ist_ms_str()
 
         if len(sliced_lots) > 1:
@@ -8584,10 +8598,10 @@ class StraddleManager:
         # Live Broker fill synchronization and hedge guard
         placed_oid = str(order_res.get("order_id") or "")
         if order_res.get("success") and exec_mode == "LIVE_BROKER" and placed_oid and not placed_oid.startswith("PAPER_") and not placed_oid.startswith("ORD_"):
-            # For BUY hedges, poll ultra-fast (0.6s) and chase-modify with fresh Ask if resting open.
+            # For BUY hedges, poll ultra-fast (0.20s) and chase-modify aggressively with fresh Ask if resting open.
             # For Main Entry legs, if entry_chase_enabled is True, poll fast (entry_chase_wait_ms) and chase-modify with fresh Bid/Ask!
-            timeout_sec = 0.6 if is_buy_hedge else ((entry_chase_wait_ms / 1000.0) if entry_chase_enabled else 12.0)
-            fill_res = broker.wait_for_order_fill(placed_oid, timeout_sec=timeout_sec, poll_interval_sec=0.035)
+            timeout_sec = 0.20 if is_buy_hedge else ((entry_chase_wait_ms / 1000.0) if entry_chase_enabled else 12.0)
+            fill_res = broker.wait_for_order_fill(placed_oid, timeout_sec=timeout_sec, poll_interval_sec=0.025 if is_buy_hedge else 0.035)
             t_fill_perf = time.perf_counter()
 
             def _is_resting_timeout(f_res: Dict[str, Any]) -> bool:
@@ -8613,20 +8627,21 @@ class StraddleManager:
                         fq = fresh_q_map.get(contract["instrument_key"], {})
                         f_ask = float(fq.get("ask") or fq.get("last_price") or fq.get("ltp") or 0.0)
                         if f_ask > 0:
-                            c_buf = 0.40 if f_ask < 5.0 else (0.80 if f_ask < 20.0 else max(1.20, min(3.50, f_ask * 0.04)))
+                            tick_ch_h = get_tick_size_for_symbol(contract.get("trading_symbol", ""), contract.get("instrument_key", ""))
+                            c_buf = 0.50 if f_ask < 5.0 else (max(1.25, f_ask * 0.12) if f_ask < 20.0 else max(1.50, min(mkt_cap_inr, f_ask * 0.05)))
                             c_buf *= (1.0 + 0.5 * chase_step)
                             raw_chase = f_ask + c_buf
                             hi_rng = float(fq.get("high_price_range") or fq.get("upper_circuit_limit") or 0.0)
                             if hi_rng > 0 and raw_chase >= hi_rng:
-                                raw_chase = max(0.05, hi_rng - 0.05)
-                            chase_limit = round_to_tick(max(0.05, raw_chase), symbol=contract.get("trading_symbol", ""), instrument_key=contract.get("instrument_key", ""))
+                                raw_chase = max(tick_ch_h, hi_rng - tick_ch_h)
+                            chase_limit = round_to_tick(max(tick_ch_h, raw_chase), symbol=contract.get("trading_symbol", ""), instrument_key=contract.get("instrument_key", ""))
                             if chase_limit > last_limit:
                                 logger.info(f"[Hedge Chase #{chase_step}] {contract['trading_symbol']} order {placed_oid} still open @ ₹{last_limit:.2f}; modifying limit to ₹{chase_limit:.2f} (Ask ₹{f_ask:.2f})...")
                                 broker.modify_order(placed_oid, price=chase_limit, order_type="LIMIT")
                                 last_limit = chase_limit
                     except Exception as e_ch:
                         logger.debug(f"[Hedge Chase #{chase_step}] Note: {e_ch}")
-                    fill_res = broker.wait_for_order_fill(placed_oid, timeout_sec=0.8, poll_interval_sec=0.035)
+                    fill_res = broker.wait_for_order_fill(placed_oid, timeout_sec=0.30, poll_interval_sec=0.025)
                     t_fill_perf = time.perf_counter()
                     if fill_res.get("filled") or not _is_resting_timeout(fill_res):
                         break
