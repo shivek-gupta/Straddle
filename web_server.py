@@ -36,7 +36,7 @@ try:
     import web_push_service
 except Exception as _wp_err:
     web_push_service = None
-from straddle_engine import get_straddle_manager
+from straddle_engine import get_straddle_manager, now_ist
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
 logger = logging.getLogger("web_server")
@@ -582,8 +582,15 @@ def api_straddle_download_audit_logs():
     raw_logs = mgr.get_logs(limit=int(request.args.get("limit", 5000)), sort_order=sort_order)
     date_filter = str(request.args.get("date") or "today").strip().lower()
     if date_filter == "today":
-        today_str = datetime.now().strftime("%Y-%m-%d")
-        raw_logs = [l for l in raw_logs if str(l.get("date") or "").strip() == today_str]
+        now_dt = now_ist()
+        today_str = now_dt.strftime("%Y-%m-%d")
+        target_date_str = today_str
+        has_today_logs = any(str(l.get("date") or "").strip() == today_str for l in raw_logs)
+        if not has_today_logs and now_dt.hour < 9:
+            prev_dates = sorted({str(l.get("date") or "").strip() for l in raw_logs if str(l.get("date") or "").strip()})
+            if prev_dates:
+                target_date_str = prev_dates[-1]
+        raw_logs = [l for l in raw_logs if str(l.get("date") or "").strip() == target_date_str]
     elif date_filter and date_filter != "all":
         raw_logs = [l for l in raw_logs if str(l.get("date") or "").strip() == date_filter]
     logs = [l for l in raw_logs if "focused underlying switched to" not in str(l.get("message") or "").lower()]
@@ -613,7 +620,7 @@ def api_straddle_download_audit_logs():
 
             csv_bytes = str_io.getvalue().encode("utf-8-sig")
             bytes_io = io.BytesIO(csv_bytes)
-            filename = f"straddle_audit_logs_{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv"
+            filename = f"straddle_audit_logs_{now_ist().strftime('%Y%m%d_%H%M%S')}.csv"
             return send_file(
                 bytes_io,
                 as_attachment=True,
@@ -774,7 +781,7 @@ def api_straddle_download_audit_logs():
         buf = io.BytesIO()
         wb.save(buf)
         data_bytes = buf.getvalue()
-        filename = f"straddle_audit_logs_{datetime.now().strftime('%Y%m%d_%H%M%S')}.xlsx"
+        filename = f"straddle_audit_logs_{now_ist().strftime('%Y%m%d_%H%M%S')}.xlsx"
         resp = Response(
             data_bytes,
             mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
@@ -799,7 +806,7 @@ def api_straddle_download_audit_logs():
             # UTF-8 with BOM (0xEF, 0xBB, 0xBF) guarantees Microsoft Excel opens it directly with correct columns
             csv_bytes = str_io.getvalue().encode("utf-8-sig")
             bytes_io = io.BytesIO(csv_bytes)
-            filename = f"straddle_audit_logs_{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv"
+            filename = f"straddle_audit_logs_{now_ist().strftime('%Y%m%d_%H%M%S')}.csv"
             return send_file(
                 bytes_io,
                 as_attachment=True,
@@ -867,7 +874,7 @@ def api_straddle_download_benchmark_report():
                 out_bytes,
                 mimetype="text/csv; charset=utf-8",
                 as_attachment=True,
-                download_name=f"straddle_benchmark_report_{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv"
+                download_name=f"straddle_benchmark_report_{now_ist().strftime('%Y%m%d_%H%M%S')}.csv"
             )
 
         wb = openpyxl.Workbook()
@@ -1023,7 +1030,7 @@ def api_straddle_download_benchmark_report():
         buf = io.BytesIO()
         wb.save(buf)
         data_bytes = buf.getvalue()
-        filename = f"straddle_benchmark_report_{datetime.now().strftime('%Y%m%d_%H%M%S')}.xlsx"
+        filename = f"straddle_benchmark_report_{now_ist().strftime('%Y%m%d_%H%M%S')}.xlsx"
         resp = Response(
             data_bytes,
             mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",

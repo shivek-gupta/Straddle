@@ -9164,37 +9164,56 @@ class StraddleManager:
             ref_price = spot_p if (spot_p and spot_p > 0) else entry_price
             bm_pending = False
 
+        entry_tick = get_tick_size_for_symbol(contract.get("trading_symbol", ""), inst_k)
+        # Validate synchronous reference price so it cannot invert SL/Target past entry/live LTP
+        if not bm_pending and ref_mode != "ENTRY_PRICE":
+            ref_price = self._validate_reference_price_direction(
+                candidate_ref=ref_price,
+                anchor_price=entry_price,
+                live_ltp=float(ltp or entry_price),
+                side=side,
+                sl_type=sl_type,
+                sl_val=sl_val,
+                tgt_type=tgt_type,
+                tgt_val=tgt_val,
+                tick_sz=entry_tick,
+                symbol=contract.get("trading_symbol", ""),
+                strat=strategy,
+                underlying=und_key,
+                is_hedge=bool(leg_cfg.get("is_associated_hedge")),
+            )
+
         target_price = 0.0
         if "TGT: %" in tgt_type or "%" in tgt_type:
             if side == "SELL":
-                target_price = round_to_tick(ref_price * (1.0 - tgt_val / 100.0), 0.05)
+                target_price = round_to_tick(ref_price * (1.0 - tgt_val / 100.0), entry_tick)
             else:
-                target_price = round_to_tick(ref_price * (1.0 + tgt_val / 100.0), 0.05)
+                target_price = round_to_tick(ref_price * (1.0 + tgt_val / 100.0), entry_tick)
         elif "Pts" in tgt_type:
-            target_price = round_to_tick(ref_price - tgt_val if side == "SELL" else ref_price + tgt_val, 0.05)
+            target_price = round_to_tick(ref_price - tgt_val if side == "SELL" else ref_price + tgt_val, entry_tick)
 
         # Enforce minimum tick separation for target
         if target_price > 0 and ref_price > 0:
             if side == "BUY" and target_price <= ref_price:
-                target_price = round_to_tick(ref_price + 0.05, 0.05)
+                target_price = round_to_tick(ref_price + entry_tick, entry_tick)
             elif side == "SELL" and target_price >= ref_price:
-                target_price = round_to_tick(ref_price - 0.05, 0.05)
+                target_price = round_to_tick(ref_price - entry_tick, entry_tick)
 
         sl_price = 0.0
         if "SL: %" in sl_type or "%" in sl_type:
             if side == "SELL":
-                sl_price = round_to_tick(ref_price * (1.0 + sl_val / 100.0), 0.05)
+                sl_price = round_to_tick(ref_price * (1.0 + sl_val / 100.0), entry_tick)
             else:
-                sl_price = round_to_tick(ref_price * (1.0 - sl_val / 100.0), 0.05)
+                sl_price = round_to_tick(ref_price * (1.0 - sl_val / 100.0), entry_tick)
         elif "Pts" in sl_type:
-            sl_price = round_to_tick(ref_price + sl_val if side == "SELL" else ref_price - sl_val, 0.05)
+            sl_price = round_to_tick(ref_price + sl_val if side == "SELL" else ref_price - sl_val, entry_tick)
 
         # Enforce minimum tick separation for stoploss
         if sl_price > 0 and ref_price > 0:
             if side == "BUY" and sl_price >= ref_price:
-                sl_price = round_to_tick(ref_price - 0.05, 0.05)
+                sl_price = round_to_tick(ref_price - entry_tick, entry_tick)
             elif side == "SELL" and sl_price <= ref_price:
-                sl_price = round_to_tick(ref_price + 0.05, 0.05)
+                sl_price = round_to_tick(ref_price + entry_tick, entry_tick)
 
         is_hedge_leg = bool(
             leg_cfg.get("is_associated_hedge")
@@ -11194,15 +11213,23 @@ class StraddleManager:
         if not instrument_key or ltp <= 0:
             return
         now_t = now_ist()
+        today_s = now_t.strftime("%Y-%m-%d")
         hh_mm = now_t.strftime("%H:%M")
         norm_keys = self._resolve_candle_keys(instrument_key)
         primary_key = norm_keys[0] if norm_keys else instrument_key
         bars = self._minute_candles.setdefault(primary_key, {})
+        # Evict any cached bars from previous trading days so HH:MM keys never leak across sessions
         for prev_hm, prev_bar in list(bars.items()):
-            if prev_hm < hh_mm and isinstance(prev_bar, dict):
-                prev_bar["closed"] = True
+            if isinstance(prev_bar, dict):
+                b_dt = str(prev_bar.get("date") or "")
+                if b_dt and b_dt != today_s:
+                    bars.pop(prev_hm, None)
+                    continue
+                if prev_hm < hh_mm:
+                    prev_bar["closed"] = True
         if hh_mm not in bars:
             bars[hh_mm] = {
+                "date": today_s,
                 "open": float(ltp),
                 "high": float(ltp),
                 "low": float(ltp),
@@ -11216,6 +11243,7 @@ class StraddleManager:
             bar = bars[hh_mm]
             # Do not overwrite exchange-verified historical bar close for past minutes
             if bar.get("source") not in ("upstox_exchange", "kotak_exchange", "exchange"):
+                bar["date"] = today_s
                 bar["high"] = max(float(bar.get("high", ltp)), float(ltp))
                 bar["low"] = min(float(bar.get("low", ltp)), float(ltp))
                 bar["close"] = float(ltp)
@@ -11231,13 +11259,20 @@ class StraddleManager:
         if not und or spot_price <= 0:
             return
         now_t = now_ist()
+        today_s = now_t.strftime("%Y-%m-%d")
         hh_mm = now_t.strftime("%H:%M")
         bars = self._spot_minute_candles.setdefault(und, {})
         for prev_hm, prev_bar in list(bars.items()):
-            if prev_hm < hh_mm and isinstance(prev_bar, dict):
-                prev_bar["closed"] = True
+            if isinstance(prev_bar, dict):
+                b_dt = str(prev_bar.get("date") or "")
+                if b_dt and b_dt != today_s:
+                    bars.pop(prev_hm, None)
+                    continue
+                if prev_hm < hh_mm:
+                    prev_bar["closed"] = True
         if hh_mm not in bars:
             bars[hh_mm] = {
+                "date": today_s,
                 "open": float(spot_price),
                 "high": float(spot_price),
                 "low": float(spot_price),
@@ -11250,6 +11285,7 @@ class StraddleManager:
         else:
             bar = bars[hh_mm]
             if bar.get("source") not in ("upstox_exchange", "kotak_exchange", "exchange"):
+                bar["date"] = today_s
                 bar["high"] = max(float(bar.get("high", spot_price)), float(spot_price))
                 bar["low"] = min(float(bar.get("low", spot_price)), float(spot_price))
                 bar["close"] = float(spot_price)
@@ -11277,6 +11313,9 @@ class StraddleManager:
         today_s = today_ist_str()
         now_hm = now_ist().strftime("%H:%M")
         bars = self._minute_candles.setdefault(primary_key, {})
+        for prev_hm, prev_bar in list(bars.items()):
+            if isinstance(prev_bar, dict) and prev_bar.get("date") and prev_bar.get("date") != today_s:
+                bars.pop(prev_hm, None)
         added = 0
 
         # 1. Primary Exchange-Accurate Source: Upstox public intraday 1-min API (NSE_FO / BSE_FO / NSE_INDEX / BSE_INDEX)
@@ -11293,7 +11332,11 @@ class StraddleManager:
                     for c in raw_c:
                         if not isinstance(c, (list, tuple)) or len(c) < 5:
                             continue
-                        m_hm = re.search(r"T(\d{2}:\d{2})", str(c[0]))
+                        ts_raw = str(c[0])
+                        m_dt = re.match(r"^(\d{4}-\d{2}-\d{2})", ts_raw)
+                        if m_dt and m_dt.group(1) != today_s:
+                            continue
+                        m_hm = re.search(r"T(\d{2}:\d{2})", ts_raw)
                         if not m_hm:
                             continue
                         hm = m_hm.group(1)
@@ -11301,6 +11344,7 @@ class StraddleManager:
                         if c_val <= 0:
                             continue
                         bars[hm] = {
+                            "date": today_s,
                             "open": float(c[1] or c_val),
                             "high": float(c[2] or c_val),
                             "low": float(c[3] or c_val),
@@ -11322,6 +11366,9 @@ class StraddleManager:
                 raw_bars = broker.get_historical_candles(primary_key, interval="1min", from_date=today_s, to_date=today_s) or []
                 for rb in raw_bars:
                     t_str = str(rb.get("time") or "")
+                    m_dt_k = re.search(r"(\d{4}-\d{2}-\d{2})", t_str)
+                    if m_dt_k and m_dt_k.group(1) != today_s:
+                        continue
                     m_hm = re.search(r"(\d{2}:\d{2})", t_str)
                     if not m_hm:
                         continue
@@ -11333,6 +11380,7 @@ class StraddleManager:
                     if c_val <= 0:
                         continue
                     bars[hm] = {
+                        "date": today_s,
                         "open": float(rb.get("open") or c_val),
                         "high": float(rb.get("high") or c_val),
                         "low": float(rb.get("low") or c_val),
@@ -11364,12 +11412,17 @@ class StraddleManager:
         norm_keys = self._resolve_candle_keys(instrument_key, contract_meta)
         if not norm_keys:
             return None
+        today_s = today_ist_str()
         now_hm = now_ist().strftime("%H:%M")
 
         def _find_in_cache() -> Optional[Dict[str, Any]]:
             for nk in norm_keys:
                 bars = self._minute_candles.get(nk)
                 if isinstance(bars, dict) and isinstance(bars.get(hh_mm), dict):
+                    b_dt = str(bars[hh_mm].get("date") or "")
+                    if b_dt and b_dt != today_s:
+                        bars.pop(hh_mm, None)
+                        continue
                     return bars[hh_mm]
             return None
 
@@ -11582,6 +11635,53 @@ class StraddleManager:
                         logger.warning(f"[Benchmark Sync] Failed to sync broker Target order {adv_tgt_oid}: {e_m}")
             threading.Thread(target=_handle_tgt_broker_bg, daemon=True).start()
 
+    def _validate_reference_price_direction(
+        self,
+        candidate_ref: float,
+        anchor_price: float,
+        live_ltp: float,
+        side: str,
+        sl_type: str,
+        sl_val: float,
+        tgt_type: str,
+        tgt_val: float,
+        tick_sz: float,
+        symbol: str,
+        strat: Optional[Dict[str, Any]] = None,
+        underlying: str = "",
+        is_hedge: bool = False,
+    ) -> float:
+        """Ensure a candle reference price cannot invert SL/Target past live LTP or anchor fill."""
+        ref_p = float(candidate_ref or 0.0)
+        live_p = float(live_ltp or anchor_price or 0.0)
+        if is_hedge or ref_p <= 0 or live_p <= 0:
+            return ref_p
+        pos_side = str(side or "SELL").upper()
+        proj_tgt = 0.0
+        proj_sl = 0.0
+        if tgt_val > 0:
+            delta_t = (ref_p * tgt_val / 100.0) if "%" in str(tgt_type or "") else tgt_val
+            proj_tgt = ref_p - delta_t if pos_side == "SELL" else ref_p + delta_t
+        if sl_val > 0:
+            delta_s = (ref_p * sl_val / 100.0) if "%" in str(sl_type or "") else sl_val
+            proj_sl = ref_p + delta_s if pos_side == "SELL" else ref_p - delta_s
+        violates = (
+            (pos_side == "SELL" and ((proj_tgt > 0 and proj_tgt >= live_p) or (proj_sl > 0 and proj_sl <= live_p)))
+            or (pos_side == "BUY" and ((proj_tgt > 0 and proj_tgt <= live_p) or (proj_sl > 0 and proj_sl >= live_p)))
+        )
+        if violates:
+            self._log_event(
+                f"⚠️ [AlgoTest Parity Guard] Rejected bogus candle close ₹{ref_p:.2f} for {symbol} "
+                f"(would invert SL/Target vs live LTP ₹{live_p:.2f}; fill ₹{anchor_price:.2f}). Retaining fill price.",
+                level="WARNING",
+                strategy_name=strat.get("name") if strat else None,
+                strategy_id=strat.get("strategy_id") if strat else None,
+                underlying=underlying or symbol,
+                role="HEDGE" if is_hedge else "MAIN",
+            )
+            return round_to_tick(anchor_price if anchor_price > 0 else live_p, tick_sz)
+        return ref_p
+
     def _lock_benchmark_reference_price(self, strat: Dict[str, Any], pos: Dict[str, Any], broker: BaseBrokerAdapter, current_ltp: float):
         """AlgoTest Backtest Parity: Lock in benchmark 1-minute candle close and update SL/Target."""
         bm_t = str(pos.get("benchmark_time") or "09:16:00").strip()
@@ -11619,37 +11719,22 @@ class StraddleManager:
                 else:
                     ref_price = round_to_tick(ent_p * (1.0 - max_dev / 100.0), tick_guard)
 
-        # Hard directional sanity check: never allow a bogus candle close to push Target/SL across live LTP
-        # (prevents instant bogus TARGET HIT / STOPLOSS HIT exits like 17:17:00 CRUDEOILM 7200 PE @ ₹180.45 vs ₹116.65)
-        pos_side = str(pos.get("side") or "SELL").upper()
-        live_check_p = float(current_ltp or ent_p or 0.0)
-        if live_check_p > 0 and ref_price > 0:
-            tgt_val_chk = float(pos.get("target_value") or 0.0)
-            tgt_type_chk = str(pos.get("target_type") or "")
-            sl_val_chk = float(pos.get("sl_value") or 0.0)
-            sl_type_chk = str(pos.get("sl_type") or "")
-            proj_tgt = 0.0
-            proj_sl = 0.0
-            if tgt_val_chk > 0:
-                delta_t = (ref_price * tgt_val_chk / 100.0) if "%" in tgt_type_chk else tgt_val_chk
-                proj_tgt = ref_price - delta_t if pos_side == "SELL" else ref_price + delta_t
-            if sl_val_chk > 0:
-                delta_s = (ref_price * sl_val_chk / 100.0) if "%" in sl_type_chk else sl_val_chk
-                proj_sl = ref_price + delta_s if pos_side == "SELL" else ref_price - delta_s
-            violates_dir = (
-                (pos_side == "SELL" and ((proj_tgt > 0 and proj_tgt >= live_check_p) or (proj_sl > 0 and proj_sl <= live_check_p)))
-                or (pos_side == "BUY" and ((proj_tgt > 0 and proj_tgt <= live_check_p) or (proj_sl > 0 and proj_sl >= live_check_p)))
-            )
-            if violates_dir:
-                self._log_event(
-                    f"⚠️ [AlgoTest Parity Guard] Rejected bogus candle close ₹{ref_price:.2f} for {sym} (would invert SL/Target vs live LTP ₹{live_check_p:.2f}; fill ₹{ent_p:.2f}). Retaining fill price.",
-                    level="WARNING",
-                    strategy_name=strat.get("name") if strat else None,
-                    strategy_id=strat.get("strategy_id") if strat else None,
-                    underlying=bm_und,
-                    role="HEDGE" if pos.get("is_associated_hedge") else "MAIN",
-                )
-                ref_price = round_to_tick(ent_p if ent_p > 0 else live_check_p, tick_guard)
+        # Hard directional sanity check via shared validator
+        ref_price = self._validate_reference_price_direction(
+            candidate_ref=ref_price,
+            anchor_price=ent_p,
+            live_ltp=float(current_ltp or ent_p or 0.0),
+            side=str(pos.get("side") or "SELL"),
+            sl_type=str(pos.get("sl_type") or ""),
+            sl_val=float(pos.get("sl_value") or 0.0),
+            tgt_type=str(pos.get("target_type") or ""),
+            tgt_val=float(pos.get("target_value") or 0.0),
+            tick_sz=tick_guard,
+            symbol=sym,
+            strat=strat,
+            underlying=bm_und,
+            is_hedge=bool(pos.get("is_associated_hedge")),
+        )
 
         pos["reference_price"] = ref_price
         pos["reference_candle_time"] = hh_mm
