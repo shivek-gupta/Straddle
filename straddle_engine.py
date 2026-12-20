@@ -1253,7 +1253,8 @@ class StraddleManager:
                 ack_latency_ms = round(float(res_ack), 1)
             else:
                 ack_latency_ms = round((time.perf_counter() - dispatch_perf_t) * 1000.0, 1)
-            broker_success = bool(broker_order_res.get("success", False))
+            broker_status_raw = str(broker_order_res.get("status") or "").strip().upper()
+            broker_success = bool(broker_order_res.get("success", False)) and broker_status_raw not in ("REJECTED", "CANCELLED", "CANCELED", "FAILED", "UNFILLED", "TIMEOUT")
             broker_price = float(broker_order_res.get("price") or 0.0)
 
             bmk_und = (strat.get("underlying") if strat else None) or (pos.get("underlying") if pos else None) or ""
@@ -1290,10 +1291,10 @@ class StraddleManager:
             if broker_price <= 0.0 and paper_price > 0.0:
                 broker_price = paper_price
 
-            # Slippage calculation
+            # Slippage calculation (only for confirmed FILLED orders with fresh paper price)
             # For BUY: lower broker price than paper is favorable (+); higher broker price is unfavorable (-)
             # For SELL: higher broker price than paper is favorable (+); lower broker price is unfavorable (-)
-            if paper_price_stale:
+            if paper_price_stale or not broker_success:
                 slippage_pts = 0.0
             elif side.upper() == "BUY":
                 slippage_pts = round(paper_price - broker_price, 2)
@@ -1353,7 +1354,7 @@ class StraddleManager:
                 "broker_order_id": str(broker_order_res.get("order_id") or ""),
                 "is_passive_oco": is_passive_oco,
                 "date_ist": now_ist().strftime("%Y-%m-%d"),
-                "status": "FILLED" if broker_success else "REJECTED",
+                "status": "FILLED" if broker_success else (broker_status_raw if broker_status_raw in ("REJECTED", "CANCELLED", "CANCELED", "FAILED", "UNFILLED", "TIMEOUT") else "REJECTED"),
                 "error": broker_order_res.get("error") or broker_order_res.get("error_message") or ""
             }
 
@@ -1472,18 +1473,19 @@ class StraddleManager:
                 "orders": []
             }
 
-        # Separate active API order placements from passive OCO fill detections so Avg/Fastest Latency isn't skewed by 0.1ms OCO polling
+        # Separate active API order placements from passive OCO fill detections & rejected orders
         active_latencies = [
             b.get("broker_latency_ms", 0.0)
             for b in history
             if b.get("broker_latency_ms", 0.0) > 0
+            and b.get("status") == "FILLED"
             and not str(b.get("action") or "").upper().startswith("OCO_")
         ]
-        all_latencies = [b.get("broker_latency_ms", 0.0) for b in history if b.get("broker_latency_ms", 0.0) > 0]
+        all_latencies = [b.get("broker_latency_ms", 0.0) for b in history if b.get("broker_latency_ms", 0.0) > 0 and b.get("status") == "FILLED"]
         latencies = active_latencies if active_latencies else all_latencies
 
-        # Exclude stale paper-price records from aggregate slippage KPIs
-        valid_slip_hist = [b for b in history if not b.get("paper_price_stale")]
+        # Exclude stale paper-price records and non-FILLED orders from aggregate slippage KPIs
+        valid_slip_hist = [b for b in history if not b.get("paper_price_stale") and b.get("status") == "FILLED"]
         stale_price_orders = len(history) - len(valid_slip_hist)
         slippages_pts = [b.get("slippage_pts", 0.0) for b in valid_slip_hist]
         slippages_inr = [b.get("slippage_inr", 0.0) for b in valid_slip_hist]
@@ -9633,12 +9635,46 @@ class StraddleManager:
                             retried_failed.append((pos.get("symbol", "Leg"), f"Failed to place Target: {e}"))
                     continue
 
-                # 2. If it had an entry price > 0, it failed on exit -> Retry Exit!
+                # 2. If it had an entry price > 0, it failed on exit -> Smart recovery!
                 if float(pos.get("avg_ent_price") or 0.0) > 0 and pos.get("quantity", 0) > 0:
+                    _err_l = str(pos.get("error") or pos.get("error_message") or "").lower()
+                    _is_lpp_reject = ("lpp breach" in _err_l) or ("circuit limit" in _err_l)
+                    if _is_lpp_reject:
+                        # Check current live LTP before force-closing a healthy position after a bad-tick LPP reject
+                        _live_p = float(pos.get("ltp") or 0.0)
+                        _side_p = str(pos.get("side") or "SELL").upper()
+                        _sl_p = float(pos.get("sl_price") or 0.0)
+                        _tgt_p = float(pos.get("target_price") or 0.0)
+                        _still_breached = (
+                            (_side_p == "SELL" and ((_sl_p > 0 and _live_p >= _sl_p) or (_tgt_p > 0 and _live_p <= _tgt_p)))
+                            or (_side_p == "BUY" and ((_sl_p > 0 and _live_p <= _sl_p) or (_tgt_p > 0 and _live_p >= _tgt_p)))
+                        )
+                        if _live_p > 0 and not _still_breached:
+                            pos["status"] = "OPEN"
+                            pos["repair_needed"] = False
+                            pos["error"] = None
+                            pos["error_message"] = None
+                            pos["_exit_in_progress"] = False
+                            self._log_event(
+                                f"🛡️ [Auto-Heal LPP Recovery] Kept {pos.get('symbol')} OPEN after LPP reject because live LTP ₹{_live_p:.2f} is safely inside [TGT ₹{_tgt_p:.2f}, SL ₹{_sl_p:.2f}].",
+                                level="WARNING",
+                                strategy_name=strat.get("name") if strat else None,
+                                strategy_id=strat.get("strategy_id") if strat else None,
+                                underlying=pos.get("underlying") or (strat.get("underlying") if strat else None),
+                                role="MAIN",
+                            )
+                            retried_success.append(f"{pos.get('symbol', 'Leg')} Restored OPEN (LPP spike cleared)")
+                            continue
                     pos["status"] = "OPEN"  # Temporarily reset to OPEN to allow square off attempt
                     self._square_off_single_position(pos, broker, reason="MANUAL RETRY EXIT")
                     if pos.get("status") == "COMPLETE":
                         retried_success.append(pos.get("symbol", "Leg"))
+                        # Immediately clean up associated hedge if no open shorts remain on this side
+                        if not pos.get("is_associated_hedge") and str(pos.get("side", "SELL")).upper() == "SELL":
+                            try:
+                                self._auto_square_off_associated_hedge(strat, pos, broker=broker, reason="AUTO-HEAL EXIT")
+                            except Exception as e_hh:
+                                logger.warning(f"[Auto-Heal] Immediate hedge cleanup error for {pos.get('symbol')}: {e_hh}")
                     else:
                         retried_failed.append((pos.get("symbol", "Leg"), pos.get("error", "Exit failed")))
                     continue
@@ -11714,7 +11750,7 @@ class StraddleManager:
                         pos["reference_candle_ohlc"] = ohlc
                         if hh_mm == str(pos.get("entry_time") or "")[:5]:
                             pos["entry_candle_close"] = float(ohlc["close"])
-                        if abs(final_p - prev_p) >= max(0.15, prev_p * 0.0025):
+                        if abs(final_p - prev_p) >= max(0.25, prev_p * 0.005):
                             pos["reference_price"] = final_p
                             self._recalculate_pos_sl_target(strat, pos, broker, final_p)
                             self._log_event(
@@ -13329,6 +13365,9 @@ class StraddleManager:
                         order_res_snap["exchange_filled_time"] = f_res.get("exchange_filled_time") or now_ist_ms_str()
                         order_res_snap["exchange_fill_ms"] = max(1.0, round((time.perf_counter() - t_fill_start) * 1000.0, 1))
                     else:
+                        order_res_snap["success"] = False
+                        order_res_snap["status"] = str(f_res.get("status") or "UNFILLED").upper()
+                        order_res_snap["error"] = str(f_res.get("error") or f_res.get("rejection_reason") or f"Exit order {exit_oid} {order_res_snap['status']}")
                         order_res_snap["exchange_filled_time"] = now_ist_ms_str()
                         order_res_snap["exchange_fill_ms"] = max(1.0, round((time.perf_counter() - t_fill_start) * 1000.0, 1))
                 self._record_shadow_benchmark(
@@ -13398,8 +13437,8 @@ class StraddleManager:
                                         p_obj["mtm"] = round((p_obj.get("avg_ent_price", 0.0) - float(f["price"])) * q_val, 2)
                                     else:
                                         p_obj["mtm"] = round((float(f["price"]) - p_obj.get("avg_ent_price", 0.0)) * q_val, 2)
-                        except Exception as e_bmk_oco:
-                            logger.warning(f"Failed to record passive OCO benchmark for {sym_to_match}: {e_bmk_oco}")
+                        except Exception as e_rec_fill:
+                            logger.warning(f"Failed to reconcile urgent exit fill for {pos.get('symbol')} (#{o_id}): {e_rec_fill}")
                     threading.Thread(target=_bg_reconcile_fill, args=(broker, order_id, pos, qty, pos.get("side", "SELL")), daemon=True).start()
                 else:
                     fill_res = broker.wait_for_order_fill(order_id, timeout_sec=3.0, poll_interval_sec=0.05)
@@ -13412,8 +13451,8 @@ class StraddleManager:
                         )
                         try:
                             broker.cancel_order(order_id)
-                        except Exception as e_bmk_oco:
-                            logger.warning(f"Failed to record passive OCO benchmark for {sym_to_match}: {e_bmk_oco}")
+                        except Exception as e_cnl_ex:
+                            logger.warning(f"Failed to cancel unfilled exit order {order_id} for {pos.get('symbol')}: {e_cnl_ex}")
                         # Check remaining actual open qty on broker before firing MARKET fallback
                         rem_mkt_qty = int(order_res.get("remaining_qty") or qty)
                         try:
@@ -13422,8 +13461,8 @@ class StraddleManager:
                                 if _is_same_instrument(pos.get("symbol"), pos.get("instrument_key"), bp_c.get("symbol") or bp_c.get("trading_symbol") or "", bp_c.get("instrument_key") or bp_c.get("token") or ""):
                                     rem_mkt_qty = abs(int(bp_c.get("net_qty") or bp_c.get("quantity") or 0))
                                     break
-                        except Exception as e_bmk_oco:
-                            logger.warning(f"Failed to record passive OCO benchmark for {sym_to_match}: {e_bmk_oco}")
+                        except Exception as e_pos_chk:
+                            logger.warning(f"Failed to verify remaining broker position for {pos.get('symbol')} before MARKET fallback: {e_pos_chk}")
                         if rem_mkt_qty > 0:
                             mkt_res = broker.place_order(
                                 symbol=pos.get("symbol", ""),
@@ -20236,6 +20275,35 @@ class StraddleManager:
                         if has_open_short:
                             # Keep hedge open for margin protection while short leg is active
                             continue
+
+                    # Single-tick outlier spike filter (prevents freak spikes like NIFTY 25850 CE ₹76.10 -> ₹133.80 in 109ms)
+                    _und_chk = pos.get("underlying") or strat.get("underlying") or pos.get("symbol", "")
+                    _last_valid = float(pos.get("_last_valid_ltp") or entry_price or 0.0)
+                    _max_jump_pct = config.get_max_single_tick_jump_pct(_und_chk)
+                    if ltp > 0 and _last_valid > 0 and (abs(ltp - _last_valid) / _last_valid * 100.0) > _max_jump_pct:
+                        _spk_cnt = int(pos.get("_outlier_tick_count") or 0) + 1
+                        _spk_ts = float(pos.get("_outlier_tick_ts") or 0.0)
+                        _now_spk = time.time()
+                        if _spk_ts > 0 and (_now_spk - _spk_ts) > 2.0:
+                            _spk_cnt = 1
+                        pos["_outlier_tick_count"] = _spk_cnt
+                        pos["_outlier_tick_ts"] = _now_spk
+                        if _spk_cnt < 2:
+                            self._log_event(
+                                f"⚠️ [Outlier Tick Guard] Ignored single-tick spike on {pos.get('symbol')}: ₹{_last_valid:.2f} -> ₹{ltp:.2f} (>{_max_jump_pct:.0f}% jump). Awaiting confirming tick.",
+                                level="WARNING",
+                                strategy_name=strat.get("name"),
+                                strategy_id=strat.get("strategy_id"),
+                                underlying=_und_chk,
+                                role="HEDGE" if pos.get("is_associated_hedge") else "MAIN",
+                            )
+                            continue
+                        # Confirmed on consecutive tick -> accept new price level
+                        pos["_outlier_tick_count"] = 0
+                        pos["_last_valid_ltp"] = ltp
+                    elif ltp > 0:
+                        pos["_outlier_tick_count"] = 0
+                        pos["_last_valid_ltp"] = ltp
 
                     # Check Target Hit (Guaranteed profit direction check + OCO race debounce)
                     tgt_price = float(pos.get("target_price", 0.0))

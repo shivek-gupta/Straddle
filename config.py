@@ -579,6 +579,29 @@ OCO_RACE_DEBOUNCE_MS = {
     "COPPER": 350,
 }
 
+# Single-tick outlier jump threshold (% jump vs last known valid LTP/entry)
+# Any jump exceeding this requires consecutive-tick confirmation before software SL/Target exit
+# (prevents freak spikes like NIFTY 25850 CE ₹76.10 -> ₹133.80 in 109ms triggering false exits).
+MAX_SINGLE_TICK_JUMP_PCT = {
+    "NIFTY": 20.0,
+    "BANKNIFTY": 20.0,
+    "FINNIFTY": 20.0,
+    "MIDCPNIFTY": 22.0,
+    "SENSEX": 20.0,
+    "BANKEX": 20.0,
+    "CRUDEOIL": 15.0,
+    "CRUDEOILM": 15.0,
+    "CRUDEOIL_NSE": 12.0,
+    "CRUDEOILM_NSE": 12.0,
+    "NATURALGAS": 15.0,
+    "NATGASMINI": 15.0,
+    "GOLD": 12.0,
+    "GOLDM": 12.0,
+    "SILVER": 12.0,
+    "SILVERM": 12.0,
+    "COPPER": 12.0,
+}
+
 _UNDERLYING_ALIASES = {
     "NATGAS": "NATURALGAS",
     "NATURAL_GAS": "NATURALGAS",
@@ -622,6 +645,10 @@ def get_max_quote_age_ms(underlying: str) -> int:
 
 def get_oco_race_debounce_ms(underlying: str) -> int:
     return int(OCO_RACE_DEBOUNCE_MS.get(normalize_underlying_key(underlying), 250))
+
+
+def get_max_single_tick_jump_pct(underlying: str) -> float:
+    return float(MAX_SINGLE_TICK_JUMP_PCT.get(normalize_underlying_key(underlying), 15.0))
 
 
 def normalize_kotak_order_time(time_str: str, underlying: str = "NIFTY") -> str:
