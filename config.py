@@ -651,6 +651,30 @@ def get_max_single_tick_jump_pct(underlying: str) -> float:
     return float(MAX_SINGLE_TICK_JUMP_PCT.get(normalize_underlying_key(underlying), 15.0))
 
 
+def canonical_symbol_underlying(symbol: str, exchange_segment: str = "") -> str:
+    """
+    Extract canonical underlying key from a broker trading symbol + segment without substring collisions
+    (e.g. CRUDEOILM vs CRUDEOIL, GOLDM vs GOLD, SILVERM vs SILVER, NATGASMINI vs NATURALGAS,
+    and NSE_COM CRUDEOIL/CRUDEOILM -> CRUDEOIL_NSE / CRUDEOILM_NSE).
+    """
+    s = str(symbol or "").strip().upper().replace(" ", "")
+    seg = str(exchange_segment or "").strip().lower()
+    is_nse_com = ("nse_com" in seg) or ("_nse" in s) or s.endswith("NSE")
+    if is_nse_com:
+        if "CRUDEOILM" in s or "CRUDEMINI" in s:
+            return "CRUDEOILM_NSE"
+        if "CRUDEOIL" in s or "CRUDE" in s:
+            return "CRUDEOIL_NSE"
+    for cand in (
+        "NATGASMINI", "NATURALGAS", "CRUDEOILM", "CRUDEOIL",
+        "SILVERM", "SILVER", "GOLDM", "GOLD", "COPPER",
+        "MIDCPNIFTY", "BANKNIFTY", "FINNIFTY", "BANKEX", "SENSEX", "NIFTY",
+    ):
+        if s.startswith(cand) or cand in s:
+            return cand
+    return normalize_underlying_key(s)
+
+
 def normalize_kotak_order_time(time_str: str, underlying: str = "NIFTY") -> str:
     """
     Normalize Kotak Neo 'Closed orders.csv' 12-hour timestamps without AM/PM (e.g. '7:13:59' -> '19:13:59').

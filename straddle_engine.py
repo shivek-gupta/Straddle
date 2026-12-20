@@ -651,6 +651,13 @@ def _get_spot_session() -> requests.Session:
     global _SPOT_SESSION
     if _SPOT_SESSION is None:
         _SPOT_SESSION = requests.Session()
+        try:
+            from requests.adapters import HTTPAdapter
+            _adapter = HTTPAdapter(pool_connections=16, pool_maxsize=16)
+            _SPOT_SESSION.mount("https://", _adapter)
+            _SPOT_SESSION.mount("http://", _adapter)
+        except Exception:
+            pass
         _SPOT_SESSION.headers.update({
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
         })
@@ -1315,6 +1322,8 @@ class StraddleManager:
                 broker_sent_time = dispatch_time_str
 
             exchange_filled_time = str(broker_order_res.get("exchange_filled_time") or "")
+            if " " in exchange_filled_time and len(exchange_filled_time.split()[-1]) >= 8 and ":" in exchange_filled_time.split()[-1]:
+                exchange_filled_time = exchange_filled_time.split()[-1]
             exchange_fill_ms = broker_order_res.get("exchange_fill_ms")
             if is_passive_oco:
                 exchange_fill_ms = 0.0
@@ -12529,7 +12538,10 @@ class StraddleManager:
             # Pre-Reset Safety Guard: Prevent wiping state if live broker positions/hedges are still open
             if not force and self._state.get("execution_mode", "LIVE_BROKER") == "LIVE_BROKER" and self.is_broker_connected():
                 open_syms = []
-                matched_unds = {str(s.get("underlying") or "").upper().replace(" ", "") for s in matched_strats if s.get("underlying")}
+                matched_unds = {
+                    config.normalize_underlying_key(str(s.get("underlying") or ""))
+                    for s in matched_strats if s.get("underlying")
+                }
                 other_open_syms = set()
                 for s_other in self._strategies:
                     if s_other not in matched_strats:
@@ -12550,10 +12562,11 @@ class StraddleManager:
                         b_net = int(bp.get("net_qty") or bp.get("quantity") or 0)
                         if b_net != 0:
                             bp_sym = str(bp.get("trading_symbol") or bp.get("symbol") or "")
-                            bp_sym_u = bp_sym.upper().replace(" ", "")
                             if bp_sym.upper() in other_open_syms:
                                 continue
-                            if any(u and u in bp_sym_u for u in matched_unds):
+                            bp_seg = str(bp.get("exchange_segment") or bp.get("exSeg") or bp.get("exchange") or "")
+                            bp_canon = config.canonical_symbol_underlying(bp_sym, bp_seg)
+                            if bp_canon in matched_unds:
                                 if bp_sym and bp_sym not in open_syms:
                                     open_syms.append(f"{bp_sym} (qty: {b_net})")
                 except Exception as e_rst_chk:
@@ -13044,6 +13057,18 @@ class StraddleManager:
 
             if total_qty > 0 and total_val > 0:
                 return round(total_val / total_qty, 2)
+
+            # Cached order_book may still show OPEN/TRIGGER PENDING during single-flight window; query authoritative order_history
+            if len(target_ids) == 1 and hasattr(broker, "_get_client"):
+                client = broker._get_client()
+                if client and hasattr(client, "order_history"):
+                    single_id = next(iter(target_ids))
+                    hist = client.order_history(order_id=single_id)
+                    data = hist.get("data") if isinstance(hist, dict) else hist
+                    if isinstance(data, list) and data:
+                        traded = next((it for it in data if str(it.get("ordSt", "")).lower() in ("traded", "complete")), None)
+                        if traded:
+                            return float(traded.get("avgPrc", traded.get("prc", 0.0)) or 0.0)
         except Exception as e:
             logger.debug(f"Note looking up order fill price for {order_id_str}: {e}")
         return 0.0
@@ -13214,6 +13239,17 @@ class StraddleManager:
                         else:
                             pnl = float(broker_pos.get("pnl") or broker_pos.get("realized_pnl") or 0.0)
 
+                        # If orderbook lookup missed the just-filled OCO order ID during cache window, infer & backfill it
+                        is_loss = (side == "BUY" and exit_p < ent_p) or (side == "SELL" and exit_p > ent_p) or (pnl < 0)
+                        is_profit = (side == "BUY" and exit_p > ent_p) or (side == "SELL" and exit_p < ent_p) or (pnl > 0)
+                        if not matched_exit_oid:
+                            if is_profit and tgt_oid_cand:
+                                matched_exit_oid = tgt_oid_cand
+                                oco_trigger = oco_trigger or "TARGET"
+                            elif is_loss and sl_oid_cand:
+                                matched_exit_oid = sl_oid_cand
+                                oco_trigger = oco_trigger or "STOPLOSS"
+
                         # Cancel only the resting counterpart OCO order (never the already-filled order)
                         if oco_trigger == "TARGET":
                             self._cancel_leg_broker_orders(pos, broker, cancel_sl=True, cancel_target=False)
@@ -13228,8 +13264,6 @@ class StraddleManager:
                             or bool(pos.get("hedge_parent_type"))
                             or bool(pos.get("parent_leg_id"))
                         )
-                        is_loss = (side == "BUY" and exit_p < ent_p) or (side == "SELL" and exit_p > ent_p) or (pnl < 0)
-                        is_profit = (side == "BUY" and exit_p > ent_p) or (side == "SELL" and exit_p < ent_p) or (pnl > 0)
                         if is_pos_hedge:
                             real_reason = f"HEDGE SQUARED OFF (₹{exit_p:.2f}) (Broker Exit)"
                         elif oco_trigger == "STOPLOSS" or is_loss:
@@ -14460,13 +14494,20 @@ class StraddleManager:
                     except Exception:
                         pass
 
-                # If pre-shifting was executed ahead of time, wait until exact target_dt (e.g. candle close :00.000)
-                # BEFORE releasing margin on other open legs so broker-side SL protection stays active until T-0s!
+                # If pre-shifting was executed ahead of time, pre-fetch quote at T-0.45s so T-0s dispatches with zero REST quote lag!
+                prefetched_re_quotes = None
                 if should_pre_shift:
                     try:
                         kotak_auth.warm_up_connection()
                     except Exception:
                         pass
+                    rem_wait = max(0.0, (target_dt - now_ist()).total_seconds())
+                    if rem_wait > 0.45:
+                        time.sleep(rem_wait - 0.45)
+                        try:
+                            prefetched_re_quotes = self._fetch_live_quotes([contract["instrument_key"]])
+                        except Exception:
+                            prefetched_re_quotes = None
                     rem_wait = max(0.0, (target_dt - now_ist()).total_seconds())
                     if rem_wait > 0.03:
                         time.sleep(rem_wait - 0.025)
@@ -14479,7 +14520,7 @@ class StraddleManager:
                 # orders if fresh broker available_margin >= 1.25 * required_margin.
                 # When release is needed, cancel Target orders first to keep SL active!
                 # -----------------------------------------------------------------
-                re_p, re_q = self._fetch_live_quotes([contract["instrument_key"]])
+                re_p, re_q = prefetched_re_quotes if prefetched_re_quotes is not None else self._fetch_live_quotes([contract["instrument_key"]])
                 unblocked_items = []
                 margin_check_skipped_release = False
 
