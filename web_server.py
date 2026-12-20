@@ -927,7 +927,7 @@ def api_straddle_download_benchmark_report():
             "Order ID", "Strategy", "Symbol", "Side", "Action", "Qty",
             "Signal Sent IST", "Broker Sent IST (ms)", "Exchange Filled IST (ms)",
             "Paper Fill (₹)", "Broker Ack (ms)", "Broker Fill (₹)",
-            "Broker Latency (ms)", "Slippage (pts)", "Slippage (₹)", "Status", "Broker Order ID / Error"
+            "Broker E2E (ms)", "Slippage (pts)", "Slippage (₹)", "Status", "Broker Order ID / Error"
         ]
 
         start_row = 6
@@ -944,10 +944,17 @@ def api_straddle_download_benchmark_report():
         for o in reversed(orders):
             sig_t = str(o.get("signal_time") or o.get("dispatch_time") or "-")
             b_sent_t = str(o.get("broker_sent_time") or o.get("dispatch_time") or "-")
-            b_sent_ms = float(o.get("broker_send_ms") if o.get("broker_send_ms") is not None else (o.get("broker_ack_ms") or o.get("broker_latency_ms") or 0.0))
+            is_oco_row = bool(o.get("is_passive_oco")) or str(o.get("action") or "").upper().startswith("OCO_")
+            b_sent_ms = 0.0 if is_oco_row else float(o.get("broker_send_ms") if o.get("broker_send_ms") is not None else (o.get("broker_ack_ms") or o.get("broker_latency_ms") or 0.0))
             ex_fill_t = str(o.get("exchange_filled_time") or o.get("broker_fill_time") or "-")
-            ex_fill_ms = o.get("exchange_fill_ms")
+            # Normalize mixed date-prefixed exchange timestamps (e.g. '14-Dec-2026 17:17:00' -> '17:17:00')
+            if " " in ex_fill_t and len(ex_fill_t.split()[-1]) >= 8 and ":" in ex_fill_t.split()[-1]:
+                ex_fill_t = ex_fill_t.split()[-1]
+            ex_fill_ms = 0.0 if is_oco_row else o.get("exchange_fill_ms")
             ex_fill_str = f"{ex_fill_t} ({float(ex_fill_ms):.0f} ms)" if ex_fill_ms is not None else ex_fill_t
+            status_val = str(o.get("status") or "FILLED")
+            if o.get("paper_price_stale"):
+                status_val = f"{status_val} (STALE_PAPER)"
 
             row_data = [
                 str(o.get("id") or ""),
@@ -960,12 +967,12 @@ def api_straddle_download_benchmark_report():
                 f"{b_sent_t} ({b_sent_ms:.0f} ms)",
                 ex_fill_str,
                 float(o.get("paper_price") or 0.0),
-                float(o.get("broker_ack_ms") or 0.0),
+                0.0 if is_oco_row else float(o.get("broker_ack_ms") or 0.0),
                 float(o.get("broker_price") or 0.0),
-                float(o.get("broker_latency_ms") or 0.0),
+                0.0 if is_oco_row else float(o.get("broker_latency_ms") or 0.0),
                 float(o.get("slippage_pts") or 0.0),
                 float(o.get("slippage_inr") or 0.0),
-                str(o.get("status") or "FILLED"),
+                status_val,
                 str(o.get("error") or o.get("broker_order_id") or "-")
             ]
             ws.append(row_data)

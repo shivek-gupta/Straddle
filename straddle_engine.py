@@ -1243,7 +1243,11 @@ class StraddleManager:
         """
         try:
             res_ack = broker_order_res.get("ack_ms") if isinstance(broker_order_res, dict) else None
-            if exact_latency_ms is not None and exact_latency_ms > 0:
+            is_passive_oco = bool(broker_order_res.get("is_passive_oco", False)) or action_type.upper().startswith("OCO_")
+            if is_passive_oco:
+                # Passive broker OCO fills have no outbound dispatch latency; avoid skewing with cancel+poll timing
+                ack_latency_ms = 0.0
+            elif exact_latency_ms is not None and exact_latency_ms > 0:
                 ack_latency_ms = round(float(exact_latency_ms), 1)
             elif res_ack is not None and float(res_ack) > 0:
                 ack_latency_ms = round(float(res_ack), 1)
@@ -1252,56 +1256,57 @@ class StraddleManager:
             broker_success = bool(broker_order_res.get("success", False))
             broker_price = float(broker_order_res.get("price") or 0.0)
 
-            # Paper Trading Simulation at exact dispatch instant
-            # For passive OCO fills (Broker Target/SL), use the explicit OCO reference price when provided
-            # rather than re-simulating a MARKET order or falling back to entry price.
-            is_passive_oco = bool(broker_order_res.get("is_passive_oco", False))
-            preset_paper_p = float(broker_order_res.get("paper_price") or 0.0)
+            bmk_und = (strat.get("underlying") if strat else None) or (pos.get("underlying") if pos else None) or ""
+            bmk_ikey = (pos.get("instrument_key") if pos else None) or ""
+
+            # Paper Trading Benchmark Price (zero disk writes during live execution, never hardcoded 100.0)
+            preset_paper_p = float(broker_order_res.get("paper_price") or broker_order_res.get("signal_ltp") or 0.0)
             paper_price = 0.0
-            if preset_paper_p > 0.0 and (is_passive_oco or action_type.upper().startswith("OCO_")):
+            paper_price_stale = False
+            if preset_paper_p > 0.0:
                 paper_price = preset_paper_p
+            elif pos and float(pos.get("signal_ltp") or 0.0) > 0.0 and action_type.upper() in ("ENTRY", "RE-ENTRY"):
+                paper_price = float(pos.get("signal_ltp") or 0.0)
+            elif pos and float(pos.get("ltp") or 0.0) > 0.0:
+                paper_price = float(pos.get("ltp") or 0.0)
             else:
                 try:
                     from kotak_broker_adapter import _PAPER_ADAPTER
-                    paper_res = _PAPER_ADAPTER.place_order(
-                        symbol=symbol,
-                        instrument_key=pos.get("instrument_key", "") if pos else "",
-                        transaction_type=side.upper(),
-                        quantity=quantity,
-                        product=pos.get("product", "NRML") if pos else "NRML",
-                        order_type="MARKET",
-                        price=0.0,
-                        tag=f"paper_bench_{action_type.lower()}"
-                    )
-                    paper_price = float(paper_res.get("price") or 0.0)
+                    q_live = _PAPER_ADAPTER.get_live_quotes([symbol, bmk_ikey]) if hasattr(_PAPER_ADAPTER, "get_live_quotes") else {}
+                    for qk in (symbol, bmk_ikey):
+                        if qk and qk in q_live and float(q_live[qk].get("ltp") or 0.0) > 0.0:
+                            paper_price = float(q_live[qk]["ltp"])
+                            break
                 except Exception as e_p:
-                    logger.warning(f"Paper benchmark simulation error: {e_p}")
+                    logger.warning(f"Paper benchmark read-only quote error: {e_p}")
 
-                if paper_price <= 0.0 and preset_paper_p > 0.0:
-                    paper_price = preset_paper_p
-                if paper_price <= 0.0 and pos:
-                    if action_type.upper() == "ENTRY":
-                        paper_price = float(pos.get("ltp") or pos.get("avg_ent_price") or broker_price)
-                    else:
-                        paper_price = float(pos.get("ltp") or broker_price)
-                if broker_price <= 0.0 and paper_price > 0.0:
-                    broker_price = paper_price
+            # If still missing or implausibly far from broker fill (> 25% on non-passive live order), flag stale
+            if paper_price <= 0.0:
+                if broker_price > 0.0:
+                    paper_price = broker_price
+                paper_price_stale = not is_passive_oco
+            elif not is_passive_oco and broker_price > 0.0 and (abs(paper_price - broker_price) / broker_price * 100.0) > 25.0:
+                paper_price_stale = True
+            if broker_price <= 0.0 and paper_price > 0.0:
+                broker_price = paper_price
 
             # Slippage calculation
             # For BUY: lower broker price than paper is favorable (+); higher broker price is unfavorable (-)
             # For SELL: higher broker price than paper is favorable (+); lower broker price is unfavorable (-)
-            if side.upper() == "BUY":
+            if paper_price_stale:
+                slippage_pts = 0.0
+            elif side.upper() == "BUY":
                 slippage_pts = round(paper_price - broker_price, 2)
             else:
                 slippage_pts = round(broker_price - paper_price, 2)
-            bmk_und = (strat.get("underlying") if strat else None) or (pos.get("underlying") if pos else None) or ""
-            bmk_ikey = (pos.get("instrument_key") if pos else None) or ""
             bmk_mult = get_pnl_multiplier(bmk_und, bmk_ikey)
             slippage_inr = round(slippage_pts * quantity * bmk_mult, 2)
 
             broker_sent_time = str(broker_order_res.get("broker_sent_time") or "")
             broker_send_ms = broker_order_res.get("broker_send_ms")
-            if broker_send_ms is not None:
+            if is_passive_oco:
+                broker_send_ms = 0.0
+            elif broker_send_ms is not None:
                 broker_send_ms = round(float(broker_send_ms), 1)
             else:
                 broker_send_ms = ack_latency_ms
@@ -1310,12 +1315,17 @@ class StraddleManager:
 
             exchange_filled_time = str(broker_order_res.get("exchange_filled_time") or "")
             exchange_fill_ms = broker_order_res.get("exchange_fill_ms")
-            if exchange_fill_ms is not None:
+            if is_passive_oco:
+                exchange_fill_ms = 0.0
+            elif exchange_fill_ms is not None:
                 exchange_fill_ms = round(float(exchange_fill_ms), 1)
             else:
                 exchange_fill_ms = 0.0
             if not exchange_filled_time:
                 exchange_filled_time = now_ist_ms_str() if broker_success else "-"
+
+            # True E2E latency (Ack + Exchange Fill) separate from pure Broker Ack
+            total_e2e_ms = 0.0 if is_passive_oco else round(ack_latency_ms + exchange_fill_ms, 1)
 
             benchmark_entry = {
                 "id": f"bmk_{int(time.time()*1000)}_{random.randint(100, 999)}",
@@ -1333,14 +1343,15 @@ class StraddleManager:
                 "exchange_fill_ms": exchange_fill_ms,
                 "paper_time": dispatch_time_str,
                 "paper_price": paper_price,
+                "paper_price_stale": paper_price_stale,
                 "broker_ack_ms": ack_latency_ms,
                 "broker_fill_time": exchange_filled_time if exchange_filled_time != "-" else now_ist_ms_str(),
                 "broker_price": broker_price,
-                "broker_latency_ms": ack_latency_ms,
+                "broker_latency_ms": total_e2e_ms,
                 "slippage_pts": slippage_pts,
                 "slippage_inr": slippage_inr,
                 "broker_order_id": str(broker_order_res.get("order_id") or ""),
-                "is_passive_oco": bool(broker_order_res.get("is_passive_oco", False)),
+                "is_passive_oco": is_passive_oco,
                 "date_ist": now_ist().strftime("%Y-%m-%d"),
                 "status": "FILLED" if broker_success else "REJECTED",
                 "error": broker_order_res.get("error") or broker_order_res.get("error_message") or ""
@@ -1376,15 +1387,34 @@ class StraddleManager:
                 self._shadow_benchmarks = self._shadow_benchmarks[-1000:]
             self._save_shadow_benchmarks()
 
+            bmk_slip_warn_pct = config.get_max_acceptable_slippage_pct(bmk_und)
+            is_high_slip = (
+                not paper_price_stale
+                and broker_price > 0.0
+                and (abs(slippage_pts) / broker_price * 100.0) > bmk_slip_warn_pct
+            )
+            is_slow_exec = (not is_passive_oco) and (ack_latency_ms > 250.0 or exchange_fill_ms > 500.0)
+            bmk_level = "WARNING" if (paper_price_stale or is_high_slip or is_slow_exec) else "INFO"
+            stale_suffix = " [STALE_PAPER_QUOTE_EXCLUDED]" if paper_price_stale else ""
+            slow_suffix = " [SLOW_EXECUTION]" if is_slow_exec else ""
             self._log_event(
-                f"[Paper Benchmark] {symbol} {action_type} {side}: Paper ₹{paper_price:.2f} | Live ₹{broker_price:.2f} ({ack_latency_ms}ms) | Slip: {slippage_pts:+.2f} pts",
-                level="INFO",
+                f"[Paper Benchmark] {symbol} {action_type} {side}: Paper ₹{paper_price:.2f} | Live ₹{broker_price:.2f} "
+                f"(Ack {ack_latency_ms}ms / Fill {exchange_fill_ms}ms / E2E {total_e2e_ms}ms) | Slip: {slippage_pts:+.2f} pts{stale_suffix}{slow_suffix}",
+                level=bmk_level,
                 trade_type="PAPER",
                 side=side.upper(),
                 strategy_name=(strat.get("name") if strat else None) or (pos.get("strategy_name") if pos else None),
                 strategy_id=(strat.get("strategy_id") if strat else None) or (pos.get("strategy_id") if pos else None),
-                underlying=(strat.get("underlying") if strat else None) or (pos.get("underlying") if pos else None),
-                details={"symbol": symbol, "action": action_type, "side": side.upper()},
+                underlying=bmk_und,
+                details={
+                    "symbol": symbol,
+                    "action": action_type,
+                    "side": side.upper(),
+                    "ack_ms": ack_latency_ms,
+                    "fill_ms": exchange_fill_ms,
+                    "e2e_ms": total_e2e_ms,
+                    "paper_price_stale": paper_price_stale,
+                },
             )
             return benchmark_entry
         except Exception as e_b:
@@ -1452,8 +1482,11 @@ class StraddleManager:
         all_latencies = [b.get("broker_latency_ms", 0.0) for b in history if b.get("broker_latency_ms", 0.0) > 0]
         latencies = active_latencies if active_latencies else all_latencies
 
-        slippages_pts = [b.get("slippage_pts", 0.0) for b in history]
-        slippages_inr = [b.get("slippage_inr", 0.0) for b in history]
+        # Exclude stale paper-price records from aggregate slippage KPIs
+        valid_slip_hist = [b for b in history if not b.get("paper_price_stale")]
+        stale_price_orders = len(history) - len(valid_slip_hist)
+        slippages_pts = [b.get("slippage_pts", 0.0) for b in valid_slip_hist]
+        slippages_inr = [b.get("slippage_inr", 0.0) for b in valid_slip_hist]
         filled = [b for b in history if b.get("status") == "FILLED"]
         rejected = [b for b in history if b.get("status") == "REJECTED"]
 
@@ -1461,9 +1494,9 @@ class StraddleManager:
         fastest_lat = min(latencies) if latencies else 0.0
         slowest_lat = max(latencies) if latencies else 0.0
         active_fill_latencies = [
-            round(float(b.get("broker_latency_ms", 0.0)) + float(b.get("exchange_fill_ms", 0.0)), 1)
+            round(float(b.get("broker_ack_ms", 0.0)) + float(b.get("exchange_fill_ms", 0.0)), 1)
             for b in history
-            if float(b.get("broker_latency_ms", 0.0)) > 0
+            if float(b.get("broker_ack_ms", 0.0)) > 0
             and not str(b.get("action") or "").upper().startswith("OCO_")
         ]
         avg_fill_lat = round(sum(active_fill_latencies) / len(active_fill_latencies), 1) if active_fill_latencies else avg_lat
@@ -1471,13 +1504,19 @@ class StraddleManager:
         tot_slip_inr = round(sum(slippages_inr), 2)
         gross_slip_pts = round(sum(abs(x) for x in slippages_pts), 2)
         gross_slip_inr = round(sum(abs(x) for x in slippages_inr), 2)
-        avg_slip_pts = round(tot_slip_pts / len(history), 2) if history else 0.0
+        avg_slip_pts = round(tot_slip_pts / len(valid_slip_hist), 2) if valid_slip_hist else 0.0
 
-        if avg_lat <= 50:
+        avg_ack_lat = round(
+            sum(float(b.get("broker_ack_ms", 0.0)) for b in history if float(b.get("broker_ack_ms", 0.0)) > 0 and not str(b.get("action") or "").upper().startswith("OCO_"))
+            / max(1, sum(1 for b in history if float(b.get("broker_ack_ms", 0.0)) > 0 and not str(b.get("action") or "").upper().startswith("OCO_"))),
+            1,
+        )
+        health_lat = avg_ack_lat if avg_ack_lat > 0 else avg_lat
+        if health_lat <= 50:
             health = "ULTRA_FAST"
-        elif avg_lat <= 100:
+        elif health_lat <= 100:
             health = "GOOD"
-        elif avg_lat <= 200:
+        elif health_lat <= 200:
             health = "MODERATE"
         else:
             health = "HIGH_LATENCY"
@@ -1486,7 +1525,9 @@ class StraddleManager:
             "total_orders": len(history),
             "filled_orders": len(filled),
             "rejected_orders": len(rejected),
+            "stale_price_orders": stale_price_orders,
             "avg_latency_ms": avg_lat,
+            "avg_ack_latency_ms": avg_ack_lat,
             "avg_fill_latency_ms": avg_fill_lat,
             "fastest_latency_ms": fastest_lat,
             "slowest_latency_ms": slowest_lat,
@@ -8961,7 +9002,9 @@ class StraddleManager:
         interim_mode = str(adv.get("benchmark_interim_mode") or "FILL_PRICE").upper()
         re_method_l = str(adv.get("re_execute_method", "Immediate")).strip().lower()
         is_candle_reexec = ("candle" in re_method_l or "stockmock" in re_method_l or "next minute open" in re_method_l)
-        max_dev_pct = float(adv.get("max_benchmark_deviation_pct") or 0.0)
+        und_key = (strategy.get("underlying") if strategy else None) or contract.get("underlying") or "NIFTY"
+        raw_max_dev = float(adv.get("max_benchmark_deviation_pct") or 0.0)
+        max_dev_pct = raw_max_dev if raw_max_dev > 0 else config.get_max_benchmark_deviation_pct(und_key)
         defer_advance_orders = False
 
         ref_price = entry_price
@@ -11518,21 +11561,59 @@ class StraddleManager:
         else:
             ref_price = round(float(current_ltp or pos.get("avg_ent_price") or 100.0), 2)
 
-        # Max Allowed Wick Deviation Safeguard
+        # Max Allowed Wick Deviation Safeguard (never allow unbounded 0.0 across NIFTY/MCX/NSE)
         adv = (strat.get("advanced_settings") or strat.get("advanced") or {}) if strat else {}
-        max_dev = float(adv.get("max_benchmark_deviation_pct") or 0.0)
+        bm_und = (pos.get("underlying") or (strat.get("underlying") if strat else "") or sym)
+        raw_max_dev = float(adv.get("max_benchmark_deviation_pct") or 0.0)
+        max_dev = raw_max_dev if raw_max_dev > 0 else config.get_max_benchmark_deviation_pct(bm_und)
+        tick_guard = get_tick_size_for_symbol(sym, pos.get("instrument_key", ""))
         if max_dev > 0 and ent_p > 0 and ref_price > 0:
             dev_pct = abs(ref_price - ent_p) / ent_p * 100.0
             if dev_pct > max_dev:
                 self._log_event(
                     f"⚠️ [AlgoTest Parity Guard] Candle close ₹{ref_price:.2f} deviates by {dev_pct:.1f}% (> max {max_dev:.1f}%) from fill ₹{ent_p:.2f} for {sym}. Clamping to safeguard threshold.",
-                    level="WARNING"
+                    level="WARNING",
+                    strategy_name=strat.get("name") if strat else None,
+                    strategy_id=strat.get("strategy_id") if strat else None,
+                    underlying=bm_und,
+                    role="HEDGE" if pos.get("is_associated_hedge") else "MAIN",
                 )
-                tick_guard = get_tick_size_for_symbol(sym, pos.get("instrument_key", ""))
                 if ref_price > ent_p:
                     ref_price = round_to_tick(ent_p * (1.0 + max_dev / 100.0), tick_guard)
                 else:
                     ref_price = round_to_tick(ent_p * (1.0 - max_dev / 100.0), tick_guard)
+
+        # Hard directional sanity check: never allow a bogus candle close to push Target/SL across live LTP
+        # (prevents instant bogus TARGET HIT / STOPLOSS HIT exits like 17:17:00 CRUDEOILM 7200 PE @ ₹180.45 vs ₹116.65)
+        pos_side = str(pos.get("side") or "SELL").upper()
+        live_check_p = float(current_ltp or ent_p or 0.0)
+        if live_check_p > 0 and ref_price > 0:
+            tgt_val_chk = float(pos.get("target_value") or 0.0)
+            tgt_type_chk = str(pos.get("target_type") or "")
+            sl_val_chk = float(pos.get("sl_value") or 0.0)
+            sl_type_chk = str(pos.get("sl_type") or "")
+            proj_tgt = 0.0
+            proj_sl = 0.0
+            if tgt_val_chk > 0:
+                delta_t = (ref_price * tgt_val_chk / 100.0) if "%" in tgt_type_chk else tgt_val_chk
+                proj_tgt = ref_price - delta_t if pos_side == "SELL" else ref_price + delta_t
+            if sl_val_chk > 0:
+                delta_s = (ref_price * sl_val_chk / 100.0) if "%" in sl_type_chk else sl_val_chk
+                proj_sl = ref_price + delta_s if pos_side == "SELL" else ref_price - delta_s
+            violates_dir = (
+                (pos_side == "SELL" and ((proj_tgt > 0 and proj_tgt >= live_check_p) or (proj_sl > 0 and proj_sl <= live_check_p)))
+                or (pos_side == "BUY" and ((proj_tgt > 0 and proj_tgt <= live_check_p) or (proj_sl > 0 and proj_sl >= live_check_p)))
+            )
+            if violates_dir:
+                self._log_event(
+                    f"⚠️ [AlgoTest Parity Guard] Rejected bogus candle close ₹{ref_price:.2f} for {sym} (would invert SL/Target vs live LTP ₹{live_check_p:.2f}; fill ₹{ent_p:.2f}). Retaining fill price.",
+                    level="WARNING",
+                    strategy_name=strat.get("name") if strat else None,
+                    strategy_id=strat.get("strategy_id") if strat else None,
+                    underlying=bm_und,
+                    role="HEDGE" if pos.get("is_associated_hedge") else "MAIN",
+                )
+                ref_price = round_to_tick(ent_p if ent_p > 0 else live_check_p, tick_guard)
 
         pos["reference_price"] = ref_price
         pos["reference_candle_time"] = hh_mm
@@ -11608,12 +11689,22 @@ class StraddleManager:
 
                 if final_p > 0:
                     adv_s = (strat.get("advanced_settings") or strat.get("advanced") or {}) if strat else {}
-                    max_dev_s = float(adv_s.get("max_benchmark_deviation_pct") or 0.0)
+                    und_s = pos.get("underlying") or (strat.get("underlying") if strat else "") or pos.get("symbol", "")
+                    raw_max_dev_s = float(adv_s.get("max_benchmark_deviation_pct") or 0.0)
+                    max_dev_s = raw_max_dev_s if raw_max_dev_s > 0 else config.get_max_benchmark_deviation_pct(und_s)
                     ent_p_s = float(pos.get("avg_ent_price") or 0.0)
                     if max_dev_s > 0 and ent_p_s > 0:
                         dev_s = abs(final_p - ent_p_s) / ent_p_s * 100.0
                         if dev_s > max_dev_s:
                             tick_g = get_tick_size_for_symbol(pos.get("symbol", ""), inst_k)
+                            self._log_event(
+                                f"⚠️ [Candle Finalized Guard] {hh_mm} 1m {c_field} ₹{final_p:.2f} deviates by {dev_s:.1f}% (> max {max_dev_s:.1f}%) from fill ₹{ent_p_s:.2f} for {pos.get('symbol')}. Clamping.",
+                                level="WARNING",
+                                strategy_name=strat.get("name"),
+                                strategy_id=strat.get("strategy_id"),
+                                underlying=und_s,
+                                role="HEDGE" if pos.get("is_associated_hedge") else "MAIN",
+                            )
                             final_p = round_to_tick(ent_p_s * (1.0 + max_dev_s / 100.0 if final_p > ent_p_s else 1.0 - max_dev_s / 100.0), tick_g)
                     with _ENGINE_LOCK:
                         if pos.get("status") != "OPEN":
@@ -14707,11 +14798,46 @@ class StraddleManager:
     ):
         """Squares off the associated hedge leg when parent short leg completes or exhausts all re-entries."""
         if not self._state.get("algo_running") or self._state.get("status") in ("TERMINATED", "STOPPED"):
-            self._log_event(f"[Hedge Retained] Algo is stopped/terminated. Skipping auto hedge square-off for '{pos.get('symbol')}'.")
+            self._log_event(
+                f"[Hedge Retained] Algo is stopped/terminated. Skipping auto hedge square-off for '{pos.get('symbol')}' — verify any open hedge manually.",
+                level="WARNING",
+                strategy_name=strat.get("name"),
+                strategy_id=strat.get("strategy_id"),
+                underlying=pos.get("underlying") or strat.get("underlying"),
+                role="HEDGE",
+            )
             return
-        if not strat.get("enabled", False) or strat.get("status") in ("TERMINATED", "STOPPED"):
-            self._log_event(f"[Hedge Retained] Strategy '{strat.get('name')}' is stopped/disabled. Skipping auto hedge square-off for '{pos.get('symbol')}'.")
-            return
+        strat_stopped = (not strat.get("enabled", False)) or (strat.get("status") in ("TERMINATED", "STOPPED"))
+        if strat_stopped:
+            # Safety distinction: retain hedge ONLY if open shorts still exist on this side (margin protection).
+            # If the strategy exhausted/closed all shorts cleanly, warn and proceed with hedge square-off check.
+            _opt_chk = pos.get("option_type") or ("CE" if "CE" in str(pos.get("symbol", "")).upper() else ("PE" if "PE" in str(pos.get("symbol", "")).upper() else ""))
+            _has_live_shorts = any(
+                p.get("status") in ("OPEN", "LIVE OPEN")
+                and p is not pos
+                and str(p.get("side", "SELL")).upper() == "SELL"
+                and not p.get("is_associated_hedge")
+                and (not _opt_chk or str(p.get("option_type", "")).upper() == _opt_chk.upper() or _opt_chk.upper() in str(p.get("symbol", "")).upper())
+                for p in (strat.get("positions") or [])
+            )
+            if _has_live_shorts:
+                self._log_event(
+                    f"[Hedge Retained] Strategy '{strat.get('name')}' is stopped/disabled while open shorts remain. Retaining hedge for '{pos.get('symbol')}'.",
+                    level="WARNING",
+                    strategy_name=strat.get("name"),
+                    strategy_id=strat.get("strategy_id"),
+                    underlying=pos.get("underlying") or strat.get("underlying"),
+                    role="HEDGE",
+                )
+                return
+            self._log_event(
+                f"[Hedge Safety Check] Strategy '{strat.get('name')}' is stopped/disabled and no open {_opt_chk or 'short'} legs remain. Proceeding with auto hedge square-off check for '{pos.get('symbol')}'.",
+                level="WARNING",
+                strategy_name=strat.get("name"),
+                strategy_id=strat.get("strategy_id"),
+                underlying=pos.get("underlying") or strat.get("underlying"),
+                role="HEDGE",
+            )
         if not broker:
             mode = self._state.get("execution_mode", "LIVE_BROKER")
             broker = get_broker_adapter(mode)
@@ -20111,11 +20237,21 @@ class StraddleManager:
                             # Keep hedge open for margin protection while short leg is active
                             continue
 
-                    # Check Target Hit (Guaranteed profit direction check)
+                    # Check Target Hit (Guaranteed profit direction check + OCO race debounce)
                     tgt_price = float(pos.get("target_price", 0.0))
                     if tgt_price > 0 and not exit_blocked and pos.get("status") in ("OPEN", "LIVE OPEN"):
                         is_tgt_triggered = (side == "SELL" and ltp <= tgt_price and (entry_price <= 0 or ltp < entry_price)) or (side == "BUY" and ltp >= tgt_price and (entry_price <= 0 or ltp > entry_price))
                         if is_tgt_triggered:
+                            if pos.get("advance_tgt_order_id"):
+                                _deb_ms = config.get_oco_race_debounce_ms(pos.get("underlying") or strat.get("underlying") or pos.get("symbol", ""))
+                                _first_tgt_ts = float(pos.get("_tgt_oco_debounce_ts") or 0.0)
+                                _now_ep = time.time()
+                                if _first_tgt_ts <= 0.0:
+                                    pos["_tgt_oco_debounce_ts"] = _now_ep
+                                    continue
+                                if (_now_ep - _first_tgt_ts) * 1000.0 < _deb_ms:
+                                    continue
+                                pos.pop("_tgt_oco_debounce_ts", None)
                             with _ENGINE_LOCK:
                                 pos["_exit_in_progress"] = True
                                 pos["_exit_epoch_ts"] = time.time()
@@ -20130,12 +20266,24 @@ class StraddleManager:
                                 pos["_re_entry_evaluating"] = False
                                 self._log_event(f"Target exit order failed for {pos.get('symbol')}. Re-entry aborted.", level="ERROR")
                             continue
+                        else:
+                            pos.pop("_tgt_oco_debounce_ts", None)
 
-                    # Check Stoploss Hit (Guaranteed loss direction check)
+                    # Check Stoploss Hit (Guaranteed loss direction check + OCO race debounce)
                     sl_price = float(pos.get("sl_price", 0.0))
                     if sl_price > 0 and not exit_blocked and pos.get("status") in ("OPEN", "LIVE OPEN"):
                         is_sl_triggered = (side == "SELL" and ltp >= sl_price and (entry_price <= 0 or ltp > entry_price)) or (side == "BUY" and ltp <= sl_price and (entry_price <= 0 or ltp < entry_price))
                         if is_sl_triggered:
+                            if pos.get("advance_sl_order_id") and not pos.get("sl_cancelled_unexpectedly"):
+                                _deb_ms_s = config.get_oco_race_debounce_ms(pos.get("underlying") or strat.get("underlying") or pos.get("symbol", ""))
+                                _first_sl_ts = float(pos.get("_sl_oco_debounce_ts") or 0.0)
+                                _now_ep_s = time.time()
+                                if _first_sl_ts <= 0.0:
+                                    pos["_sl_oco_debounce_ts"] = _now_ep_s
+                                    continue
+                                if (_now_ep_s - _first_sl_ts) * 1000.0 < _deb_ms_s:
+                                    continue
+                                pos.pop("_sl_oco_debounce_ts", None)
                             with _ENGINE_LOCK:
                                 pos["_exit_in_progress"] = True
                                 pos["_exit_epoch_ts"] = time.time()
@@ -20153,6 +20301,8 @@ class StraddleManager:
                                 pos["_re_entry_evaluating"] = False
                                 self._log_event(f"Stoploss exit order failed for {pos.get('symbol')}. Re-entry aborted.", level="ERROR")
                             continue
+                        else:
+                            pos.pop("_sl_oco_debounce_ts", None)
 
                 # Move SL to Cost Check (Quantiply standard: when ANY main leg hits target or SL and completes)
                 toggles = strat.get("toggles", {})

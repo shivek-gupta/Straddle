@@ -494,6 +494,166 @@ TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "8742400395:AAGiPqmr0E
 TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "595111539")
 
 
+# Centralized per-instrument safety & execution guardrails
+# Covers NIFTY + MCX commodities + NSE commodities so no instrument runs unbounded.
+BENCHMARK_DEVIATION_LIMITS_PCT = {
+    "NIFTY": 8.0,
+    "BANKNIFTY": 8.0,
+    "FINNIFTY": 8.0,
+    "MIDCPNIFTY": 10.0,
+    "SENSEX": 8.0,
+    "BANKEX": 8.0,
+    "CRUDEOIL": 8.0,
+    "CRUDEOILM": 8.0,
+    "CRUDEOIL_NSE": 6.0,
+    "CRUDEOILM_NSE": 6.0,
+    "NATURALGAS": 8.0,
+    "NATGASMINI": 8.0,
+    "GOLD": 5.0,
+    "GOLDM": 5.0,
+    "SILVER": 6.0,
+    "SILVERM": 6.0,
+    "COPPER": 6.0,
+}
+
+# Slippage warning threshold (% of fill price) for audit log auto-promotion
+MAX_ACCEPTABLE_SLIPPAGE_PCT = {
+    "NIFTY": 1.5,
+    "BANKNIFTY": 1.5,
+    "FINNIFTY": 1.5,
+    "MIDCPNIFTY": 2.0,
+    "SENSEX": 1.5,
+    "BANKEX": 1.5,
+    "CRUDEOIL": 2.0,
+    "CRUDEOILM": 2.0,
+    "CRUDEOIL_NSE": 2.5,
+    "CRUDEOILM_NSE": 2.5,
+    "NATURALGAS": 2.5,
+    "NATGASMINI": 2.5,
+    "GOLD": 1.5,
+    "GOLDM": 1.5,
+    "SILVER": 2.0,
+    "SILVERM": 2.0,
+    "COPPER": 2.0,
+}
+
+# Max age (ms) for a signal-time LTP quote before marking shadow benchmark as stale
+MAX_QUOTE_AGE_MS = {
+    "NIFTY": 1500,
+    "BANKNIFTY": 1500,
+    "FINNIFTY": 1500,
+    "MIDCPNIFTY": 2000,
+    "SENSEX": 1500,
+    "BANKEX": 1500,
+    "CRUDEOIL": 2500,
+    "CRUDEOILM": 2500,
+    "CRUDEOIL_NSE": 3500,
+    "CRUDEOILM_NSE": 3500,
+    "NATURALGAS": 2500,
+    "NATGASMINI": 2500,
+    "GOLD": 3500,
+    "GOLDM": 3500,
+    "SILVER": 3000,
+    "SILVERM": 3000,
+    "COPPER": 3500,
+}
+
+# Debounce (ms) before firing a software fallback exit when a resting broker OCO order is active
+OCO_RACE_DEBOUNCE_MS = {
+    "NIFTY": 180,
+    "BANKNIFTY": 180,
+    "FINNIFTY": 200,
+    "MIDCPNIFTY": 220,
+    "SENSEX": 200,
+    "BANKEX": 200,
+    "CRUDEOIL": 250,
+    "CRUDEOILM": 250,
+    "CRUDEOIL_NSE": 350,
+    "CRUDEOILM_NSE": 350,
+    "NATURALGAS": 280,
+    "NATGASMINI": 280,
+    "GOLD": 350,
+    "GOLDM": 350,
+    "SILVER": 300,
+    "SILVERM": 300,
+    "COPPER": 350,
+}
+
+_UNDERLYING_ALIASES = {
+    "NATGAS": "NATURALGAS",
+    "NATURAL_GAS": "NATURALGAS",
+    "CRUDE": "CRUDEOIL",
+    "CRUDE_MINI": "CRUDEOILM",
+    "CRUDEMINI": "CRUDEOILM",
+    "CRUDE_NSE": "CRUDEOIL_NSE",
+    "CRUDEOILNSE": "CRUDEOIL_NSE",
+    "CRUDEMINI_NSE": "CRUDEOILM_NSE",
+    "CRUDEOILMNSE": "CRUDEOILM_NSE",
+    "GOLDMINI": "GOLDM",
+    "SILVERMINI": "SILVERM",
+}
+
+
+def normalize_underlying_key(underlying: str) -> str:
+    """Normalize any commodity/index alias to its canonical config.py key."""
+    raw = str(underlying or "NIFTY").strip().upper().replace(" ", "")
+    if raw in BENCHMARK_DEVIATION_LIMITS_PCT:
+        return raw
+    if raw in _UNDERLYING_ALIASES:
+        return _UNDERLYING_ALIASES[raw]
+    # Try longest-first prefix match (so CRUDEOILM_NSE matches before CRUDEOIL)
+    for k in sorted(BENCHMARK_DEVIATION_LIMITS_PCT.keys(), key=len, reverse=True):
+        if raw.startswith(k):
+            return k
+    return "NIFTY"
+
+
+def get_max_benchmark_deviation_pct(underlying: str) -> float:
+    return float(BENCHMARK_DEVIATION_LIMITS_PCT.get(normalize_underlying_key(underlying), 8.0))
+
+
+def get_max_acceptable_slippage_pct(underlying: str) -> float:
+    return float(MAX_ACCEPTABLE_SLIPPAGE_PCT.get(normalize_underlying_key(underlying), 2.0))
+
+
+def get_max_quote_age_ms(underlying: str) -> int:
+    return int(MAX_QUOTE_AGE_MS.get(normalize_underlying_key(underlying), 2500))
+
+
+def get_oco_race_debounce_ms(underlying: str) -> int:
+    return int(OCO_RACE_DEBOUNCE_MS.get(normalize_underlying_key(underlying), 250))
+
+
+def normalize_kotak_order_time(time_str: str, underlying: str = "NIFTY") -> str:
+    """
+    Normalize Kotak Neo 'Closed orders.csv' 12-hour timestamps without AM/PM (e.g. '7:13:59' -> '19:13:59').
+    For MCX commodities (trading 09:00-23:55 IST), hours 1..8 are afternoon/evening (+12h).
+    For NSE equities (09:15-15:30 IST), hours 1..3 are afternoon (+12h).
+    """
+    raw = str(time_str or "").strip()
+    if not raw:
+        return ""
+    # Strip date prefix if present
+    time_part = raw.split()[-1] if " " in raw else raw
+    parts = time_part.split(":")
+    if len(parts) != 3:
+        return raw
+    try:
+        hh, mm, ss = int(parts[0]), int(parts[1]), int(parts[2])
+    except ValueError:
+        return raw
+    key = normalize_underlying_key(underlying)
+    is_mcx_or_com = key in (
+        "CRUDEOIL", "CRUDEOILM", "CRUDEOIL_NSE", "CRUDEOILM_NSE",
+        "NATURALGAS", "NATGASMINI", "GOLD", "GOLDM", "SILVER", "SILVERM", "COPPER",
+    )
+    if is_mcx_or_com and 1 <= hh <= 8:
+        hh += 12
+    elif not is_mcx_or_com and 1 <= hh <= 3:
+        hh += 12
+    return f"{hh:02d}:{mm:02d}:{ss:02d}"
+
+
 def get_mcx_close_hm(dt=None) -> tuple:
     """
     Return MCX non-agri commodity close (hour, minute) in IST.

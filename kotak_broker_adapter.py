@@ -2405,8 +2405,18 @@ class PaperBrokerAdapter(BaseBrokerAdapter):
                     if k in q and float(q[k].get("ltp", 0.0)) > 0:
                         exec_price = float(q[k]["ltp"])
                         break
+            quote_missing = False
             if exec_price <= 0:
+                if str(tag or "").startswith("paper_bench_"):
+                    # Never fabricate ₹100.0 or write disk records for live shadow benchmarks
+                    return {
+                        "success": False,
+                        "price": 0.0,
+                        "quote_missing": True,
+                        "error": "No live quote available for shadow benchmark",
+                    }
                 exec_price = 100.0
+                quote_missing = True
             exec_price = round_to_tick(exec_price, tick_size=tick_size)
 
             order_ids = []
