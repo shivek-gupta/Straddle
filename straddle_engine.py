@@ -8331,7 +8331,7 @@ class StraddleManager:
         bid_ask_anchor = adv.get("entry_bid_ask_anchor", True) is not False
         mkt_cap_inr = max(1.0, float(adv.get("mkt_max_buffer_inr") if adv.get("mkt_max_buffer_inr") is not None else 15.0))
         entry_chase_enabled = adv.get("entry_chase_enabled", True) is not False
-        entry_chase_wait_ms = max(150, min(3000, int(adv.get("entry_chase_wait_ms") if adv.get("entry_chase_wait_ms") is not None else 450)))
+        entry_chase_wait_ms = max(150, min(3000, int(adv.get("entry_chase_wait_ms") if adv.get("entry_chase_wait_ms") is not None else 300)))
         entry_chase_max_steps = max(1, min(6, int(adv.get("entry_chase_max_steps") if adv.get("entry_chase_max_steps") is not None else 3)))
 
         # Hedge Order Type Execution (Quantiply Parity: Instant Zero-Delay Fill)
@@ -8613,9 +8613,16 @@ class StraddleManager:
         # Live Broker fill synchronization and hedge guard
         placed_oid = str(order_res.get("order_id") or "")
         if order_res.get("success") and exec_mode == "LIVE_BROKER" and placed_oid and not placed_oid.startswith("PAPER_") and not placed_oid.startswith("ORD_"):
-            # For BUY hedges, poll ultra-fast (0.20s) and chase-modify aggressively with fresh Ask if resting open.
-            # For Main Entry legs, if entry_chase_enabled is True, poll fast (entry_chase_wait_ms) and chase-modify with fresh Bid/Ask!
-            timeout_sec = 0.20 if is_buy_hedge else ((entry_chase_wait_ms / 1000.0) if entry_chase_enabled else 12.0)
+            # For BUY hedges, poll fast (0.25s) and chase-modify aggressively with fresh Ask if resting open;
+            # during first 60s of NSE/MCX open, give final chase adequate settlement grace (1.6s) before cancelling.
+            _now_hw = now_ist()
+            _hw_sec = _now_hw.hour * 3600 + _now_hw.minute * 60 + _now_hw.second
+            _is_open_settlement = (
+                (9 * 3600 + 15 * 60 <= _hw_sec <= 9 * 3600 + 16 * 60)
+                or (9 * 3600 <= _hw_sec <= 9 * 3600 + 60)
+                or (15 * 3600 + 30 * 60 <= _hw_sec <= 15 * 3600 + 31 * 60)
+            )
+            timeout_sec = 0.25 if is_buy_hedge else ((entry_chase_wait_ms / 1000.0) if entry_chase_enabled else 12.0)
             fill_res = broker.wait_for_order_fill(placed_oid, timeout_sec=timeout_sec, poll_interval_sec=0.025 if is_buy_hedge else 0.035)
             t_fill_perf = time.perf_counter()
 
@@ -8656,7 +8663,8 @@ class StraddleManager:
                                 last_limit = chase_limit
                     except Exception as e_ch:
                         logger.debug(f"[Hedge Chase #{chase_step}] Note: {e_ch}")
-                    fill_res = broker.wait_for_order_fill(placed_oid, timeout_sec=0.30, poll_interval_sec=0.025)
+                    _step_wait = (1.60 if chase_step == 2 else 0.35) if _is_open_settlement else (0.60 if chase_step == 2 else 0.30)
+                    fill_res = broker.wait_for_order_fill(placed_oid, timeout_sec=_step_wait, poll_interval_sec=0.03)
                     t_fill_perf = time.perf_counter()
                     if fill_res.get("filled") or not _is_resting_timeout(fill_res):
                         break
@@ -8805,16 +8813,18 @@ class StraddleManager:
                 except Exception:
                     pass
                 if not fill_res.get("filled"):
-                    logger.warning(f"[Hedge Fill Guard] Hedge order {placed_oid} for {contract['trading_symbol']} did not fill after chase. Cancelling resting order to protect capital.")
+                    logger.warning(f"[Hedge Fill Guard] Hedge order {placed_oid} for {contract['trading_symbol']} did not confirm fill after chase. Attempting cancel & verifying final state.")
+                    c_res = {}
                     try:
-                        c_res = broker.cancel_order(placed_oid)
-                        logger.info(f"[Hedge Fill Guard] Cancelled resting hedge order {placed_oid}: {c_res}")
+                        c_res = broker.cancel_order(placed_oid) or {}
+                        logger.info(f"[Hedge Fill Guard] Cancel attempt for hedge order {placed_oid}: {c_res}")
                     except Exception as e_c:
                         logger.warning(f"[Hedge Fill Guard] Error cancelling resting hedge order: {e_c}")
-                    # Verify final status after cancel (in case order filled during cancel race)
+                    # Authoritative post-cancel verification across order_status, order_history, and live positions
+                    # (prevents marking filled hedges as ERROR/CANCELLED during 09:15/15:30 OMS settlement lags)
                     race_filled = False
                     try:
-                        time.sleep(0.20)
+                        time.sleep(0.35)
                         post_c = broker.get_order_status(placed_oid)
                         if isinstance(post_c, dict):
                             pc_st = str(post_c.get("status", "")).upper()
@@ -8826,6 +8836,46 @@ class StraddleManager:
                                 order_res.pop("error", None)
                                 fill_res = {"filled": True, "price": order_res["price"], "status": "COMPLETE"}
                                 race_filled = True
+                        if not race_filled and hasattr(broker, "_get_client"):
+                            client_h = broker._get_client()
+                            if client_h and hasattr(client_h, "order_history"):
+                                hist_h = client_h.order_history(order_id=placed_oid)
+                                data_h = hist_h.get("data") if isinstance(hist_h, dict) else hist_h
+                                if isinstance(data_h, list) and data_h:
+                                    traded_h = next((it for it in data_h if str(it.get("ordSt", "")).lower() in ("traded", "complete")), None)
+                                    if traded_h:
+                                        actual_traded_price = float(traded_h.get("avgPrc") or traded_h.get("prc") or 0.0)
+                                        order_res["price"] = actual_traded_price if actual_traded_price > 0 else (limit_price or 0.0)
+                                        order_res["status"] = "COMPLETE"
+                                        order_res["success"] = True
+                                        order_res.pop("error", None)
+                                        fill_res = {"filled": True, "price": order_res["price"], "status": "COMPLETE"}
+                                        race_filled = True
+                        if not race_filled and hasattr(broker, "get_positions"):
+                            for bp_h in (broker.get_positions(force=True) or []):
+                                bp_h_qty = int(bp_h.get("net_qty") or bp_h.get("quantity") or 0)
+                                if bp_h_qty >= total_qty and _is_same_instrument(
+                                    contract.get("trading_symbol"), contract.get("instrument_key"),
+                                    bp_h.get("trading_symbol") or bp_h.get("symbol") or "",
+                                    bp_h.get("instrument_key") or bp_h.get("instrument_token") or "",
+                                ):
+                                    actual_traded_price = float(bp_h.get("avg_price") or bp_h.get("average_price") or bp_h.get("buy_avg") or bp_h.get("ltp") or 0.0)
+                                    order_res["price"] = actual_traded_price if actual_traded_price > 0 else (limit_price or 0.0)
+                                    order_res["status"] = "COMPLETE"
+                                    order_res["success"] = True
+                                    order_res.pop("error", None)
+                                    fill_res = {"filled": True, "price": order_res["price"], "status": "COMPLETE"}
+                                    race_filled = True
+                                    break
+                        if race_filled:
+                            self._log_event(
+                                f"🛡️ [Hedge Fill Guard] Recovered filled hedge {contract['trading_symbol']} (#{placed_oid}) @ ₹{order_res['price']:.2f} during cancel settlement race.",
+                                level="WARNING",
+                                strategy_name=strategy.get("name") if strategy else None,
+                                strategy_id=strategy.get("strategy_id") if strategy else None,
+                                underlying=contract.get("underlying") or (strategy.get("underlying") if strategy else None),
+                                role="HEDGE",
+                            )
                     except Exception:
                         pass
                     if not race_filled:
@@ -9777,10 +9827,10 @@ class StraddleManager:
                         s_val = float((leg_cfg_m or {}).get("sl_value") or pos.get("sl_value") or 0.0)
                         calc_t = 0.0
                         if not is_hedge_pos and t_val > 0 and bp_avg > 0:
-                            calc_t = round_to_tick(bp_avg * (1.0 - t_val / 100.0) if pos_side == "SELL" else bp_avg * (1.0 + t_val / 100.0)) if "%" in str(t_type) else round_to_tick(bp_avg - t_val if pos_side == "SELL" else bp_avg + t_val)
+                            calc_t = round_to_tick(bp_avg * (1.0 - t_val / 100.0) if pos_side == "SELL" else bp_avg * (1.0 + t_val / 100.0), symbol=bp_sym, instrument_key=bp_ikey) if "%" in str(t_type) else round_to_tick(bp_avg - t_val if pos_side == "SELL" else bp_avg + t_val, symbol=bp_sym, instrument_key=bp_ikey)
                         calc_s = 0.0
                         if not is_hedge_pos and s_val > 0 and bp_avg > 0:
-                            calc_s = round_to_tick(bp_avg * (1.0 + s_val / 100.0) if pos_side == "SELL" else bp_avg * (1.0 - s_val / 100.0)) if "%" in str(s_type) else round_to_tick(bp_avg + s_val if pos_side == "SELL" else bp_avg - s_val)
+                            calc_s = round_to_tick(bp_avg * (1.0 + s_val / 100.0) if pos_side == "SELL" else bp_avg * (1.0 - s_val / 100.0), symbol=bp_sym, instrument_key=bp_ikey) if "%" in str(s_type) else round_to_tick(bp_avg + s_val if pos_side == "SELL" else bp_avg - s_val, symbol=bp_sym, instrument_key=bp_ikey)
                         recovered_pos = dict(pos)
                         recovered_pos.update({
                             "status": "OPEN",
@@ -10100,45 +10150,135 @@ class StraddleManager:
                             if h_contract and float(h_contract.get("strike_price", 0.0)) == float(short_strike):
                                 h_contract = None
                         if h_contract:
-                            h_leg_cfg = {
-                                "id": f"hedge_{leg_cfg.get('id', 'leg')}",
-                                "side": "Buy",
-                                "product": leg_cfg.get("product", "NRML"),
-                                "strike_selection": f"OTM {init_otm}",
-                                "option_type": h_opt_type,
-                                "lots": target_retry_lots,
-                                "target_type": "None",
-                                "target_value": 0.0,
-                                "sl_type": "None",
-                                "sl_value": 0.0,
-                                "action": "Square off leg",
-                                "underlying": und,
-                                "expiry": leg_cfg.get("expiry", "Weekly"),
-                                "is_associated_hedge": True,
-                                "parent_leg_id": leg_cfg.get("id"),
-                                "hedge_parent_type": h_opt_type,
-                            }
-                            self._log_event(f"[{strat.get('name')}] Buying prerequisite hedge ({h_contract['trading_symbol']}) before retrying sell leg...")
-                            h_pos = self._place_leg_entry_order(h_leg_cfg, h_contract, mult, broker, adv, strategy=strat, entry_reason=f"HEDGE PREREQUISITE ({h_contract['trading_symbol']})")
-                            if h_pos and h_pos.get("status") == "OPEN":
-                                # Check if an existing error position for this hedge is already in positions
+                            # Check live broker positions FIRST before buying a duplicate prerequisite hedge!
+                            # (prevents 2x hedge buying like 130 qty NIFTY 26300 CE when 09:15 hedge already filled on broker)
+                            recovered_pre_hedge = None
+                            if mode == "LIVE_BROKER":
+                                try:
+                                    b_pos_pre = broker.get_positions(force=True) or live_broker_positions_cache or []
+                                    needed_h_qty = int(target_retry_lots) * int(mult)
+                                    for bp_p in b_pos_pre:
+                                        bp_p_qty = int(bp_p.get("net_qty") or bp_p.get("quantity") or 0)
+                                        if bp_p_qty < needed_h_qty:
+                                            continue
+                                        bp_p_sym = str(bp_p.get("trading_symbol") or bp_p.get("symbol") or "")
+                                        bp_p_ikey = str(bp_p.get("instrument_key") or bp_p.get("instrument_token") or "")
+                                        bp_p_opt = "PE" if "PE" in bp_p_sym.upper() else ("CE" if "CE" in bp_p_sym.upper() else "")
+                                        bp_p_seg = str(bp_p.get("exchange_segment") or bp_p.get("exSeg") or bp_p.get("exchange") or "")
+                                        if bp_p_opt != h_opt_type:
+                                            continue
+                                        same_h = _is_same_instrument(
+                                            h_contract.get("trading_symbol"), h_contract.get("instrument_key"), bp_p_sym, bp_p_ikey
+                                        ) or (config.canonical_symbol_underlying(bp_p_sym, bp_p_seg) == config.normalize_underlying_key(und))
+                                        if not same_h:
+                                            continue
+                                        already_tracked_h = any(
+                                            p.get("status") == "OPEN" and _is_same_instrument(p.get("symbol"), p.get("instrument_key"), bp_p_sym, bp_p_ikey)
+                                            for p in positions
+                                        )
+                                        if not already_tracked_h:
+                                            bp_p_avg = float(bp_p.get("avg_price") or bp_p.get("average_price") or bp_p.get("buy_avg") or bp_p.get("ltp") or 0.0)
+                                            bp_p_ltp = float(bp_p.get("ltp") or bp_p.get("last_price") or bp_p_avg)
+                                            recovered_pre_hedge = {
+                                                "id": f"hedge_{leg_cfg.get('id', 'leg')}",
+                                                "leg_id": f"hedge_{leg_cfg.get('id', 'leg')}",
+                                                "symbol": format_trading_symbol_display(bp_p_sym),
+                                                "trading_symbol": bp_p_sym,
+                                                "instrument_key": bp_p_ikey or h_contract.get("instrument_key", ""),
+                                                "underlying": und,
+                                                "side": "BUY",
+                                                "option_type": h_opt_type,
+                                                "product": leg_cfg.get("product", "NRML"),
+                                                "quantity": bp_p_qty,
+                                                "entry_qty": bp_p_qty,
+                                                "lots": max(1, bp_p_qty // max(1, int(mult))),
+                                                "avg_ent_price": bp_p_avg,
+                                                "reference_price": bp_p_avg,
+                                                "ltp": bp_p_ltp,
+                                                "status": "OPEN",
+                                                "entry_time": now_ist_str(),
+                                                "_entry_epoch_ts": time.time(),
+                                                "target_type": "None",
+                                                "target_value": 0.0,
+                                                "target_price": 0.0,
+                                                "sl_type": "None",
+                                                "sl_value": 0.0,
+                                                "sl_price": 0.0,
+                                                "is_associated_hedge": True,
+                                                "parent_leg_id": leg_cfg.get("id"),
+                                                "hedge_parent_type": h_opt_type,
+                                                "strategy_id": strat.get("strategy_id"),
+                                                "strategy_name": strat.get("name"),
+                                                "entry_reason": f"Recovered Prerequisite Hedge ({bp_p_sym})",
+                                            }
+                                            break
+                                except Exception as e_pre_h:
+                                    logger.debug(f"Prerequisite hedge broker position check note: {e_pre_h}")
+
+                            if recovered_pre_hedge:
                                 existing_h_err_idx = next(
                                     (i for i, p in enumerate(positions)
                                      if p.get("status") == "ERROR" and (
                                          p.get("parent_leg_id") == leg_cfg.get("id")
                                          or (p.get("is_associated_hedge") and p.get("option_type") == h_opt_type)
-                                         or str(p.get("symbol", "")).upper() == str(h_contract["trading_symbol"]).upper()
+                                         or _is_same_instrument(p.get("symbol"), p.get("instrument_key"), recovered_pre_hedge["trading_symbol"], recovered_pre_hedge["instrument_key"])
                                      )),
                                     None
                                 )
                                 if existing_h_err_idx is not None:
-                                    positions[existing_h_err_idx] = h_pos
+                                    positions[existing_h_err_idx] = recovered_pre_hedge
                                 else:
-                                    positions.insert(0, h_pos)
-                                if h_pos.get("order_id") and not str(h_pos["order_id"]).startswith("ORD_") and not str(h_pos["order_id"]).startswith("PAPER_"):
-                                    broker.wait_for_order_fill(str(h_pos["order_id"]), 6.0, 0.05)
-                                leg_cfg["associated_hedge_id"] = h_pos.get("id")
+                                    positions.insert(0, recovered_pre_hedge)
+                                leg_cfg["associated_hedge_id"] = recovered_pre_hedge.get("id")
                                 leg_cfg["has_associated_hedge"] = True
+                                self._log_event(
+                                    f"[{strat.get('name')}] 🛡️ Recovered existing live broker hedge {recovered_pre_hedge['trading_symbol']} ({recovered_pre_hedge['quantity']} Qty @ ₹{recovered_pre_hedge['avg_ent_price']:.2f}) before retrying sell leg — avoided duplicate buy.",
+                                    level="SUCCESS",
+                                    strategy_name=strat.get("name"),
+                                    strategy_id=strat.get("strategy_id"),
+                                    underlying=und,
+                                    role="HEDGE",
+                                )
+                            else:
+                                h_leg_cfg = {
+                                    "id": f"hedge_{leg_cfg.get('id', 'leg')}",
+                                    "side": "Buy",
+                                    "product": leg_cfg.get("product", "NRML"),
+                                    "strike_selection": f"OTM {init_otm}",
+                                    "option_type": h_opt_type,
+                                    "lots": target_retry_lots,
+                                    "target_type": "None",
+                                    "target_value": 0.0,
+                                    "sl_type": "None",
+                                    "sl_value": 0.0,
+                                    "action": "Square off leg",
+                                    "underlying": und,
+                                    "expiry": leg_cfg.get("expiry", "Weekly"),
+                                    "is_associated_hedge": True,
+                                    "parent_leg_id": leg_cfg.get("id"),
+                                    "hedge_parent_type": h_opt_type,
+                                }
+                                self._log_event(f"[{strat.get('name')}] Buying prerequisite hedge ({h_contract['trading_symbol']}) before retrying sell leg...")
+                                h_pos = self._place_leg_entry_order(h_leg_cfg, h_contract, mult, broker, adv, strategy=strat, entry_reason=f"HEDGE PREREQUISITE ({h_contract['trading_symbol']})")
+                                if h_pos and h_pos.get("status") == "OPEN":
+                                    # Check if an existing error position for this hedge is already in positions
+                                    existing_h_err_idx = next(
+                                        (i for i, p in enumerate(positions)
+                                         if p.get("status") == "ERROR" and (
+                                             p.get("parent_leg_id") == leg_cfg.get("id")
+                                             or (p.get("is_associated_hedge") and p.get("option_type") == h_opt_type)
+                                             or str(p.get("symbol", "")).upper() == str(h_contract["trading_symbol"]).upper()
+                                         )),
+                                        None
+                                    )
+                                    if existing_h_err_idx is not None:
+                                        positions[existing_h_err_idx] = h_pos
+                                    else:
+                                        positions.insert(0, h_pos)
+                                    if h_pos.get("order_id") and not str(h_pos["order_id"]).startswith("ORD_") and not str(h_pos["order_id"]).startswith("PAPER_"):
+                                        broker.wait_for_order_fill(str(h_pos["order_id"]), 6.0, 0.05)
+                                    leg_cfg["associated_hedge_id"] = h_pos.get("id")
+                                    leg_cfg["has_associated_hedge"] = True
 
                 new_pos = self._place_leg_entry_order(leg_cfg, contract, mult, broker, adv, strategy=strat, entry_reason="RETRY ENTRY (Error Recovery)")
                 if new_pos and new_pos.get("status") == "OPEN":
