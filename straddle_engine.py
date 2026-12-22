@@ -334,6 +334,98 @@ STRIKE_STEPS = getattr(config, "STRIKE_STEPS", {
     "COPPER": 10,
 })
 
+DEFAULT_STRADDLE_LATCHER = {
+    "enabled": False,
+    "roll_style": "BOTH",                 # BOTH | CE_ONLY | PE_ONLY | UNTESTED_ONLY | TESTED_ONLY
+    "check_mode": "CLOCK_MINUTES",        # CONTINUOUS | SECONDS | CLOCK_MINUTES | ELAPSED_MINUTES
+    "check_interval_val": 5,              # Seconds (SECONDS) or Minutes (CLOCK_MINUTES / ELAPSED_MINUTES)
+    "trigger_distance_strikes": 2,        # Strikes away to trigger shift
+    "distance_comparator": "MORE_THAN",   # MORE_THAN (> N) | AT_LEAST (>= N)
+    "target_offset_strikes": 0,           # 0 = ATM, 1/2/... = strikes away from ATM
+    "target_offset_mode": "BEHIND_ATM",   # BEHIND_ATM | OTM_STRANGLE | AHEAD_ATM
+    "emergency_bypass_enabled": True,     # Instant bypass if market jumps >= emergency_distance_strikes
+    "emergency_distance_strikes": 4,      # Emergency strike threshold (checked continuously)
+    "max_shifts": 5,                      # 0 = Unlimited; N > 0 = max shifts allowed before SL/Target-only
+    "cooldown_sec": 15,                   # Min seconds between shifts
+    "confirmation_sec": 0,                # Optional wick hold filter (0 = immediate on check)
+    "pause_on_reentry": True,             # Pause Latcher while leg SL/Target re-entry is pending
+    "realign_hedges_on_shift": True,      # Realign dynamic hedges if distance exceeds threshold after shift
+}
+
+
+def normalize_straddle_latcher_config(raw: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """Normalize and validate straddle_latcher configuration with safe defaults."""
+    src = raw if isinstance(raw, dict) else {}
+    out = dict(DEFAULT_STRADDLE_LATCHER)
+    out["enabled"] = bool(src.get("enabled", False))
+
+    roll = str(src.get("roll_style") or "BOTH").upper().strip()
+    if roll not in ("BOTH", "CE_ONLY", "PE_ONLY", "UNTESTED_ONLY", "TESTED_ONLY"):
+        roll = "BOTH"
+    out["roll_style"] = roll
+
+    cmode = str(src.get("check_mode") or "CLOCK_MINUTES").upper().strip()
+    if cmode not in ("CONTINUOUS", "SECONDS", "CLOCK_MINUTES", "ELAPSED_MINUTES"):
+        cmode = "CLOCK_MINUTES"
+    out["check_mode"] = cmode
+
+    try:
+        ival = int(float(src.get("check_interval_val") if src.get("check_interval_val") is not None else 5))
+    except Exception:
+        ival = 5
+    out["check_interval_val"] = max(1, min(240, ival))
+
+    try:
+        tdist = float(src.get("trigger_distance_strikes") if src.get("trigger_distance_strikes") is not None else 2)
+    except Exception:
+        tdist = 2.0
+    out["trigger_distance_strikes"] = max(0.5, min(50.0, tdist))
+
+    comp = str(src.get("distance_comparator") or "MORE_THAN").upper().strip()
+    if comp not in ("MORE_THAN", "AT_LEAST"):
+        comp = "MORE_THAN"
+    out["distance_comparator"] = comp
+
+    try:
+        toff = int(float(src.get("target_offset_strikes") if src.get("target_offset_strikes") is not None else 0))
+    except Exception:
+        toff = 0
+    out["target_offset_strikes"] = max(0, min(20, toff))
+
+    omode = str(src.get("target_offset_mode") or "BEHIND_ATM").upper().strip()
+    if omode not in ("BEHIND_ATM", "OTM_STRANGLE", "AHEAD_ATM"):
+        omode = "BEHIND_ATM"
+    out["target_offset_mode"] = omode
+
+    out["emergency_bypass_enabled"] = bool(src.get("emergency_bypass_enabled", True))
+    try:
+        edist = float(src.get("emergency_distance_strikes") if src.get("emergency_distance_strikes") is not None else 4)
+    except Exception:
+        edist = 4.0
+    out["emergency_distance_strikes"] = max(1.0, min(100.0, edist))
+
+    try:
+        mshifts = int(float(src.get("max_shifts") if src.get("max_shifts") is not None else 5))
+    except Exception:
+        mshifts = 5
+    out["max_shifts"] = max(0, min(500, mshifts))
+
+    try:
+        cd = int(float(src.get("cooldown_sec") if src.get("cooldown_sec") is not None else 15))
+    except Exception:
+        cd = 15
+    out["cooldown_sec"] = max(0, min(3600, cd))
+
+    try:
+        conf = int(float(src.get("confirmation_sec") if src.get("confirmation_sec") is not None else 0))
+    except Exception:
+        conf = 0
+    out["confirmation_sec"] = max(0, min(600, conf))
+
+    out["pause_on_reentry"] = bool(src.get("pause_on_reentry", True))
+    out["realign_hedges_on_shift"] = bool(src.get("realign_hedges_on_shift", True))
+    return out
+
 # Underlying spot / future instrument keys on Kotak Neo / Upstox
 UNDERLYING_KEYS = {
     "NIFTY": "NSE_INDEX|Nifty 50",
@@ -4885,21 +4977,27 @@ class StraddleManager:
                 strat_dict["advanced"] = dict(strat_dict["advanced_settings"])
 
             idx = next((i for i, s in enumerate(self._strategies) if s.get("strategy_id") == sid), -1)
+
+            # Strictly normalize straddle_latcher configuration if provided (or initialize default on new strategy)
+            if "straddle_latcher" in strat_dict or idx < 0:
+                strat_dict["straddle_latcher"] = normalize_straddle_latcher_config(strat_dict.get("straddle_latcher"))
+
             if idx >= 0:
                 # Update existing strategy dict IN-PLACE so background threads holding a reference
                 # to `existing` never become detached, and NEVER overwrite engine-owned runtime state
-                # (positions, closed_positions, mtm, re_execution_counts, _* flags).
+                # (positions, closed_positions, mtm, re_execution_counts, latcher_state, _* flags).
                 existing = self._strategies[idx]
                 runtime_protected_keys = {
                     "positions", "closed_positions", "mtm", "group_mtm",
                     "re_execution_counts", "last_trade_date", "has_traded_today",
-                    "entry_error", "last_error", "repair_needed"
+                    "entry_error", "last_error", "repair_needed", "latcher_state"
                 }
                 is_actively_trading = (
                     existing.get("status") in ("TRADE_ACTIVE", "ENTRY_PENDING", "ENTERING", "EXIT_PENDING")
                     or bool(existing.get("_entry_in_progress"))
                     or bool(existing.get("_re_entry_in_progress"))
                     or bool(existing.get("_exit_in_progress"))
+                    or bool(existing.get("_latcher_in_progress"))
                     or any(p.get("status") in ("OPEN", "LIVE OPEN", "EXIT_PENDING") for p in existing.get("positions", []))
                 )
                 for k, v in strat_dict.items():
@@ -4911,6 +5009,8 @@ class StraddleManager:
 
                 # Ensure strat_dict points to the authoritative in-place dict
                 strat_dict = existing
+                if isinstance(strat_dict.get("latcher_state"), dict) and isinstance(strat_dict.get("straddle_latcher"), dict):
+                    strat_dict["latcher_state"]["max_shifts"] = int(strat_dict["straddle_latcher"].get("max_shifts", 5))
                 strat_dict["config_updated_at"] = time.time()
                 if "positions" not in strat_dict:
                     strat_dict["positions"] = []
@@ -12817,6 +12917,12 @@ class StraddleManager:
                 strat["cushion_released_active"] = False
                 strat.pop("_preflight_done_date", None)
                 strat.pop("_sl_moved_to_cost_triggered", None)
+                strat["_latcher_in_progress"] = False
+                strat.pop("_last_latcher_ts", None)
+                strat.pop("_latcher_last_check_ts", None)
+                strat.pop("_latcher_last_bucket", None)
+                strat.pop("_latcher_breach_since_ts", None)
+                strat.pop("latcher_state", None)
 
                 # Reset nested strategy dict if present
                 if "strategy" in strat and isinstance(strat["strategy"], dict):
@@ -18810,7 +18916,9 @@ class StraddleManager:
                         s_und = str(s.get("underlying") or "NIFTY").upper()
                         if s_und not in bp_sym.upper() and not bp_sym.upper().startswith(s_und):
                             continue
-                        if s.get("_manual_reset") or s.get("_entry_in_progress") or s.get("_retry_in_progress") or s.get("_re_entry_in_progress") or s.get("_exit_in_progress") or s.get("status") in ("STOPPED", "READY", "TERMINATED", "SQUARED_OFF", "EXIT_FAILED"):
+                        if s.get("_manual_reset") or s.get("_entry_in_progress") or s.get("_retry_in_progress") or s.get("_re_entry_in_progress") or s.get("_exit_in_progress") or s.get("_latcher_in_progress") or s.get("status") in ("STOPPED", "READY", "TERMINATED", "SQUARED_OFF", "EXIT_FAILED"):
+                            continue
+                        if (time.time() - float(s.get("_last_latcher_ts") or 0.0)) < 12.0:
                             continue
                         chk_s = self.get_strategy_schedule_status(s)
                         if chk_s.get("is_after_end") or chk_s.get("now_sec", 0) >= (chk_s.get("et_sec", 15 * 3600 + 29 * 60 + 50) - 2):
@@ -19122,7 +19230,7 @@ class StraddleManager:
                                         used_exit_oids.add(sub_x.strip())
 
                 for p in list(s.get("positions", [])):
-                    if p.get("status") == "OPEN" and not p.get("_exit_in_progress") and not p.get("_re_entry_dispatched"):
+                    if p.get("status") == "OPEN" and not p.get("_exit_in_progress") and not p.get("_re_entry_dispatched") and not p.get("_latcher_shifting") and not s.get("_latcher_in_progress"):
                         # INVIOLABLE SETTLEMENT GUARD:
                         # Never reconcile an open position as closed if entered less than 20 seconds ago.
                         entry_epoch = float(p.get("_entry_epoch_ts") or 0.0)
@@ -19781,6 +19889,30 @@ class StraddleManager:
         atm_strike = round(spot_price / step) * step if spot_price > 0 else 0.0
         live_p_map, live_q_map = self._fetch_live_quotes(list(all_active_keys)) if all_active_keys else ({}, {})
 
+        # Pre-resolve reference prices for active Straddle Latcher strategies OUTSIDE _ENGINE_LOCK
+        latcher_ref_prices: Dict[str, float] = {}
+        try:
+            with _ENGINE_LOCK:
+                latcher_strats = [
+                    (s.get("strategy_id"), s, s.get("underlying") or und)
+                    for s in self._strategies
+                    if isinstance(s.get("straddle_latcher"), dict)
+                    and s["straddle_latcher"].get("enabled")
+                    and s.get("status") == "TRADE_ACTIVE"
+                ]
+            for l_sid, l_strat, l_und in latcher_strats:
+                if not l_sid:
+                    continue
+                src = str(l_strat.get("underlying_price_source") or "Spot").strip().lower()
+                if src == "spot" and str(l_und).upper() == str(und).upper() and spot_price > 0:
+                    latcher_ref_prices[l_sid] = spot_price
+                else:
+                    ref_v = self.get_strategy_reference_price(l_strat, l_und)
+                    if ref_v > 0:
+                        latcher_ref_prices[l_sid] = ref_v
+        except Exception as e_lref:
+            logger.debug(f"[Latcher] Ref price prefetch note: {e_lref}")
+
         with _ENGINE_LOCK:
             self._state["underlying_spot"] = spot_price
             self._state["underlying_symbol"] = und
@@ -19840,12 +19972,16 @@ class StraddleManager:
                         strat["mtm"] = 0.0
                         strat_positions = []
                         strat["last_trade_date"] = today_s
+                        strat.pop("latcher_state", None)
+                        strat.pop("_latcher_last_check_ts", None)
+                        strat.pop("_latcher_last_bucket", None)
+                        strat.pop("_latcher_breach_since_ts", None)
 
                 has_open_positions = any(p.get("status") in ("OPEN", "EXIT_PENDING", "ERROR") and int(p.get("quantity") or 0) > 0 for p in strat_positions)
                 has_completed_positions = any(p.get("status") in ("COMPLETE", "CLOSED", "EXITED") for p in strat_positions)
 
                 # If all legs completed and no open positions, mark strategy as STOPPED for the day
-                if has_completed_positions and not has_open_positions and not strat.get("_re_entry_in_progress") and not strat.get("_manual_reset") and not strat.get("re_execution_pending") and not any(p.get("re_execution_pending") for p in strat_positions):
+                if has_completed_positions and not has_open_positions and not strat.get("_re_entry_in_progress") and not strat.get("_latcher_in_progress") and not strat.get("_manual_reset") and not strat.get("re_execution_pending") and not any(p.get("re_execution_pending") for p in strat_positions):
                     if strat.get("status") not in ("STOPPED", "TERMINATED"):
                         strat["status"] = "STOPPED"
                         strat["has_traded_today"] = True
@@ -20019,7 +20155,7 @@ class StraddleManager:
                         strat["entry_error"] = f"Trading hours ended ({et})"
                         if strat_status not in ("TERMINATED", "ENTRY_FAILED"):
                             strat["status"] = "TERMINATED"
-                elif has_completed_positions and not has_open_positions and not strat.get("_re_entry_in_progress") and not strat.get("_manual_reset") and not strat.get("re_execution_pending") and not any(p.get("re_execution_pending") for p in strat_positions):
+                elif has_completed_positions and not has_open_positions and not strat.get("_re_entry_in_progress") and not strat.get("_latcher_in_progress") and not strat.get("_manual_reset") and not strat.get("re_execution_pending") and not any(p.get("re_execution_pending") for p in strat_positions):
                     if strat_status not in ("STOPPED", "TERMINATED", "ENTRY_FAILED"):
                         strat["status"] = "STOPPED"
                     strat["entry_error"] = "All legs completed for today"
@@ -20747,7 +20883,10 @@ class StraddleManager:
                 move_sl_active = bool(toggles.get("move_sl_to_cost") or strat.get("move_sl_to_cost"))
                 if move_sl_active:
                     has_completed_leg = any(
-                        p.get("status") == "COMPLETE" and not p.get("is_associated_hedge")
+                        p.get("status") == "COMPLETE"
+                        and not p.get("is_associated_hedge")
+                        and not p.get("_exited_by_latcher")
+                        and "LATCHER" not in str(p.get("exit_reason") or "").upper()
                         for p in strat_positions
                     )
                     if has_completed_leg:
@@ -20953,6 +21092,11 @@ class StraddleManager:
                                 args=(strat, broker, f"MTM STOPLOSS BREACHED (₹{eff_sl_floor:.2f})", action),
                                 daemon=True
                             ).start()
+
+                # Evaluate Straddle Latcher (0DTE / Expiry Auto-Recenter) after MTM & SL checks
+                if isinstance(strat.get("straddle_latcher"), dict) and strat["straddle_latcher"].get("enabled"):
+                    l_ref = latcher_ref_prices.get(s_id) or (spot_price if str(strat.get("underlying") or und).upper() == str(und).upper() else 0.0)
+                    self._evaluate_straddle_latcher(strat, l_ref, broker, now_ts, ist_now_dt, today_s)
 
             self._state["group_mtm"] = round(total_portfolio_mtm, 2)
             self._state["total_mtm"] = round(total_portfolio_mtm, 2)
@@ -21285,6 +21429,635 @@ class StraddleManager:
             logger.error(f"[FAIL-SAFE SWEEP EXCEPTION] Error in end-of-day broker sweep: {e_sweep}")
         finally:
             self._eod_sweep_in_progress = False
+
+    # ==========================================================
+    # Straddle Latcher (0DTE / Expiry Auto-Recenter Engine)
+    # ==========================================================
+
+    def _get_latcher_strike_step(self, strat: Dict[str, Any], underlying: str) -> float:
+        clean_und = normalize_underlying_code(underlying or strat.get("underlying") or "NIFTY")
+        return float(STRIKE_STEPS.get(clean_und, 50) or 50)
+
+    def _is_latcher_reentry_paused(self, strat: Dict[str, Any]) -> Tuple[bool, str]:
+        """Return (True, reason) if any leg re-entry/re-execution or exit is currently pending or in progress."""
+        if strat.get("_entry_in_progress"):
+            return True, "Initial entry in progress"
+        if strat.get("_exit_in_progress"):
+            return True, "Strategy exit in progress"
+        if strat.get("_re_entry_in_progress") or strat.get("re_execution_pending"):
+            return True, "Leg re-entry in progress"
+
+        for p in strat.get("positions", []):
+            is_h = bool(
+                p.get("is_associated_hedge")
+                or "hedge" in str(p.get("id", "")).lower()
+                or p.get("hedge_parent_type")
+                or p.get("parent_leg_id")
+            )
+            if is_h:
+                continue
+            if p.get("_re_entry_evaluating") or p.get("_re_entry_in_progress") or p.get("re_execution_pending"):
+                return True, f"Waiting for {p.get('option_type') or ''} re-entry to complete".strip()
+            if p.get("_exit_in_progress") or p.get("status") == "EXIT_PENDING":
+                return True, f"Exit pending on {p.get('symbol') or 'leg'}"
+        return False, ""
+
+    def _evaluate_straddle_latcher(
+        self,
+        strat: Dict[str, Any],
+        ref_price: float,
+        broker: BaseBrokerAdapter,
+        now_ts: float,
+        ist_now_dt: datetime,
+        today_s: str,
+    ):
+        """
+        Non-blocking O(1) Straddle Latcher state evaluator called from _evaluate_cycle under _ENGINE_LOCK.
+        Updates live latcher_state telemetry and dispatches shifts in a background thread when triggered.
+        """
+        cfg = normalize_straddle_latcher_config(strat.get("straddle_latcher"))
+        if not cfg.get("enabled"):
+            return
+
+        lstate = strat.setdefault("latcher_state", {})
+        if lstate.get("date") != today_s:
+            lstate.clear()
+            lstate.update({
+                "date": today_s,
+                "shifts_done": 0,
+                "max_shifts": cfg["max_shifts"],
+                "shift_history": [],
+                "last_shift_time": None,
+                "last_shift_summary": None,
+            })
+
+        lstate["max_shifts"] = cfg["max_shifts"]
+        shifts_done = int(lstate.get("shifts_done") or 0)
+        lstate["shifts_done"] = shifts_done
+
+        und = str(strat.get("underlying") or "NIFTY").upper()
+        step = self._get_latcher_strike_step(strat, und)
+        lstate["strike_step"] = step
+
+        # Collect open non-hedge CE & PE legs
+        open_ce = []
+        open_pe = []
+        for p in strat.get("positions", []):
+            if p.get("status") != "OPEN" or int(p.get("quantity") or 0) <= 0:
+                continue
+            is_h = bool(
+                p.get("is_associated_hedge")
+                or "hedge" in str(p.get("id", "")).lower()
+                or p.get("hedge_parent_type")
+                or p.get("parent_leg_id")
+            )
+            if is_h:
+                continue
+            opt_u = str(p.get("option_type") or ("CE" if "CE" in str(p.get("symbol", "")).upper() else "PE")).upper()
+            if opt_u == "CE":
+                open_ce.append(p)
+            elif opt_u == "PE":
+                open_pe.append(p)
+
+        ce_strike = float(open_ce[0].get("strike_price") or 0.0) if open_ce else 0.0
+        pe_strike = float(open_pe[0].get("strike_price") or 0.0) if open_pe else 0.0
+        lstate["ce_strike"] = ce_strike
+        lstate["pe_strike"] = pe_strike
+
+        if strat.get("status") != "TRADE_ACTIVE" or (not open_ce and not open_pe):
+            lstate["status"] = "INACTIVE"
+            lstate["status_reason"] = "Waiting for active open positions"
+            lstate["next_check_in_sec"] = None
+            return
+
+        if strat.get("_latcher_in_progress"):
+            lstate["status"] = "SHIFTING"
+            lstate["status_reason"] = "Shifting straddle legs..."
+            return
+
+        # Check Pause on Re-entry
+        if cfg["pause_on_reentry"]:
+            is_paused, pause_reason = self._is_latcher_reentry_paused(strat)
+            if is_paused:
+                strat.pop("_latcher_breach_since_ts", None)
+                lstate["status"] = "PAUSED_REENTRY"
+                lstate["status_reason"] = pause_reason
+                lstate["next_check_in_sec"] = None
+                return
+
+        # Check Max Shifts Cap
+        max_shifts = int(cfg["max_shifts"])
+        if max_shifts > 0 and shifts_done >= max_shifts:
+            strat.pop("_latcher_breach_since_ts", None)
+            lstate["status"] = "CAP_REACHED"
+            lstate["status_reason"] = f"Max shifts reached ({shifts_done}/{max_shifts}) — SL/Target only"
+            lstate["next_check_in_sec"] = None
+            return
+
+        if ref_price <= 0:
+            lstate["status"] = "WAITING_FEED"
+            lstate["status_reason"] = f"Waiting for {und} reference price"
+            return
+
+        live_atm = float(round(ref_price / step) * step)
+        lstate["live_atm"] = live_atm
+
+        # Determine anchor strike based on Roll Style
+        roll_style = cfg["roll_style"]
+        if roll_style == "CE_ONLY":
+            if not open_ce:
+                lstate["status"] = "INACTIVE"
+                lstate["status_reason"] = "No open CE leg to latch"
+                return
+            anchor = ce_strike
+        elif roll_style == "PE_ONLY":
+            if not open_pe:
+                lstate["status"] = "INACTIVE"
+                lstate["status_reason"] = "No open PE leg to latch"
+                return
+            anchor = pe_strike
+        else:
+            if ce_strike > 0 and pe_strike > 0:
+                anchor = round(((ce_strike + pe_strike) / 2.0) / step) * step
+            else:
+                anchor = ce_strike or pe_strike
+
+        if anchor <= 0:
+            return
+
+        lstate["anchor_strike"] = anchor
+        dist_strikes = abs(live_atm - anchor) / step
+        lstate["distance_strikes"] = round(dist_strikes, 2)
+
+        # Safe band preview
+        trig_dist = float(cfg["trigger_distance_strikes"])
+        comp = cfg["distance_comparator"]
+        if comp == "AT_LEAST":
+            safe_steps = max(0.0, trig_dist - 1.0)
+            is_breached = dist_strikes >= (trig_dist - 1e-6)
+        else:
+            safe_steps = trig_dist
+            is_breached = dist_strikes > (trig_dist + 1e-6)
+
+        lstate["safe_band_low"] = round(anchor - safe_steps * step, 2)
+        lstate["safe_band_high"] = round(anchor + safe_steps * step, 2)
+
+        # Cooldown guard
+        last_shift_ep = float(strat.get("_last_latcher_ts") or 0.0)
+        cd_rem = int(math.ceil((last_shift_ep + cfg["cooldown_sec"]) - now_ts)) if (last_shift_ep > 0 and cfg["cooldown_sec"] > 0) else 0
+        if cd_rem > 0:
+            lstate["status"] = "COOLDOWN"
+            lstate["status_reason"] = f"Cooldown ({cd_rem}s remaining)"
+            lstate["next_check_in_sec"] = cd_rem
+            return
+
+        # Compute Check Due (Continuous / Seconds / Clock-Aligned Minutes / Elapsed Minutes)
+        cmode = cfg["check_mode"]
+        ival = int(cfg["check_interval_val"])
+        is_check_due = False
+        next_in_sec = 0
+        next_ist_str = None
+
+        if cmode == "CONTINUOUS":
+            is_check_due = True
+            next_in_sec = 0
+        elif cmode == "SECONDS":
+            bucket = int(now_ts // max(1, ival))
+            last_bucket = strat.get("_latcher_last_bucket")
+            if last_bucket != ("SEC", bucket):
+                is_check_due = True
+            rem_s = max(1, int(ival - (now_ts % max(1, ival))))
+            next_in_sec = 0 if is_check_due else rem_s
+            next_ist_str = (ist_now_dt + timedelta(seconds=rem_s)).strftime("%H:%M:%S")
+        elif cmode == "CLOCK_MINUTES":
+            min_of_day = ist_now_dt.hour * 60 + ist_now_dt.minute
+            bucket = min_of_day // max(1, ival)
+            last_bucket = strat.get("_latcher_last_bucket")
+            if last_bucket is None:
+                # Anchor initial bucket on entry so we don't fire on stale minute immediately after entry unless breached at next boundary
+                strat["_latcher_last_bucket"] = ("CLK_MIN", bucket)
+            elif last_bucket != ("CLK_MIN", bucket):
+                is_check_due = True
+            mins_to_next = max(1, ival - (min_of_day % max(1, ival)))
+            sec_to_next = (mins_to_next * 60) - ist_now_dt.second
+            if sec_to_next <= 0:
+                sec_to_next += max(1, ival) * 60
+            next_in_sec = 0 if is_check_due else sec_to_next
+            next_ist_str = (ist_now_dt + timedelta(seconds=sec_to_next)).strftime("%H:%M:%S")
+        else:
+            # ELAPSED_MINUTES
+            anchor_ts = float(strat.get("_latcher_last_check_ts") or strat.get("_trade_active_ts") or now_ts)
+            if not strat.get("_latcher_last_check_ts"):
+                strat["_latcher_last_check_ts"] = anchor_ts
+            elapsed_req = max(1, ival) * 60.0
+            rem = elapsed_req - (now_ts - anchor_ts)
+            if rem <= 0:
+                is_check_due = True
+                next_in_sec = 0
+            else:
+                next_in_sec = int(math.ceil(rem))
+                next_ist_str = (ist_now_dt + timedelta(seconds=next_in_sec)).strftime("%H:%M:%S")
+
+        lstate["next_check_in_sec"] = next_in_sec
+        if next_ist_str:
+            lstate["next_check_ist"] = next_ist_str
+
+        # Instant Emergency Bypass (always evaluated continuously on every tick)
+        emerg_dist = float(cfg["emergency_distance_strikes"])
+        is_emergency = bool(cfg["emergency_bypass_enabled"]) and (dist_strikes >= (emerg_dist - 1e-6))
+
+        if not is_breached and not is_emergency:
+            strat.pop("_latcher_breach_since_ts", None)
+            if is_check_due:
+                if cmode == "SECONDS":
+                    strat["_latcher_last_bucket"] = ("SEC", int(now_ts // max(1, ival)))
+                elif cmode == "CLOCK_MINUTES":
+                    strat["_latcher_last_bucket"] = ("CLK_MIN", (ist_now_dt.hour * 60 + ist_now_dt.minute) // max(1, ival))
+                elif cmode == "ELAPSED_MINUTES":
+                    strat["_latcher_last_check_ts"] = now_ts
+            lstate["status"] = "ACTIVE"
+            lstate["status_reason"] = f"In safe band ({lstate['safe_band_low']:.0f}–{lstate['safe_band_high']:.0f})"
+            return
+
+        # Breached! Check optional wick confirmation filter (skipped on emergency bypass)
+        conf_sec = int(cfg["confirmation_sec"])
+        if not is_emergency and conf_sec > 0:
+            b_since = float(strat.get("_latcher_breach_since_ts") or 0.0)
+            if b_since <= 0:
+                strat["_latcher_breach_since_ts"] = now_ts
+                lstate["status"] = "WAITING_CONFIRM"
+                lstate["status_reason"] = f"Confirming breakout ({conf_sec}s)"
+                return
+            held_s = now_ts - b_since
+            if held_s < conf_sec:
+                lstate["status"] = "WAITING_CONFIRM"
+                lstate["status_reason"] = f"Confirming breakout ({int(math.ceil(conf_sec - held_s))}s left)"
+                return
+
+        if not is_emergency and not is_check_due:
+            lstate["status"] = "BREACH_WAITING_TICK"
+            lstate["status_reason"] = f"Outside band ({dist_strikes:.1f} strikes) — waiting next check ({next_in_sec}s)"
+            return
+
+        # Update check markers
+        if cmode == "SECONDS":
+            strat["_latcher_last_bucket"] = ("SEC", int(now_ts // max(1, ival)))
+        elif cmode == "CLOCK_MINUTES":
+            strat["_latcher_last_bucket"] = ("CLK_MIN", (ist_now_dt.hour * 60 + ist_now_dt.minute) // max(1, ival))
+        elif cmode == "ELAPSED_MINUTES":
+            strat["_latcher_last_check_ts"] = now_ts
+        strat.pop("_latcher_breach_since_ts", None)
+
+        # Compute Target Strikes for CE & PE
+        move_dir = 1 if live_atm > anchor else (-1 if live_atm < anchor else 0)
+        off_pts = int(cfg["target_offset_strikes"]) * step
+        omode = cfg["target_offset_mode"]
+
+        if off_pts <= 0:
+            target_ce_strike = live_atm
+            target_pe_strike = live_atm
+        elif omode == "OTM_STRANGLE":
+            target_ce_strike = live_atm + off_pts
+            target_pe_strike = live_atm - off_pts
+        elif omode == "AHEAD_ATM":
+            c_stk = live_atm + (move_dir * off_pts)
+            target_ce_strike = c_stk
+            target_pe_strike = c_stk
+        else:
+            # BEHIND_ATM (Lagging / Conservative)
+            c_stk = live_atm - (move_dir * off_pts)
+            target_ce_strike = c_stk
+            target_pe_strike = c_stk
+
+        legs_to_shift = []
+        if roll_style == "BOTH":
+            for p in open_ce:
+                if abs(float(p.get("strike_price") or 0.0) - target_ce_strike) >= 0.5:
+                    legs_to_shift.append((p, target_ce_strike))
+            for p in open_pe:
+                if abs(float(p.get("strike_price") or 0.0) - target_pe_strike) >= 0.5:
+                    legs_to_shift.append((p, target_pe_strike))
+        elif roll_style == "CE_ONLY":
+            for p in open_ce:
+                if abs(float(p.get("strike_price") or 0.0) - target_ce_strike) >= 0.5:
+                    legs_to_shift.append((p, target_ce_strike))
+        elif roll_style == "PE_ONLY":
+            for p in open_pe:
+                if abs(float(p.get("strike_price") or 0.0) - target_pe_strike) >= 0.5:
+                    legs_to_shift.append((p, target_pe_strike))
+        elif roll_style == "UNTESTED_ONLY":
+            # Market up -> PE is untested; Market down -> CE is untested
+            if move_dir >= 0:
+                for p in open_pe:
+                    if abs(float(p.get("strike_price") or 0.0) - target_pe_strike) >= 0.5:
+                        legs_to_shift.append((p, target_pe_strike))
+            else:
+                for p in open_ce:
+                    if abs(float(p.get("strike_price") or 0.0) - target_ce_strike) >= 0.5:
+                        legs_to_shift.append((p, target_ce_strike))
+        elif roll_style == "TESTED_ONLY":
+            # Market up -> CE is tested; Market down -> PE is tested
+            if move_dir >= 0:
+                for p in open_ce:
+                    if abs(float(p.get("strike_price") or 0.0) - target_ce_strike) >= 0.5:
+                        legs_to_shift.append((p, target_ce_strike))
+            else:
+                for p in open_pe:
+                    if abs(float(p.get("strike_price") or 0.0) - target_pe_strike) >= 0.5:
+                        legs_to_shift.append((p, target_pe_strike))
+
+        if not legs_to_shift:
+            lstate["status"] = "ACTIVE"
+            lstate["status_reason"] = f"Target strike already held ({live_atm:.0f})"
+            return
+
+        # Reserve shift lock and dispatch in background thread
+        strat["_latcher_in_progress"] = True
+        for p_s, _ in legs_to_shift:
+            p_s["_latcher_shifting"] = True
+        lstate["status"] = "SHIFTING"
+        trig_label = "EMERGENCY BYPASS" if is_emergency else f"{cmode} CHECK"
+        lstate["status_reason"] = f"Dispatching {trig_label} shift..."
+        reset_gen = int(strat.get("_reset_generation") or 0)
+
+        threading.Thread(
+            target=self._execute_straddle_latcher_shift,
+            args=(strat, legs_to_shift, broker, cfg, live_atm, anchor, dist_strikes, is_emergency, reset_gen),
+            daemon=True,
+        ).start()
+
+    def _execute_straddle_latcher_shift(
+        self,
+        strat: Dict[str, Any],
+        legs_to_shift: List[Tuple[Dict[str, Any], float]],
+        broker: BaseBrokerAdapter,
+        cfg: Dict[str, Any],
+        live_atm: float,
+        anchor: float,
+        dist_strikes: float,
+        is_emergency: bool,
+        reset_gen: int,
+    ):
+        """Background worker that safely squares off old straddle leg(s), opens new strike(s), and realigns hedges if needed."""
+        try:
+            mode = self._state.get("execution_mode", "LIVE_BROKER")
+            if mode == "LIVE_BROKER" and not self.is_broker_connected():
+                self._log_event(
+                    f"[{strat.get('name')}] [Latcher] Skipped shift: Kotak Neo is DISCONNECTED.",
+                    level="WARNING",
+                )
+                return
+
+            if int(strat.get("_reset_generation") or 0) != reset_gen or strat.get("status") != "TRADE_ACTIVE":
+                return
+
+            und = str(strat.get("underlying") or "NIFTY").upper()
+            adv = strat.get("advanced_settings") or strat.get("advanced") or {}
+            legs_cfg = strat.get("legs") or []
+            mult = self.get_effective_multiplier(strat)
+            toggles = strat.get("toggles") or {}
+            dyn_hedging_active = bool(toggles.get("dynamic_hedging", strat.get("dynamic_hedging", True)))
+            lstate = strat.setdefault("latcher_state", {})
+            next_shift_num = int(lstate.get("shifts_done") or 0) + 1
+            trig_tag = "EMERGENCY" if is_emergency else "TIMER"
+
+            # Step 1: Pre-resolve all new target contracts BEFORE exiting any open leg
+            resolved_plan = []
+            for old_pos, tgt_strike in legs_to_shift:
+                opt_type = str(old_pos.get("option_type") or ("CE" if "CE" in str(old_pos.get("symbol", "")).upper() else "PE")).upper()
+                old_stk = float(old_pos.get("strike_price") or 0.0)
+                pos_leg_id = old_pos.get("config_leg_id") or old_pos.get("leg_id") or old_pos.get("id")
+                matching_leg = next((l for l in legs_cfg if l.get("id") and l.get("id") == pos_leg_id), None)
+                if not matching_leg:
+                    matching_leg = next((l for l in legs_cfg if str(l.get("option_type", "")).upper() == opt_type and str(l.get("side", "SELL")).upper() == str(old_pos.get("side", "SELL")).upper()), None)
+                exp_type = (matching_leg.get("expiry") if matching_leg else None) or old_pos.get("expiry_str") or "Weekly"
+                custom_exp_ms = (old_pos.get("contract") or {}).get("expiry_ms")
+
+                new_contract = self.resolve_strike_and_contract(
+                    underlying=und,
+                    strike_selection=str(int(round(tgt_strike))),
+                    option_type=opt_type,
+                    expiry_type=exp_type,
+                    custom_expiry_ms=custom_exp_ms,
+                    spot_override=live_atm,
+                )
+                if not new_contract or not new_contract.get("instrument_key"):
+                    self._log_event(
+                        f"[{strat.get('name')}] [Latcher] Could not resolve {und} {int(round(tgt_strike))} {opt_type}. Aborting shift safely.",
+                        level="WARNING",
+                    )
+                    return
+
+                # Skip if resolved strike is identical to existing position
+                if _is_same_instrument(old_pos.get("symbol"), old_pos.get("instrument_key"), new_contract.get("trading_symbol"), new_contract.get("instrument_key")):
+                    continue
+
+                resolved_plan.append((old_pos, float(new_contract.get("strike_price") or tgt_strike), new_contract, matching_leg, opt_type, old_stk))
+
+            if not resolved_plan:
+                return
+
+            # Prefetch quotes for new contracts
+            new_keys = [item[2]["instrument_key"] for item in resolved_plan if item[2].get("instrument_key")]
+            prefetched_q = self._fetch_live_quotes(new_keys) if new_keys else None
+
+            self._log_event(
+                f"[{strat.get('name')}] 🎯 [Latcher Shift #{next_shift_num} | {trig_tag}] "
+                f"Anchor {anchor:.0f} -> Live ATM {live_atm:.0f} (Dist: {dist_strikes:.1f} strikes). "
+                f"Shifting {len(resolved_plan)} leg(s)...",
+                level="INFO",
+                strategy_name=strat.get("name"),
+                strategy_id=strat.get("strategy_id"),
+                underlying=und,
+            )
+
+            any_leg_shifted = False
+            shifted_summaries = []
+
+            def _shift_single_leg(plan_item):
+                old_pos, tgt_strike, new_contract, matching_leg, opt_type, old_stk = plan_item
+                if int(strat.get("_reset_generation") or 0) != reset_gen:
+                    return None
+
+                # Square off existing short leg first (frees margin immediately & cancels resting broker SL/Target orders)
+                sq_reason = f"LATCHER SHIFT #{next_shift_num} TO {int(round(tgt_strike))}"
+                res_sq = self._square_off_single_position(old_pos, broker, reason=sq_reason, strat=strat)
+                with _ENGINE_LOCK:
+                    old_pos["_re_entry_evaluating"] = False
+                    old_pos["_exited_by_latcher"] = True
+
+                if not res_sq or not res_sq.get("success"):
+                    err_s = (res_sq or {}).get("error") or "Exit failed"
+                    self._log_event(
+                        f"[{strat.get('name')}] [Latcher] Failed exiting {old_pos.get('symbol')}: {err_s}. New leg NOT placed to prevent double exposure.",
+                        level="ERROR",
+                    )
+                    return None
+
+                if int(strat.get("_reset_generation") or 0) != reset_gen:
+                    return None
+
+                # Build leg config copy without mutating template strat["legs"]
+                base_cfg = dict(matching_leg) if matching_leg else {}
+                base_leg_id = base_cfg.get("id") or old_pos.get("config_leg_id") or old_pos.get("leg_id") or f"leg_{opt_type.lower()}"
+                base_cfg.update({
+                    "id": base_leg_id,
+                    "underlying": und,
+                    "option_type": opt_type,
+                    "side": old_pos.get("side", base_cfg.get("side", "SELL")),
+                    "lots": int(base_cfg.get("lots") or old_pos.get("lots") or 1),
+                    "lot_size": int(new_contract.get("lot_size") or old_pos.get("lot_size") or 1),
+                    "product": old_pos.get("product") or base_cfg.get("product") or "NRML",
+                    "strike_selection": str(int(round(tgt_strike))),
+                    "target_type": base_cfg.get("target_type", old_pos.get("target_type", "None")),
+                    "target_value": float(base_cfg.get("target_value") if base_cfg.get("target_value") is not None else old_pos.get("target_value", 0.0)),
+                    "sl_type": base_cfg.get("sl_type", old_pos.get("sl_type", "None")),
+                    "sl_value": float(base_cfg.get("sl_value") if base_cfg.get("sl_value") is not None else old_pos.get("sl_value", 0.0)),
+                    "tsl_profit_pts": float(base_cfg.get("tsl_profit_pts") or old_pos.get("tsl_profit_pts") or 0.0),
+                    "tsl_trail_pts": float(base_cfg.get("tsl_trail_pts") or old_pos.get("tsl_trail_pts") or 0.0),
+                    "re_execute_count": int(old_pos.get("re_execute_count") or 0),
+                    "target_re_count": int(old_pos.get("target_re_count") or 0),
+                    "sl_re_count": int(old_pos.get("sl_re_count") or 0),
+                })
+
+                entry_lbl = f"🎯 Latcher Shift #{next_shift_num} ({int(round(old_stk))} ➔ {int(round(tgt_strike))})"
+                new_pos = self._place_leg_entry_order(
+                    base_cfg,
+                    new_contract,
+                    multiplier=mult,
+                    broker=broker,
+                    adv=adv,
+                    strategy=strat,
+                    prefetched_quotes=prefetched_q,
+                    entry_generation=reset_gen,
+                    is_re_entry=False,
+                    entry_reason=entry_lbl,
+                )
+                return (old_pos, new_pos, opt_type, old_stk, tgt_strike, matching_leg)
+
+            if len(resolved_plan) > 1:
+                results = list(_PERSISTENT_LEG_POOL.map(_shift_single_leg, resolved_plan))
+            else:
+                results = [_shift_single_leg(resolved_plan[0])]
+
+            hedges_to_realign = []
+            with _ENGINE_LOCK:
+                if int(strat.get("_reset_generation") or 0) != reset_gen:
+                    return
+                pos_list = strat.setdefault("positions", [])
+                closed_list = strat.setdefault("closed_positions", [])
+
+                for res_item in results:
+                    if not res_item:
+                        continue
+                    old_pos, new_pos, opt_type, old_stk, tgt_strike, matching_leg = res_item
+                    if old_pos.get("status") != "COMPLETE":
+                        old_pos["status"] = "COMPLETE"
+                    if not any(cp.get("id") == old_pos.get("id") for cp in closed_list):
+                        closed_list.append(old_pos)
+
+                    if new_pos and new_pos.get("status") == "OPEN":
+                        any_leg_shifted = True
+                        new_pos["is_latcher_shift"] = True
+                        new_pos["latcher_shift_num"] = next_shift_num
+                        new_pos["config_leg_id"] = (matching_leg.get("id") if matching_leg else None) or old_pos.get("config_leg_id") or old_pos.get("leg_id")
+                        if old_pos.get("associated_hedge"):
+                            new_pos["associated_hedge"] = dict(old_pos["associated_hedge"])
+                        elif matching_leg and matching_leg.get("associated_hedge"):
+                            new_pos["associated_hedge"] = dict(matching_leg["associated_hedge"])
+
+                        # Transfer active associated hedge link to new short position
+                        h_id = old_pos.get("associated_hedge_id")
+                        old_id = old_pos.get("id")
+                        h_pos = next(
+                            (hp for hp in pos_list if hp.get("status") in ("OPEN", "LIVE OPEN") and (hp.get("id") == h_id or hp.get("parent_leg_id") == old_id)),
+                            None,
+                        )
+                        if h_pos:
+                            h_pos["parent_leg_id"] = new_pos.get("id")
+                            new_pos["has_associated_hedge"] = True
+                            new_pos["associated_hedge_id"] = h_pos.get("id")
+                            new_pos["associated_hedge_symbol"] = h_pos.get("symbol")
+
+                            if dyn_hedging_active and cfg.get("realign_hedges_on_shift", True):
+                                h_cfg = new_pos.get("associated_hedge") or {}
+                                if h_cfg.get("enabled", True):
+                                    step = self._get_latcher_strike_step(strat, und)
+                                    h_stk = float(h_pos.get("strike_price") or 0.0)
+                                    max_thresh = int(h_cfg.get("max_distance_threshold") or 22)
+                                    reset_otm = int(h_cfg.get("reset_otm") or 20)
+                                    wrong_side = (opt_type == "CE" and h_stk <= tgt_strike) or (opt_type == "PE" and h_stk >= tgt_strike)
+                                    if h_stk > 0 and (wrong_side or (abs(tgt_strike - h_stk) / step) > max_thresh):
+                                        hedges_to_realign.append((new_pos, h_pos, reset_otm))
+
+                        # Clean ignored keys so newly opened leg is never filtered out
+                        for k_clr in (new_pos.get("instrument_key"), new_pos.get("symbol"), new_pos.get("trading_symbol")):
+                            if k_clr:
+                                if k_clr in strat.get("_reset_ignored_keys", []):
+                                    try:
+                                        strat["_reset_ignored_keys"].remove(k_clr)
+                                    except Exception:
+                                        pass
+                                self._cleared_closed_keys.discard(str(k_clr))
+
+                        pos_list.append(new_pos)
+                        shifted_summaries.append(f"{opt_type} {int(round(old_stk))}→{int(round(tgt_strike))}")
+                    elif new_pos:
+                        # Record error leg for visibility/auto-heal
+                        pos_list.append(new_pos)
+
+                if any_leg_shifted:
+                    lstate["shifts_done"] = next_shift_num
+                    lstate["last_shift_time"] = now_ist_str()
+                    summary_txt = ", ".join(shifted_summaries)
+                    lstate["last_shift_summary"] = summary_txt
+                    hist = lstate.setdefault("shift_history", [])
+                    hist.append({
+                        "shift_num": next_shift_num,
+                        "time": lstate["last_shift_time"],
+                        "trigger": trig_tag,
+                        "anchor": anchor,
+                        "live_atm": live_atm,
+                        "distance": round(dist_strikes, 2),
+                        "summary": summary_txt,
+                    })
+                    if len(hist) > 25:
+                        del hist[:-25]
+
+                if self._active_strategy_id == strat.get("strategy_id"):
+                    self._state["positions"] = list(pos_list)
+                    self._state["closed_positions"] = list(closed_list)
+
+                self._save_strategies()
+                self._save_state(force=True)
+
+            if any_leg_shifted:
+                cap_txt = f"/{cfg['max_shifts']}" if cfg["max_shifts"] > 0 else ""
+                msg_ok = (
+                    f"[{strat.get('name')}] ✅ [Latcher Shift #{next_shift_num}{cap_txt}] "
+                    f"{', '.join(shifted_summaries)} ({trig_tag}, ATM {live_atm:.0f})"
+                )
+                self._log_event(msg_ok, level="SUCCESS", strategy_name=strat.get("name"), strategy_id=strat.get("strategy_id"), underlying=und)
+                self._send_telegram_alert(
+                    f"🎯 *[STRADDLE LATCHER #{next_shift_num}] {und} ({strat.get('name')})*\n"
+                    f"• Trigger: *{trig_tag}* (Dist: {dist_strikes:.1f} strikes)\n"
+                    f"• Rolled: `{', '.join(shifted_summaries)}`\n"
+                    f"• Live ATM: `{live_atm:.0f}`",
+                    category="order_executions",
+                )
+
+                # Realign any hedges that drifted beyond threshold (executes buy-new-hedge-first safely)
+                for n_pos, old_hp, r_otm in hedges_to_realign:
+                    self._realign_hedge_for_position(strat, n_pos, old_hp, broker, reset_otm=r_otm)
+
+        except Exception as e_latch:
+            logger.error(f"[Latcher] Error executing shift for '{strat.get('name')}': {e_latch}", exc_info=True)
+        finally:
+            with _ENGINE_LOCK:
+                strat["_latcher_in_progress"] = False
+                strat["_last_latcher_ts"] = time.time()
+                for p_clr in strat.get("positions", []):
+                    p_clr.pop("_latcher_shifting", None)
 
     # ==========================================================
     # State Inspection API

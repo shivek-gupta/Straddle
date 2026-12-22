@@ -5132,6 +5132,7 @@ function getStrategyConfigSignature(strat) {
             toggles: strat.toggles,
             adv: strat.advanced_settings || strat.advanced,
             pm: strat.premium_matching,
+            latcher: strat.straddle_latcher,
             legs: (strat.legs || []).map(l => ({
                 side: l.side,
                 opt: l.option_type,
@@ -6243,6 +6244,9 @@ function renderStraddlePositions(positions, groupMtm, totalMtm) {
 
     // Always update re-execution count badges (CE SL, CE Target, PE SL, PE Target)
     updateStraddleReexecBadges(positions || []);
+    if (typeof updateStraddleLatcherBadge === "function") {
+        updateStraddleLatcherBadge();
+    }
 
     if (!positions || positions.length === 0) {
         const masterCb = document.getElementById("straddleSelectAllLegs");
@@ -8938,6 +8942,11 @@ function populateStraddleSettingsForm(s) {
 
     syncPremiumMatchingFieldStates();
 
+    // Straddle Latcher (0DTE / Expiry Auto-Recenter)
+    if (typeof loadStraddleLatcherToUI === "function") {
+        loadStraddleLatcherToUI(s);
+    }
+
     // Advanced sequencing
     const adv = s.advanced_settings || s.advanced || {};
     document.getElementById("cfgEntryOrderType").value = adv.entry_order_type || "Limit (L) / Stoploss Limit (SL-L)";
@@ -10414,7 +10423,8 @@ function updateTimingsHeaderBadge() {
             document.getElementById("cfgToggleWaitAndTrade")?.checked,
             document.getElementById("cfgToggleReEntry")?.checked,
             document.getElementById("cfgToggleRangeBreakout")?.checked,
-            document.getElementById("cfgToggleDynamicHedges")?.checked
+            document.getElementById("cfgToggleDynamicHedges")?.checked,
+            document.getElementById("cfgToggleLatcherSection")?.checked
         ];
         const activeCount = toggles.filter(Boolean).length;
         countBadge.textContent = `${activeCount} Active Toggle${activeCount !== 1 ? "s" : ""}`;
@@ -10942,7 +10952,9 @@ function toggleAllAlgoBuilderSections(forceExpand = null) {
         'sec_builder_premium',
         'sec_builder_execution',
         'sec_builder_parity',
-        'sec_builder_reentry'
+        'sec_builder_reentry',
+        'sec_builder_autosizing',
+        'sec_builder_latcher'
     ];
     const firstSec = document.getElementById(secIds[0]);
     const isFirstExpanded = firstSec ? (firstSec.classList.contains("expanded") && firstSec.style.display !== "none") : true;
@@ -11281,6 +11293,7 @@ function serializeCurrentStrategySettings() {
             combined_premium_value: !isNaN(parseFloat(document.getElementById("cfgCombinedPremVal")?.value)) ? parseFloat(document.getElementById("cfgCombinedPremVal")?.value) : 0.0,
             condition_frequency: document.getElementById("cfgPremFrequency")?.value || "LTP (Continuous Monitoring)"
         },
+        straddle_latcher: (typeof serializeStraddleLatcherSettings === "function") ? serializeStraddleLatcherSettings() : { enabled: false },
         advanced_settings: {
             entry_order_type: document.getElementById("cfgEntryOrderType")?.value || "Limit (L) / Stoploss Limit (SL-L)",
             hedge_order_type: document.getElementById("cfgHedgeOrderType")?.value || "Marketable Limit",
@@ -11431,6 +11444,7 @@ async function saveStraddleStrategySettings(options = {}) {
             strat.mtm = existing.mtm || 0.0;
             strat.group_mtm = existing.group_mtm || 0.0;
             strat.re_execution_counts = existing.re_execution_counts || strat.re_execution_counts;
+            strat.latcher_state = existing.latcher_state || strat.latcher_state;
             strat.broker_margin_per_lot = existing.broker_margin_per_lot || strat.broker_margin_per_lot;
             strat.effective_multiplier = existing.effective_multiplier || strat.effective_multiplier;
             window._straddleState.allStrategies[idx] = strat;
@@ -11443,6 +11457,7 @@ async function saveStraddleStrategySettings(options = {}) {
                 strat.mtm = window._straddleState.activeStrategy.mtm || 0.0;
                 strat.group_mtm = window._straddleState.activeStrategy.group_mtm || 0.0;
                 strat.re_execution_counts = window._straddleState.activeStrategy.re_execution_counts || strat.re_execution_counts;
+                strat.latcher_state = window._straddleState.activeStrategy.latcher_state || strat.latcher_state;
                 strat.broker_margin_per_lot = window._straddleState.activeStrategy.broker_margin_per_lot;
                 strat.effective_multiplier = window._straddleState.activeStrategy.effective_multiplier;
             } else {
@@ -11464,6 +11479,7 @@ async function saveStraddleStrategySettings(options = {}) {
         const stratPayload = { ...strat };
         delete stratPayload.positions;
         delete stratPayload.closed_positions;
+        delete stratPayload.latcher_state;
         const resp = await fetch("/api/straddle/strategy/save", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
@@ -20553,3 +20569,314 @@ async function downloadExecutionBenchmarkReport() {
     }
 }
 window.downloadExecutionBenchmarkReport = downloadExecutionBenchmarkReport;
+
+// =========================================================================
+// STRADDLE LATCHER (0DTE / Expiry Auto-Recenter) UI CONTROLS & TELEMETRY
+// =========================================================================
+
+const _LATCHER_STRIKE_STEPS = {
+    NIFTY: 50, BANKNIFTY: 100, FINNIFTY: 50, MIDCPNIFTY: 25, SENSEX: 100, BANKEX: 100,
+    CRUDEOIL: 50, CRUDEOILM: 50, CRUDEOIL_NSE: 50, CRUDEOILM_NSE: 50,
+    NATURALGAS: 5, NATGASMINI: 5, GOLD: 500, GOLDM: 500, SILVER: 1000, SILVERM: 1000, COPPER: 10
+};
+
+function serializeStraddleLatcherSettings() {
+    const enabled = !!(document.getElementById("cfgToggleLatcherSection")?.checked || document.getElementById("cfgToggleStraddleLatcher")?.checked);
+    const rollStyle = document.getElementById("cfgLatcherRollStyle")?.value || "BOTH";
+    const checkMode = document.getElementById("cfgLatcherCheckMode")?.value || "CLOCK_MINUTES";
+    const rawInt = parseInt(document.getElementById("cfgLatcherIntervalVal")?.value, 10);
+    const checkIntervalVal = (!isNaN(rawInt) && rawInt >= 1) ? rawInt : 5;
+    const rawTrig = parseFloat(document.getElementById("cfgLatcherTriggerDist")?.value);
+    const triggerDistanceStrikes = (!isNaN(rawTrig) && rawTrig >= 0.5) ? rawTrig : 2;
+    const comparator = document.getElementById("cfgLatcherComparator")?.value || "MORE_THAN";
+    const rawOff = parseInt(document.getElementById("cfgLatcherTargetOffset")?.value, 10);
+    const targetOffsetStrikes = (!isNaN(rawOff) && rawOff >= 0) ? rawOff : 0;
+    const targetOffsetMode = document.getElementById("cfgLatcherTargetOffsetMode")?.value || "BEHIND_ATM";
+    const emergencyBypassEnabled = document.getElementById("cfgLatcherEmergencyBypass") ? !!document.getElementById("cfgLatcherEmergencyBypass").checked : true;
+    const rawEmerg = parseFloat(document.getElementById("cfgLatcherEmergencyDist")?.value);
+    const emergencyDistanceStrikes = (!isNaN(rawEmerg) && rawEmerg >= 1) ? rawEmerg : 4;
+    const rawMax = parseInt(document.getElementById("cfgLatcherMaxShifts")?.value, 10);
+    const maxShifts = (!isNaN(rawMax) && rawMax >= 0) ? rawMax : 5;
+    const rawCd = parseInt(document.getElementById("cfgLatcherCooldownSec")?.value, 10);
+    const cooldownSec = (!isNaN(rawCd) && rawCd >= 0) ? rawCd : 15;
+    const rawConf = parseInt(document.getElementById("cfgLatcherConfirmSec")?.value, 10);
+    const confirmationSec = (!isNaN(rawConf) && rawConf >= 0) ? rawConf : 0;
+    const pauseOnReentry = document.getElementById("cfgLatcherPauseReentry") ? !!document.getElementById("cfgLatcherPauseReentry").checked : true;
+    const realignHedgesOnShift = document.getElementById("cfgLatcherRealignHedges") ? !!document.getElementById("cfgLatcherRealignHedges").checked : true;
+
+    return {
+        enabled,
+        roll_style: rollStyle,
+        check_mode: checkMode,
+        check_interval_val: checkIntervalVal,
+        trigger_distance_strikes: triggerDistanceStrikes,
+        distance_comparator: comparator,
+        target_offset_strikes: targetOffsetStrikes,
+        target_offset_mode: targetOffsetMode,
+        emergency_bypass_enabled: emergencyBypassEnabled,
+        emergency_distance_strikes: emergencyDistanceStrikes,
+        max_shifts: maxShifts,
+        cooldown_sec: cooldownSec,
+        confirmation_sec: confirmationSec,
+        pause_on_reentry: pauseOnReentry,
+        realign_hedges_on_shift: realignHedgesOnShift
+    };
+}
+window.serializeStraddleLatcherSettings = serializeStraddleLatcherSettings;
+
+function syncStraddleLatcherFieldStates() {
+    const enabled = !!document.getElementById("cfgToggleLatcherSection")?.checked;
+    const chipEl = document.getElementById("cfgToggleStraddleLatcher");
+    if (chipEl) {
+        chipEl.checked = enabled;
+        chipEl.closest(".straddle-toggle-chip")?.classList.toggle("chip-checked", enabled);
+    }
+
+    const badge = document.getElementById("badge_latcher_section");
+    if (badge) {
+        badge.textContent = enabled ? "ACTIVE" : "DISABLED";
+        badge.className = `section-status-badge ${enabled ? "badge-enabled" : "badge-disabled"}`;
+    }
+
+    const cmode = document.getElementById("cfgLatcherCheckMode")?.value || "CLOCK_MINUTES";
+    const lblUnit = document.getElementById("lblLatcherIntervalUnit");
+    const inpInt = document.getElementById("cfgLatcherIntervalVal");
+    if (lblUnit && inpInt) {
+        if (cmode === "CONTINUOUS") {
+            lblUnit.textContent = "Interval (Auto):";
+            inpInt.disabled = true;
+            inpInt.style.opacity = "0.5";
+        } else if (cmode === "SECONDS") {
+            lblUnit.textContent = "Interval (Sec):";
+            inpInt.disabled = false;
+            inpInt.style.opacity = "1";
+        } else {
+            lblUnit.textContent = "Interval (Min):";
+            inpInt.disabled = false;
+            inpInt.style.opacity = "1";
+        }
+    }
+
+    const emergChk = document.getElementById("cfgLatcherEmergencyBypass");
+    const emergDistEl = document.getElementById("cfgLatcherEmergencyDist");
+    if (emergDistEl && emergChk) {
+        emergDistEl.disabled = !emergChk.checked;
+        emergDistEl.style.opacity = emergChk.checked ? "1" : "0.5";
+    }
+
+    // Update live rule summary & safe band example
+    const cfg = serializeStraddleLatcherSettings();
+    const previewEl = document.getElementById("latcherLiveRulePreview");
+    if (previewEl) {
+        const rollMap = {
+            BOTH: "Both CE & PE",
+            CE_ONLY: "CE Only",
+            PE_ONLY: "PE Only",
+            UNTESTED_ONLY: "Untested Leg",
+            TESTED_ONLY: "Tested Leg"
+        };
+        const freqTxt = cfg.check_mode === "CONTINUOUS"
+            ? "Continuous (~1s)"
+            : (cfg.check_mode === "SECONDS"
+                ? `Every ${cfg.check_interval_val}s`
+                : (cfg.check_mode === "CLOCK_MINUTES" ? `Every ${cfg.check_interval_val}m (Clock)` : `Every ${cfg.check_interval_val}m (Elapsed)`));
+        const cmpTxt = cfg.distance_comparator === "AT_LEAST" ? ">=" : ">";
+        const capTxt = cfg.max_shifts > 0 ? `Max ${cfg.max_shifts} shifts` : "Unlimited shifts";
+        const emTxt = cfg.emergency_bypass_enabled ? ` | ⚡ Bypass >=${cfg.emergency_distance_strikes}` : "";
+        previewEl.textContent = `Roll ${rollMap[cfg.roll_style] || "Both"} | ${freqTxt} | Trigger ${cmpTxt} ${cfg.trigger_distance_strikes} strikes | ${capTxt}${emTxt}`;
+    }
+
+    const exEl = document.getElementById("latcherSafeBandExample");
+    if (exEl) {
+        const active = window._straddleState?.activeStrategy || {};
+        const und = String(active.underlying || document.getElementById("cfgStraddleUnderlying")?.value || "CRUDEOIL").toUpperCase();
+        const step = _LATCHER_STRIKE_STEPS[und] || 50;
+        const spot = Number(window._straddleState?.underlying_spot || 0);
+        const sampleCenter = spot > 0 ? Math.round(spot / step) * step : (step === 50 ? 7200 : step * 50);
+        const safeSteps = cfg.distance_comparator === "AT_LEAST" ? Math.max(0, cfg.trigger_distance_strikes - 1) : cfg.trigger_distance_strikes;
+        const bandLo = sampleCenter - safeSteps * step;
+        const bandHi = sampleCenter + safeSteps * step;
+        const trigSteps = cfg.distance_comparator === "AT_LEAST" ? cfg.trigger_distance_strikes : (cfg.trigger_distance_strikes + 1);
+        const trigHi = sampleCenter + trigSteps * step;
+        const trigLo = sampleCenter - trigSteps * step;
+        const offTxt = cfg.target_offset_strikes === 0
+            ? "exact ATM"
+            : `${cfg.target_offset_strikes} strike(s) (${cfg.target_offset_mode.replace("_", " ").toLowerCase()})`;
+        exEl.innerHTML = `${und} (step ${step}): If straddle is at <strong>${sampleCenter}</strong>, safe band is <strong>${bandLo} – ${bandHi}</strong>. Shifts when ATM reaches <strong>${trigHi}</strong> or <strong>${trigLo}</strong> → moves to <strong>${offTxt}</strong>.`;
+    }
+}
+window.syncStraddleLatcherFieldStates = syncStraddleLatcherFieldStates;
+
+function loadStraddleLatcherToUI(strat) {
+    const s = strat || window._straddleState?.activeStrategy || {};
+    const cfg = s.straddle_latcher || {};
+    const secToggle = document.getElementById("cfgToggleLatcherSection");
+    if (secToggle) secToggle.checked = !!cfg.enabled;
+    const chipToggle = document.getElementById("cfgToggleStraddleLatcher");
+    if (chipToggle) {
+        chipToggle.checked = !!cfg.enabled;
+        chipToggle.closest(".straddle-toggle-chip")?.classList.toggle("chip-checked", !!cfg.enabled);
+    }
+
+    if (document.getElementById("cfgLatcherRollStyle")) document.getElementById("cfgLatcherRollStyle").value = cfg.roll_style || "BOTH";
+    if (document.getElementById("cfgLatcherCheckMode")) document.getElementById("cfgLatcherCheckMode").value = cfg.check_mode || "CLOCK_MINUTES";
+    if (document.getElementById("cfgLatcherIntervalVal")) document.getElementById("cfgLatcherIntervalVal").value = (cfg.check_interval_val !== undefined) ? cfg.check_interval_val : 5;
+    if (document.getElementById("cfgLatcherComparator")) document.getElementById("cfgLatcherComparator").value = cfg.distance_comparator || "MORE_THAN";
+    if (document.getElementById("cfgLatcherTriggerDist")) document.getElementById("cfgLatcherTriggerDist").value = (cfg.trigger_distance_strikes !== undefined) ? cfg.trigger_distance_strikes : 2;
+    if (document.getElementById("cfgLatcherTargetOffset")) document.getElementById("cfgLatcherTargetOffset").value = (cfg.target_offset_strikes !== undefined) ? cfg.target_offset_strikes : 0;
+    if (document.getElementById("cfgLatcherTargetOffsetMode")) document.getElementById("cfgLatcherTargetOffsetMode").value = cfg.target_offset_mode || "BEHIND_ATM";
+    if (document.getElementById("cfgLatcherEmergencyBypass")) document.getElementById("cfgLatcherEmergencyBypass").checked = (cfg.emergency_bypass_enabled !== false);
+    if (document.getElementById("cfgLatcherEmergencyDist")) document.getElementById("cfgLatcherEmergencyDist").value = (cfg.emergency_distance_strikes !== undefined) ? cfg.emergency_distance_strikes : 4;
+    if (document.getElementById("cfgLatcherMaxShifts")) document.getElementById("cfgLatcherMaxShifts").value = (cfg.max_shifts !== undefined) ? cfg.max_shifts : 5;
+    if (document.getElementById("cfgLatcherCooldownSec")) document.getElementById("cfgLatcherCooldownSec").value = (cfg.cooldown_sec !== undefined) ? cfg.cooldown_sec : 15;
+    if (document.getElementById("cfgLatcherConfirmSec")) document.getElementById("cfgLatcherConfirmSec").value = (cfg.confirmation_sec !== undefined) ? cfg.confirmation_sec : 0;
+    if (document.getElementById("cfgLatcherPauseReentry")) document.getElementById("cfgLatcherPauseReentry").checked = (cfg.pause_on_reentry !== false);
+    if (document.getElementById("cfgLatcherRealignHedges")) document.getElementById("cfgLatcherRealignHedges").checked = (cfg.realign_hedges_on_shift !== false);
+
+    syncStraddleLatcherFieldStates();
+    if (typeof updateTimingsHeaderBadge === "function") updateTimingsHeaderBadge();
+    renderLatcherShiftHistory(s.latcher_state);
+}
+window.loadStraddleLatcherToUI = loadStraddleLatcherToUI;
+
+function onToggleLatcherSection(isChecked) {
+    const secToggle = document.getElementById("cfgToggleLatcherSection");
+    if (secToggle) secToggle.checked = !!isChecked;
+    const chipToggle = document.getElementById("cfgToggleStraddleLatcher");
+    if (chipToggle) chipToggle.checked = !!isChecked;
+
+    const sec = document.getElementById("sec_builder_latcher");
+    if (isChecked && sec && (sec.classList.contains("collapsed") || sec.style.display === "none")) {
+        toggleAlgoBuilderSection("sec_builder_latcher", true);
+    }
+
+    syncStraddleLatcherFieldStates();
+    if (typeof updateTimingsHeaderBadge === "function") updateTimingsHeaderBadge();
+    if (window._straddleState?.activeStrategy) {
+        window._straddleState.activeStrategy.straddle_latcher = serializeStraddleLatcherSettings();
+    }
+    if (typeof markStraddleSettingsDirty === "function") markStraddleSettingsDirty();
+}
+window.onToggleLatcherSection = onToggleLatcherSection;
+
+function onLatcherFieldChange() {
+    syncStraddleLatcherFieldStates();
+    if (window._straddleState?.activeStrategy) {
+        window._straddleState.activeStrategy.straddle_latcher = serializeStraddleLatcherSettings();
+    }
+    if (typeof markStraddleSettingsDirty === "function") markStraddleSettingsDirty();
+}
+window.onLatcherFieldChange = onLatcherFieldChange;
+
+function setLatcherQuickInterval(mode, val) {
+    const modeEl = document.getElementById("cfgLatcherCheckMode");
+    const valEl = document.getElementById("cfgLatcherIntervalVal");
+    if (modeEl) modeEl.value = mode;
+    if (valEl) valEl.value = val;
+    const secToggle = document.getElementById("cfgToggleLatcherSection");
+    if (secToggle && !secToggle.checked) {
+        secToggle.checked = true;
+    }
+    onLatcherFieldChange();
+}
+window.setLatcherQuickInterval = setLatcherQuickInterval;
+
+function renderLatcherShiftHistory(lstate) {
+    const box = document.getElementById("latcherShiftHistoryBox");
+    if (!box) return;
+    const hist = lstate && Array.isArray(lstate.shift_history) ? lstate.shift_history : [];
+    if (!hist.length) {
+        box.style.display = "none";
+        box.innerHTML = "";
+        return;
+    }
+    box.style.display = "block";
+    const rows = hist.slice(-6).reverse().map(h =>
+        `<span style="display:inline-flex; align-items:center; gap:5px; padding:2px 8px; background:rgba(30,41,59,0.85); border:1px solid rgba(56,189,248,0.25); border-radius:4px; font-size:10.5px; font-family:var(--font-mono);">` +
+        `<strong style="color:#fbbf24;">#${h.shift_num}</strong> ` +
+        `<span style="color:#94a3b8;">${h.time || ""}</span> ` +
+        `<span style="color:#f8fafc;">${h.summary || ""}</span> ` +
+        `<span style="color:#38bdf8;">(${h.trigger || ""})</span>` +
+        `</span>`
+    ).join(" ");
+    box.innerHTML = `<div style="font-size:10.5px; font-weight:700; color:#94a3b8; margin-bottom:5px;">Today's Latcher Shifts (${lstate.shifts_done || hist.length}):</div><div style="display:flex; flex-wrap:wrap; gap:6px;">${rows}</div>`;
+}
+
+function updateStraddleLatcherBadge() {
+    const badgeEl = document.getElementById("straddleLatcherLiveBadge");
+    if (!badgeEl) return;
+    const strat = window._straddleState?.activeStrategy;
+    const cfg = strat?.straddle_latcher;
+    if (!strat || !cfg || !cfg.enabled) {
+        badgeEl.style.display = "none";
+        return;
+    }
+
+    badgeEl.style.display = "inline-flex";
+    const ls = strat.latcher_state || {};
+    const rangeEl = document.getElementById("latcherBadgeRange");
+    const distEl = document.getElementById("latcherBadgeDist");
+    const shiftsEl = document.getElementById("latcherBadgeShifts");
+    const timerEl = document.getElementById("latcherBadgeTimer");
+    const titleEl = document.getElementById("latcherBadgeTitle");
+
+    const maxS = Number(cfg.max_shifts || 0);
+    const doneS = Number(ls.shifts_done || 0);
+    if (shiftsEl) {
+        shiftsEl.textContent = maxS > 0 ? `Shifts: ${doneS}/${maxS}` : `Shifts: ${doneS}/∞`;
+        shiftsEl.style.color = (maxS > 0 && doneS >= maxS) ? "#f59e0b" : "#10b981";
+    }
+
+    if (rangeEl) {
+        if (ls.anchor_strike && ls.safe_band_low !== undefined && ls.safe_band_high !== undefined) {
+            rangeEl.textContent = `Straddle ${Math.round(ls.anchor_strike)} (Band ${Math.round(ls.safe_band_low)}–${Math.round(ls.safe_band_high)})`;
+        } else {
+            rangeEl.textContent = `${cfg.roll_style || "BOTH"} | Waiting`;
+        }
+    }
+
+    if (distEl) {
+        if (ls.live_atm && ls.distance_strikes !== undefined) {
+            distEl.textContent = `ATM ${Math.round(ls.live_atm)} (${Number(ls.distance_strikes).toFixed(1)} strk)`;
+            distEl.style.color = Number(ls.distance_strikes) > Number(cfg.trigger_distance_strikes || 2) ? "#f43f5e" : "#38bdf8";
+        } else {
+            distEl.textContent = "Dist: --";
+        }
+    }
+
+    if (titleEl && timerEl) {
+        const st = ls.status || "INACTIVE";
+        if (st === "PAUSED_REENTRY") {
+            titleEl.textContent = "⏸ Latcher:";
+            titleEl.style.color = "#f59e0b";
+            timerEl.textContent = "Paused (Re-Entry)";
+            timerEl.style.color = "#fbbf24";
+        } else if (st === "CAP_REACHED") {
+            titleEl.textContent = "🛑 Latcher:";
+            titleEl.style.color = "#f59e0b";
+            timerEl.textContent = "Cap Reached (SL/Tgt Only)";
+            timerEl.style.color = "#f59e0b";
+        } else if (st === "SHIFTING") {
+            titleEl.textContent = "⚡ Latcher:";
+            titleEl.style.color = "#38bdf8";
+            timerEl.textContent = "Shifting...";
+            timerEl.style.color = "#38bdf8";
+        } else if (ls.next_check_in_sec !== null && ls.next_check_in_sec !== undefined) {
+            titleEl.textContent = "🎯 Latcher:";
+            titleEl.style.color = "#f59e0b";
+            const rem = Math.max(0, Number(ls.next_check_in_sec));
+            const mm = String(Math.floor(rem / 60)).padStart(2, "0");
+            const ss = String(rem % 60).padStart(2, "0");
+            timerEl.textContent = (cfg.check_mode === "CONTINUOUS") ? "Live Tick" : `Next: ${mm}:${ss}`;
+            timerEl.style.color = "#cbd5e1";
+        } else {
+            titleEl.textContent = "🎯 Latcher:";
+            titleEl.style.color = "#f59e0b";
+            timerEl.textContent = ls.status_reason || "Ready";
+            timerEl.style.color = "#94a3b8";
+        }
+    }
+
+    renderLatcherShiftHistory(ls);
+}
+window.updateStraddleLatcherBadge = updateStraddleLatcherBadge;

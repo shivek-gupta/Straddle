@@ -1367,6 +1367,18 @@
                                     Target: <span id="reexecCountPeTgt"
                                         style="color:#10b981; font-weight:900;">0</span></span>
                             </div>
+                            <div class="straddle-latcher-live-badge" id="straddleLatcherLiveBadge"
+                                style="display:none; align-items:center; gap:8px; padding:3px 10px; background:rgba(15,23,42,0.85); border:1px solid rgba(245,158,11,0.4); border-radius:6px; font-size:11.5px; font-family:var(--font-mono);"
+                                title="Live Straddle Latcher Status, Safe Band & Shift Counter">
+                                <span id="latcherBadgeTitle" style="color:#f59e0b; font-weight:800;">🎯 Latcher:</span>
+                                <span id="latcherBadgeRange" style="color:#e2e8f0; font-weight:700;">--</span>
+                                <span style="color:#252836;">|</span>
+                                <span id="latcherBadgeDist" style="color:#38bdf8; font-weight:800;">Dist: --</span>
+                                <span style="color:#252836;">|</span>
+                                <span id="latcherBadgeShifts" style="color:#10b981; font-weight:800;">Shifts: 0/5</span>
+                                <span style="color:#252836;">|</span>
+                                <span id="latcherBadgeTimer" style="color:#cbd5e1; font-weight:700;">Next: --</span>
+                            </div>
                         </div>
                         <div class="straddle-mtm-strip-right">
                             <div>
@@ -1714,6 +1726,13 @@
                                         onchange="onStrategyToggleChanged('dynamic_hedging', this.checked)">
                                     <span class="chip-title">Dynamic Associated Hedges</span>
                                     <span class="chip-badge">🛡️ Margin Saver</span>
+                                </label>
+                                <label class="straddle-toggle-chip"
+                                    title="0DTE / Expiry Straddle Latcher: Periodically checks ATM distance and automatically re-centers CE/PE (or single leg) with shift cap, emergency bypass, and re-entry pause.">
+                                    <input type="checkbox" id="cfgToggleStraddleLatcher"
+                                        onchange="onToggleLatcherSection(this.checked)">
+                                    <span class="chip-title">Straddle Latcher</span>
+                                    <span class="chip-badge">🎯 Auto-Recenter</span>
                                 </label>
                             </div>
 
@@ -3521,6 +3540,222 @@
                                         <span style="font-size:10.5px; font-weight:700; color:#cbd5e1;">Use live ATM/OTM
                                             quotes for margin sync</span>
                                     </label>
+                                </div>
+
+                            </div>
+                        </div>
+
+                        <!-- SECTION 9: STRADDLE LATCHER (0DTE / Expiry Auto-Recenter) -->
+                        <div class="straddle-collapsible-header"
+                            onclick="toggleAlgoBuilderSection('sec_builder_latcher')">
+                            <div style="display:flex; align-items:center; gap:8px;">
+                                <span id="chevron_sec_builder_latcher" class="chevron-icon">▶</span>
+                                <span class="algo-section-title">STRADDLE LATCHER (0DTE / EXPIRY AUTO-RECENTER)</span>
+                            </div>
+                            <div style="display:flex; align-items:center; gap:10px;" onclick="event.stopPropagation()">
+                                <span id="badge_latcher_section"
+                                    class="section-status-badge badge-disabled">DISABLED</span>
+                                <label class="quantiply-switch"
+                                    title="Enable / Disable Straddle Latcher Auto-Recenter">
+                                    <input type="checkbox" id="cfgToggleLatcherSection"
+                                        onchange="onToggleLatcherSection(this.checked)">
+                                    <span class="quantiply-slider"></span>
+                                </label>
+                            </div>
+                        </div>
+
+                        <div id="sec_builder_latcher" class="straddle-collapsible-body collapsed" style="display:none;">
+                            <div
+                                style="background:#090a0e; border:1px solid rgba(245,158,11,0.28); border-radius:8px; padding:16px;">
+
+                                <!-- Header Banner -->
+                                <div
+                                    style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px; margin-bottom:14px; padding-bottom:10px; border-bottom:1px solid rgba(255,255,255,0.06);">
+                                    <div>
+                                        <div
+                                            style="font-size:13px; font-weight:800; color:#f59e0b; display:flex; align-items:center; gap:8px;">
+                                            <span>🎯 Straddle Latcher — 0DTE / Expiry Dynamic Recentering</span>
+                                            <span
+                                                style="font-size:10px; font-weight:700; background:rgba(245,158,11,0.14); color:#fbbf24; border:1px solid rgba(245,158,11,0.35); border-radius:3px; padding:1px 6px;">MCX
+                                                &amp; NSE Ready</span>
+                                        </div>
+                                        <div style="font-size:11px; color:#94a3b8; margin-top:2px;">
+                                            Automatically checks how far live ATM is from your open straddle and rolls
+                                            Both CE &amp; PE (or only CE / only PE) when distance breaches your safe band.
+                                        </div>
+                                    </div>
+                                    <div id="latcherLiveRulePreview"
+                                        style="font-size:11px; font-weight:700; color:#38bdf8; background:rgba(56,189,248,0.1); border:1px solid rgba(56,189,248,0.3); border-radius:5px; padding:4px 10px;">
+                                        Roll BOTH legs | Check every 5m (Clock) | Shift when &gt; 2 strikes away
+                                    </div>
+                                </div>
+
+                                <div class="straddle-grid-3col" style="gap:14px;">
+
+                                    <!-- Card 1: Roll Style & Check Timing -->
+                                    <div
+                                        style="background:#06080d; border:1px solid rgba(255,255,255,0.08); border-radius:8px; padding:13px; display:flex; flex-direction:column; gap:10px;">
+                                        <div style="font-size:11.5px; font-weight:800; color:#fbbf24; letter-spacing:0.3px;">
+                                            1. ROLL STYLE &amp; CHECK FREQUENCY
+                                        </div>
+
+                                        <div class="straddle-form-group" style="margin-bottom:0;">
+                                            <label style="font-size:11px;">Which Leg(s) to Move (Roll Style):</label>
+                                            <select id="cfgLatcherRollStyle" class="straddle-select"
+                                                onchange="onLatcherFieldChange()">
+                                                <option value="BOTH" selected>Move Both CE &amp; PE (Full Straddle)</option>
+                                                <option value="CE_ONLY">Move Only CE</option>
+                                                <option value="PE_ONLY">Move Only PE</option>
+                                                <option value="UNTESTED_ONLY">Move Untested Leg Only (Winning Side)</option>
+                                                <option value="TESTED_ONLY">Move Tested Leg Only (ITM Side)</option>
+                                            </select>
+                                        </div>
+
+                                        <div style="display:grid; grid-template-columns:1.35fr 0.85fr; gap:8px;">
+                                            <div class="straddle-form-group" style="margin-bottom:0;">
+                                                <label style="font-size:11px;">Monitoring Mode:</label>
+                                                <select id="cfgLatcherCheckMode" class="straddle-select"
+                                                    onchange="onLatcherFieldChange()">
+                                                    <option value="CLOCK_MINUTES" selected>Clock-Aligned (Minutes)</option>
+                                                    <option value="SECONDS">Fast Interval (Seconds)</option>
+                                                    <option value="CONTINUOUS">Continuous (Every Tick ~1s)</option>
+                                                    <option value="ELAPSED_MINUTES">Elapsed Timer (Minutes)</option>
+                                                </select>
+                                            </div>
+                                            <div class="straddle-form-group" style="margin-bottom:0;">
+                                                <label id="lblLatcherIntervalUnit" style="font-size:11px;">Interval (Min):</label>
+                                                <input type="number" id="cfgLatcherIntervalVal" class="straddle-input"
+                                                    value="5" min="1" max="240" onchange="onLatcherFieldChange()">
+                                            </div>
+                                        </div>
+
+                                        <div>
+                                            <div style="font-size:10px; color:#64748b; font-weight:700; margin-bottom:4px;">
+                                                Quick Cadence Presets:
+                                            </div>
+                                            <div style="display:flex; gap:4px; flex-wrap:wrap;">
+                                                <button type="button" class="straddle-btn btn-outline" style="padding:2px 7px; font-size:10px;" onclick="setLatcherQuickInterval('CONTINUOUS', 1)">Live</button>
+                                                <button type="button" class="straddle-btn btn-outline" style="padding:2px 7px; font-size:10px;" onclick="setLatcherQuickInterval('SECONDS', 5)">5s</button>
+                                                <button type="button" class="straddle-btn btn-outline" style="padding:2px 7px; font-size:10px;" onclick="setLatcherQuickInterval('SECONDS', 15)">15s</button>
+                                                <button type="button" class="straddle-btn btn-outline" style="padding:2px 7px; font-size:10px;" onclick="setLatcherQuickInterval('SECONDS', 30)">30s</button>
+                                                <button type="button" class="straddle-btn btn-outline" style="padding:2px 7px; font-size:10px;" onclick="setLatcherQuickInterval('CLOCK_MINUTES', 1)">1m</button>
+                                                <button type="button" class="straddle-btn btn-outline" style="padding:2px 7px; font-size:10px;" onclick="setLatcherQuickInterval('CLOCK_MINUTES', 5)">5m</button>
+                                                <button type="button" class="straddle-btn btn-outline" style="padding:2px 7px; font-size:10px;" onclick="setLatcherQuickInterval('CLOCK_MINUTES', 10)">10m</button>
+                                                <button type="button" class="straddle-btn btn-outline" style="padding:2px 7px; font-size:10px;" onclick="setLatcherQuickInterval('CLOCK_MINUTES', 15)">15m</button>
+                                                <button type="button" class="straddle-btn btn-outline" style="padding:2px 7px; font-size:10px;" onclick="setLatcherQuickInterval('CLOCK_MINUTES', 20)">20m</button>
+                                                <button type="button" class="straddle-btn btn-outline" style="padding:2px 7px; font-size:10px;" onclick="setLatcherQuickInterval('CLOCK_MINUTES', 30)">30m</button>
+                                            </div>
+                                        </div>
+                                    </div>
+
+                                    <!-- Card 2: Distance Trigger & Target Offset -->
+                                    <div
+                                        style="background:#06080d; border:1px solid rgba(56,189,248,0.22); border-radius:8px; padding:13px; display:flex; flex-direction:column; gap:10px;">
+                                        <div style="font-size:11.5px; font-weight:800; color:#38bdf8; letter-spacing:0.3px;">
+                                            2. DISTANCE BAND &amp; TARGET OFFSET
+                                        </div>
+
+                                        <div style="display:grid; grid-template-columns:1.25fr 0.75fr; gap:8px;">
+                                            <div class="straddle-form-group" style="margin-bottom:0;">
+                                                <label style="font-size:11px;">Shift Trigger Rule:</label>
+                                                <select id="cfgLatcherComparator" class="straddle-select"
+                                                    onchange="onLatcherFieldChange()">
+                                                    <option value="MORE_THAN" selected>More than (&gt; N strikes)</option>
+                                                    <option value="AT_LEAST">At least (&gt;= N strikes)</option>
+                                                </select>
+                                            </div>
+                                            <div class="straddle-form-group" style="margin-bottom:0;">
+                                                <label style="font-size:11px;">Strikes Away:</label>
+                                                <input type="number" id="cfgLatcherTriggerDist" class="straddle-input"
+                                                    value="2" min="1" max="30" step="0.5"
+                                                    onchange="onLatcherFieldChange()">
+                                            </div>
+                                        </div>
+
+                                        <div style="display:grid; grid-template-columns:0.85fr 1.15fr; gap:8px;">
+                                            <div class="straddle-form-group" style="margin-bottom:0;">
+                                                <label style="font-size:11px;">Move Offset (Strikes):</label>
+                                                <input type="number" id="cfgLatcherTargetOffset" class="straddle-input"
+                                                    value="0" min="0" max="15" step="1"
+                                                    onchange="onLatcherFieldChange()">
+                                            </div>
+                                            <div class="straddle-form-group" style="margin-bottom:0;">
+                                                <label style="font-size:11px;">Offset Direction:</label>
+                                                <select id="cfgLatcherTargetOffsetMode" class="straddle-select"
+                                                    onchange="onLatcherFieldChange()">
+                                                    <option value="BEHIND_ATM" selected>Behind ATM (Lagging)</option>
+                                                    <option value="OTM_STRANGLE">OTM Strangle (CE+N / PE-N)</option>
+                                                    <option value="AHEAD_ATM">Ahead of ATM (Leading)</option>
+                                                </select>
+                                            </div>
+                                        </div>
+
+                                        <div id="latcherSafeBandExample"
+                                            style="font-size:10.5px; color:#94a3b8; background:rgba(15,23,42,0.8); border:1px solid rgba(255,255,255,0.06); border-radius:6px; padding:7px 9px; line-height:1.45;">
+                                            Example: If straddle is at <strong>7200</strong> (step 50), safe band is <strong>7100 – 7300</strong>. No shift until ATM hits <strong>7350</strong> or <strong>7050</strong>.
+                                        </div>
+                                    </div>
+
+                                    <!-- Card 3: Emergency Bypass, Shift Cap & Guardrails -->
+                                    <div
+                                        style="background:#06080d; border:1px solid rgba(16,185,129,0.22); border-radius:8px; padding:13px; display:flex; flex-direction:column; gap:9px;">
+                                        <div style="font-size:11.5px; font-weight:800; color:#10b981; letter-spacing:0.3px;">
+                                            3. EMERGENCY BYPASS, CAP &amp; SAFETY
+                                        </div>
+
+                                        <div style="display:grid; grid-template-columns:1.25fr 0.75fr; gap:8px; align-items:end;">
+                                            <label class="straddle-checkbox-label"
+                                                style="display:flex; align-items:center; gap:7px; cursor:pointer; padding-bottom:6px;">
+                                                <input type="checkbox" id="cfgLatcherEmergencyBypass" checked
+                                                    onchange="onLatcherFieldChange()">
+                                                <span style="font-size:11px; font-weight:700; color:#f8fafc;">⚡ Instant Emergency Bypass</span>
+                                            </label>
+                                            <div class="straddle-form-group" style="margin-bottom:0;">
+                                                <label style="font-size:10.5px;">At Strikes (&gt;=):</label>
+                                                <input type="number" id="cfgLatcherEmergencyDist" class="straddle-input"
+                                                    value="4" min="1" max="50" step="0.5"
+                                                    onchange="onLatcherFieldChange()">
+                                            </div>
+                                        </div>
+
+                                        <div style="display:grid; grid-template-columns:1fr 1fr 1fr; gap:8px;">
+                                            <div class="straddle-form-group" style="margin-bottom:0;" title="0 = Unlimited shifts; e.g. 5 = max 5 shifts, then only SL/Target apply">
+                                                <label style="font-size:10.5px;">Max Shifts (0=∞):</label>
+                                                <input type="number" id="cfgLatcherMaxShifts" class="straddle-input"
+                                                    value="5" min="0" max="500" onchange="onLatcherFieldChange()">
+                                            </div>
+                                            <div class="straddle-form-group" style="margin-bottom:0;" title="Minimum wait between two shifts">
+                                                <label style="font-size:10.5px;">Cooldown (sec):</label>
+                                                <input type="number" id="cfgLatcherCooldownSec" class="straddle-input"
+                                                    value="15" min="0" max="3600" onchange="onLatcherFieldChange()">
+                                            </div>
+                                            <div class="straddle-form-group" style="margin-bottom:0;" title="Hold outside band for X sec before rolling (0 = immediate)">
+                                                <label style="font-size:10.5px;">Wick Hold (sec):</label>
+                                                <input type="number" id="cfgLatcherConfirmSec" class="straddle-input"
+                                                    value="0" min="0" max="600" onchange="onLatcherFieldChange()">
+                                            </div>
+                                        </div>
+
+                                        <label class="straddle-checkbox-label"
+                                            style="display:flex; align-items:center; gap:7px; cursor:pointer;">
+                                            <input type="checkbox" id="cfgLatcherPauseReentry" checked
+                                                onchange="onLatcherFieldChange()">
+                                            <span style="font-size:11px; font-weight:700; color:#cbd5e1;">⏸ Pause Latcher until SL/Target Re-Entry completes</span>
+                                        </label>
+
+                                        <label class="straddle-checkbox-label"
+                                            style="display:flex; align-items:center; gap:7px; cursor:pointer;">
+                                            <input type="checkbox" id="cfgLatcherRealignHedges" checked
+                                                onchange="onLatcherFieldChange()">
+                                            <span style="font-size:11px; font-weight:700; color:#cbd5e1;">🛡️ Auto-realign Associated Hedges if threshold breached</span>
+                                        </label>
+                                    </div>
+
+                                </div>
+
+                                <!-- Shift History Log (shown when shifts occurred today) -->
+                                <div id="latcherShiftHistoryBox"
+                                    style="display:none; margin-top:12px; padding:10px 12px; background:#05070b; border:1px solid rgba(255,255,255,0.08); border-radius:6px;">
                                 </div>
 
                             </div>
