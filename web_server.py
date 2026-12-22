@@ -418,11 +418,15 @@ def _parse_audit_log_record(log: dict, active_strategy: str = "nifty", default_u
     if not strat_name or strat_name == "-":
         m_tag = re.search(r"^\[([a-zA-Z0-9_\- ]+)\]", msg)
         system_tags = {
-            "algotest parity", "hedge retained", "re-entry #1", "re-entry #2", "re-entry #3",
-            "re-entry #4", "re-entry #5", "re-entry", "margin auto-release", "auto-reconciled position",
-            "fail-safe sweep", "order blocked", "lpp auto-clamp", "hedge auto square-off", "hedge exit",
+            "algotest parity", "algotest parity guard", "candle finalized", "candle finalized guard",
+            "hedge retained", "hedge shift", "hedge shifted", "hedge shift warning", "hedge auto square-off",
+            "hedge exit", "hedge check", "orphan hedge cleanup",
+            "re-entry #1", "re-entry #2", "re-entry #3", "re-entry #4", "re-entry #5", "re-entry #6", "re-entry",
+            "margin auto-release", "margin guard", "auto-reconciled position", "auto freeze slicer",
+            "fail-safe sweep", "order blocked", "lpp auto-clamp", "auto-heal", "startup auto-heal",
+            "auto-heal lpp recovery", "outlier tick guard",
             "move sl to cost", "basket margin priority", "advance orders blocked", "pre-flight",
-            "paper benchmark", "paper"
+            "paper benchmark", "paper",
         }
         if m_tag and m_tag.group(1).lower() not in system_tags:
             strat_name = m_tag.group(1).strip()

@@ -1398,9 +1398,11 @@ class StraddleManager:
             self._save_shadow_benchmarks()
 
             bmk_slip_warn_pct = config.get_max_acceptable_slippage_pct(bmk_und)
+            bmk_tick = get_tick_size_for_symbol(symbol, bmk_ikey)
             is_high_slip = (
                 not paper_price_stale
                 and broker_price > 0.0
+                and abs(slippage_pts) > (2.0 * bmk_tick)
                 and (abs(slippage_pts) / broker_price * 100.0) > bmk_slip_warn_pct
             )
             is_slow_exec = (not is_passive_oco) and (ack_latency_ms > 250.0 or exchange_fill_ms > 500.0)
@@ -2046,11 +2048,15 @@ class StraddleManager:
         if not strategy_name:
             m_tag = re.search(r"^\[([a-zA-Z0-9_\- ]+)\]", message)
             system_tags = {
-                "algotest parity", "hedge retained", "re-entry #1", "re-entry #2", "re-entry #3",
-                "re-entry #4", "re-entry #5", "re-entry", "margin auto-release", "auto-reconciled position",
-                "fail-safe sweep", "order blocked", "lpp auto-clamp", "hedge auto square-off", "hedge exit",
+                "algotest parity", "algotest parity guard", "candle finalized", "candle finalized guard",
+                "hedge retained", "hedge shift", "hedge shifted", "hedge shift warning", "hedge auto square-off",
+                "hedge exit", "hedge check", "orphan hedge cleanup",
+                "re-entry #1", "re-entry #2", "re-entry #3", "re-entry #4", "re-entry #5", "re-entry #6", "re-entry",
+                "margin auto-release", "margin guard", "auto-reconciled position", "auto freeze slicer",
+                "fail-safe sweep", "order blocked", "lpp auto-clamp", "auto-heal", "startup auto-heal",
+                "auto-heal lpp recovery", "outlier tick guard",
                 "move sl to cost", "basket margin priority", "advance orders blocked", "pre-flight",
-                "paper benchmark", "paper", "auto-heal", "startup auto-heal", "margin guard"
+                "paper benchmark", "paper",
             }
             if m_tag and m_tag.group(1).lower() not in system_tags:
                 strategy_name = m_tag.group(1).strip()
@@ -11706,6 +11712,48 @@ class StraddleManager:
             return round_to_tick(anchor_price if anchor_price > 0 else live_p, tick_sz)
         return ref_p
 
+    def _clamp_or_reject_candle_deviation(
+        self,
+        cand_price: float,
+        fill_price: float,
+        max_dev_pct: float,
+        tick_sz: float,
+        tag_label: str,
+        symbol: str,
+        strat: Optional[Dict[str, Any]] = None,
+        underlying: str = "",
+        is_hedge: bool = False,
+        prev_ref_price: float = 0.0,
+    ) -> float:
+        """
+        Guard against anomalous 1m candle closes across all 12 instruments:
+        - If deviation > 2.5 * max_dev_pct (extreme/corrupt candle print), reject to fill_price so SL/TGT symmetry is preserved.
+        - If deviation is between max_dev_pct and 2.5 * max_dev_pct, clamp to max_dev_pct.
+        - Suppresses duplicate warning logs if the resolved price matches prev_ref_price.
+        """
+        if max_dev_pct <= 0 or fill_price <= 0 or cand_price <= 0:
+            return cand_price
+        dev_pct = abs(cand_price - fill_price) / fill_price * 100.0
+        if dev_pct <= max_dev_pct:
+            return cand_price
+        extreme_thresh = max_dev_pct * 2.5
+        if dev_pct > extreme_thresh:
+            resolved = round_to_tick(fill_price, tick_sz)
+            action_txt = f"Rejecting extreme outlier (> {extreme_thresh:.1f}%) and retaining fill ₹{resolved:.2f}"
+        else:
+            resolved = round_to_tick(fill_price * (1.0 + max_dev_pct / 100.0 if cand_price > fill_price else 1.0 - max_dev_pct / 100.0), tick_sz)
+            action_txt = f"Clamping to safeguard threshold ₹{resolved:.2f}"
+        if prev_ref_price <= 0 or abs(resolved - prev_ref_price) >= max(tick_sz, 0.05):
+            self._log_event(
+                f"⚠️ [{tag_label}] Candle ref ₹{cand_price:.2f} deviates by {dev_pct:.1f}% (> max {max_dev_pct:.1f}%) from fill ₹{fill_price:.2f} for {symbol}. {action_txt}.",
+                level="WARNING",
+                strategy_name=strat.get("name") if strat else None,
+                strategy_id=strat.get("strategy_id") if strat else None,
+                underlying=underlying or symbol,
+                role="HEDGE" if is_hedge else "MAIN",
+            )
+        return resolved
+
     def _lock_benchmark_reference_price(self, strat: Dict[str, Any], pos: Dict[str, Any], broker: BaseBrokerAdapter, current_ltp: float):
         """AlgoTest Backtest Parity: Lock in benchmark 1-minute candle close and update SL/Target."""
         bm_t = str(pos.get("benchmark_time") or "09:16:00").strip()
@@ -11727,21 +11775,17 @@ class StraddleManager:
         raw_max_dev = float(adv.get("max_benchmark_deviation_pct") or 0.0)
         max_dev = raw_max_dev if raw_max_dev > 0 else config.get_max_benchmark_deviation_pct(bm_und)
         tick_guard = get_tick_size_for_symbol(sym, pos.get("instrument_key", ""))
-        if max_dev > 0 and ent_p > 0 and ref_price > 0:
-            dev_pct = abs(ref_price - ent_p) / ent_p * 100.0
-            if dev_pct > max_dev:
-                self._log_event(
-                    f"⚠️ [AlgoTest Parity Guard] Candle close ₹{ref_price:.2f} deviates by {dev_pct:.1f}% (> max {max_dev:.1f}%) from fill ₹{ent_p:.2f} for {sym}. Clamping to safeguard threshold.",
-                    level="WARNING",
-                    strategy_name=strat.get("name") if strat else None,
-                    strategy_id=strat.get("strategy_id") if strat else None,
-                    underlying=bm_und,
-                    role="HEDGE" if pos.get("is_associated_hedge") else "MAIN",
-                )
-                if ref_price > ent_p:
-                    ref_price = round_to_tick(ent_p * (1.0 + max_dev / 100.0), tick_guard)
-                else:
-                    ref_price = round_to_tick(ent_p * (1.0 - max_dev / 100.0), tick_guard)
+        ref_price = self._clamp_or_reject_candle_deviation(
+            cand_price=ref_price,
+            fill_price=ent_p,
+            max_dev_pct=max_dev,
+            tick_sz=tick_guard,
+            tag_label="AlgoTest Parity Guard",
+            symbol=sym,
+            strat=strat,
+            underlying=bm_und,
+            is_hedge=bool(pos.get("is_associated_hedge")),
+        )
 
         # Hard directional sanity check via shared validator
         ref_price = self._validate_reference_price_direction(
@@ -11838,19 +11882,19 @@ class StraddleManager:
                     raw_max_dev_s = float(adv_s.get("max_benchmark_deviation_pct") or 0.0)
                     max_dev_s = raw_max_dev_s if raw_max_dev_s > 0 else config.get_max_benchmark_deviation_pct(und_s)
                     ent_p_s = float(pos.get("avg_ent_price") or 0.0)
-                    if max_dev_s > 0 and ent_p_s > 0:
-                        dev_s = abs(final_p - ent_p_s) / ent_p_s * 100.0
-                        if dev_s > max_dev_s:
-                            tick_g = get_tick_size_for_symbol(pos.get("symbol", ""), inst_k)
-                            self._log_event(
-                                f"⚠️ [Candle Finalized Guard] {hh_mm} 1m {c_field} ₹{final_p:.2f} deviates by {dev_s:.1f}% (> max {max_dev_s:.1f}%) from fill ₹{ent_p_s:.2f} for {pos.get('symbol')}. Clamping.",
-                                level="WARNING",
-                                strategy_name=strat.get("name"),
-                                strategy_id=strat.get("strategy_id"),
-                                underlying=und_s,
-                                role="HEDGE" if pos.get("is_associated_hedge") else "MAIN",
-                            )
-                            final_p = round_to_tick(ent_p_s * (1.0 + max_dev_s / 100.0 if final_p > ent_p_s else 1.0 - max_dev_s / 100.0), tick_g)
+                    tick_g = get_tick_size_for_symbol(pos.get("symbol", ""), inst_k)
+                    final_p = self._clamp_or_reject_candle_deviation(
+                        cand_price=final_p,
+                        fill_price=ent_p_s,
+                        max_dev_pct=max_dev_s,
+                        tick_sz=tick_g,
+                        tag_label="Candle Finalized Guard",
+                        symbol=pos.get("symbol", ""),
+                        strat=strat,
+                        underlying=und_s,
+                        is_hedge=bool(pos.get("is_associated_hedge")),
+                        prev_ref_price=float(pos.get("reference_price") or 0.0),
+                    )
                     with _ENGINE_LOCK:
                         if pos.get("status") != "OPEN":
                             pos["_candle_finalize_pending"] = False
@@ -14043,7 +14087,11 @@ class StraddleManager:
                 if mode == "LIVE_BROKER" and target_exit_order_id and not str(target_exit_order_id).startswith("PAPER_") and not str(target_exit_order_id).startswith("ORD_"):
                     if pos.get("_broker_exit_verified"):
                         self._log_event(
-                            f"[Re-Entry #{new_count}] Previous exit order {target_exit_order_id} ({pos.get('symbol')}) verified FILLED on broker. Re-entry proceeding."
+                            f"[Re-Entry #{new_count}] Previous exit order {target_exit_order_id} ({pos.get('symbol')}) verified FILLED on broker. Re-entry proceeding.",
+                            strategy_name=strat.get("name"),
+                            strategy_id=strat.get("strategy_id"),
+                            underlying=pos.get("underlying") or strat.get("underlying"),
+                            role="MAIN",
                         )
                     else:
                         fill_res = broker.wait_for_order_fill(target_exit_order_id, timeout_sec=12.0, poll_interval_sec=0.05)
@@ -14051,13 +14099,21 @@ class StraddleManager:
                             err_st = fill_res.get("error") or fill_res.get("status") or "Timeout waiting for fill"
                             self._log_event(
                                 f"[Re-Entry #{new_count} ABORTED] Exit order {target_exit_order_id} is NOT confirmed filled ({err_st}). Re-entry cancelled to prevent double exposure.",
-                                level="ERROR"
+                                level="ERROR",
+                                strategy_name=strat.get("name"),
+                                strategy_id=strat.get("strategy_id"),
+                                underlying=pos.get("underlying") or strat.get("underlying"),
+                                role="MAIN",
                             )
                             self._auto_square_off_associated_hedge(strat, pos, broker, reason=f"Re-entry aborted (Exit order {target_exit_order_id} unconfirmed)")
                             return
                         pos["_broker_exit_verified"] = True
                         self._log_event(
-                            f"[Re-Entry #{new_count}] Exit order {target_exit_order_id} verified FILLED @ ₹{fill_res.get('price', 0):.2f}."
+                            f"[Re-Entry #{new_count}] Exit order {target_exit_order_id} verified FILLED @ ₹{fill_res.get('price', 0):.2f}.",
+                            strategy_name=strat.get("name"),
+                            strategy_id=strat.get("strategy_id"),
+                            underlying=pos.get("underlying") or strat.get("underlying"),
+                            role="MAIN",
                         )
 
                 now_dt = now_ist()
@@ -14359,12 +14415,24 @@ class StraddleManager:
                                 )
 
                             # INVIOLABLE HEDGE DIRECTIVE: Buy new hedge FIRST before squaring off old hedge!
-                            self._log_event(f"[Hedge Shift] Buying new hedge {new_h_contract['trading_symbol']} FIRST before squaring off old hedge '{old_h_pos.get('symbol')}'...")
+                            self._log_event(
+                                f"[Hedge Shift] Buying new hedge {new_h_contract['trading_symbol']} FIRST before squaring off old hedge '{old_h_pos.get('symbol')}'...",
+                                strategy_name=strat.get("name"),
+                                strategy_id=strat.get("strategy_id"),
+                                underlying=und,
+                                role="HEDGE",
+                            )
                             new_h_pos = _buy_new_h()
 
                             if new_h_pos and new_h_pos.get("status") == "OPEN":
                                 # New hedge is safely secured. Now square off previous hedge
-                                self._log_event(f"[Hedge Shift] New hedge {new_h_pos.get('symbol')} active. Now squaring off earlier hedge '{old_h_pos.get('symbol')}'...")
+                                self._log_event(
+                                    f"[Hedge Shift] New hedge {new_h_pos.get('symbol')} active. Now squaring off earlier hedge '{old_h_pos.get('symbol')}'...",
+                                    strategy_name=strat.get("name"),
+                                    strategy_id=strat.get("strategy_id"),
+                                    underlying=und,
+                                    role="HEDGE",
+                                )
                                 _ = _exit_old_h()
                                 with _ENGINE_LOCK:
                                     strat.setdefault("positions", []).append(new_h_pos)
@@ -14373,13 +14441,21 @@ class StraddleManager:
                                 active_hedge = new_h_pos
                                 self._log_event(
                                     f"[Hedge Shifted] ⚡ New hedge {new_h_pos.get('symbol')} (OTM {reset_otm}) active and SPAN margin confirmed. Ready for short re-entry.",
-                                    level="SUCCESS"
+                                    level="SUCCESS",
+                                    strategy_name=strat.get("name"),
+                                    strategy_id=strat.get("strategy_id"),
+                                    underlying=und,
+                                    role="HEDGE",
                                 )
                             else:
                                 err_h = new_h_pos.get("error") if new_h_pos else "Order failed"
                                 self._log_event(
                                     f"[Hedge Shift Warning] Failed to place new hedge ({err_h}). Old hedge retained for safety. Proceeding with short re-entry.",
-                                    level="WARNING"
+                                    level="WARNING",
+                                    strategy_name=strat.get("name"),
+                                    strategy_id=strat.get("strategy_id"),
+                                    underlying=und,
+                                    role="HEDGE",
                                 )
                 elif hedge_enabled and not active_hedge:
                     # Inviolable Margin Guard: Short re-entry requires associated hedge to be secured FIRST
@@ -14977,6 +15053,19 @@ class StraddleManager:
         reason: str = "PARENT SHORT COMPLETED",
     ):
         """Squares off the associated hedge leg when parent short leg completes or exhausts all re-entries."""
+        # Check FIRST if any open hedge actually exists in this strategy; avoids false warnings on hedgeless strategies (e.g. CRUDEOILM)
+        _has_any_open_hedge = any(
+            p.get("status") in ("OPEN", "LIVE OPEN")
+            and (
+                p.get("is_associated_hedge")
+                or "hedge" in str(p.get("id", "")).lower()
+                or bool(p.get("parent_leg_id"))
+                or bool(p.get("hedge_parent_type"))
+            )
+            for p in (strat.get("positions") or [])
+        )
+        if not _has_any_open_hedge:
+            return
         if not self._state.get("algo_running") or self._state.get("status") in ("TERMINATED", "STOPPED"):
             self._log_event(
                 f"[Hedge Retained] Algo is stopped/terminated. Skipping auto hedge square-off for '{pos.get('symbol')}' — verify any open hedge manually.",
