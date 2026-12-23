@@ -3445,11 +3445,15 @@ function renderPnlEntitiesList() {
 
     const searchVal = (document.getElementById("pnlSearchEntities")?.value || "").toLowerCase().trim();
 
-    // Compute live portfolio total MTM
+    // Compute live portfolio total MTM independently of whichever strategy chart is currently viewed
     let portfolioMtm = 0.0;
     const strats = window._straddleState.allStrategies || [];
-    if (window._straddleState.pnlDataCache && typeof window._straddleState.pnlDataCache.total_pnl === "number") {
+    if (typeof window._straddleState.overallTotalPnl === "number") {
+        portfolioMtm = window._straddleState.overallTotalPnl;
+    } else if (window._straddleState.pnlDataCache && window._straddleState.pnlDataCache.selector_type === "overall" && typeof window._straddleState.pnlDataCache.total_pnl === "number") {
         portfolioMtm = window._straddleState.pnlDataCache.total_pnl;
+    } else if (window._straddleState.lastState && typeof window._straddleState.lastState.total_mtm === "number") {
+        portfolioMtm = window._straddleState.lastState.total_mtm;
     } else {
         portfolioMtm = strats.reduce((acc, s) => acc + (Number(s.mtm) || 0.0), 0.0);
     }
@@ -3551,6 +3555,11 @@ async function loadStraddlePnlChart() {
         const data = await resp.json();
         if (data && data.success && data.data) {
             window._straddleState.pnlDataCache = data.data;
+            if (typeof data.data.overall_total_pnl === "number") {
+                window._straddleState.overallTotalPnl = data.data.overall_total_pnl;
+            } else if (selector === "overall" && typeof data.data.total_pnl === "number") {
+                window._straddleState.overallTotalPnl = data.data.total_pnl;
+            }
             drawPnlCanvas(data.data, window._straddleState.pnlChartType || "line", null);
 
             const titleEl = document.getElementById("pnlChartTitle");
@@ -3702,15 +3711,16 @@ function drawPnlCanvas(pnlData, chartType, mousePos = null) {
 
     if (points.length === 0) {
         const curTot = pnlData.total_pnl || 0.0;
+        const endTm = (pnlData.points && pnlData.points.length) ? pnlData.points[pnlData.points.length - 1].timestamp : "15:30";
         points = [
             { timestamp: "09:15", pnl: 0.0, open: 0.0, high: 0.0, low: 0.0, close: 0.0 },
-            { timestamp: "15:30", pnl: curTot, open: curTot, high: curTot, low: 0.0, close: curTot }
+            { timestamp: endTm, pnl: curTot, open: curTot, high: curTot, low: Math.min(0.0, curTot), close: curTot }
         ];
     } else if (points.length === 1) {
         const p0 = points[0];
         points = [
             { ...p0 },
-            { ...p0, timestamp: "15:30" }
+            { ...p0, timestamp: p0.timestamp >= "15:30" ? "23:30" : "15:30" }
         ];
     }
 
@@ -3725,7 +3735,10 @@ function drawPnlCanvas(pnlData, chartType, mousePos = null) {
         return padLeft + ratio * chartW;
     };
 
-    const getX = (idx) => padLeft + (idx / Math.max(1, points.length - 1)) * chartW;
+    const getX = (idx) => {
+        const pt = points[idx];
+        return pt && pt.timestamp ? getXByTime(pt.timestamp) : (padLeft + (idx / Math.max(1, points.length - 1)) * chartW);
+    };
 
     // Determine Y-axis bounds with nice integer intervals for P&L
     let rawMax = Math.max(100, (pnlData.max_pnl || 0) * 1.15);
@@ -3820,6 +3833,7 @@ function drawPnlCanvas(pnlData, chartType, mousePos = null) {
 
         ctx.fillStyle = "#10b981";
         const badgeY = Math.max(padTop - 14, maxY - 17);
+        ctx.beginPath();
         if (ctx.roundRect) ctx.roundRect(padLeft, badgeY, 88, 16, 4);
         else ctx.rect(padLeft, badgeY, 88, 16);
         ctx.fill();
@@ -3843,6 +3857,7 @@ function drawPnlCanvas(pnlData, chartType, mousePos = null) {
 
         ctx.fillStyle = "#f43f5e";
         const badgeMinY = Math.min(H - padBottom - 2, minY + 2);
+        ctx.beginPath();
         if (ctx.roundRect) ctx.roundRect(padLeft, badgeMinY, 88, 16, 4);
         else ctx.rect(padLeft, badgeMinY, 88, 16);
         ctx.fill();
@@ -3854,26 +3869,15 @@ function drawPnlCanvas(pnlData, chartType, mousePos = null) {
 
     // 5. Draw Curve / Candlesticks
     if (chartType === "candle") {
-        // Aggregate 1-minute points into 5-minute OHLC candlesticks
-        const candleBuckets = [];
-        const bucketSize = 5;
-        for (let i = 0; i < points.length; i += bucketSize) {
-            const slice = points.slice(i, i + bucketSize);
-            if (slice.length > 0) {
-                const cOpen = slice[0].open || slice[0].pnl;
-                const cClose = slice[slice.length - 1].close || slice[slice.length - 1].pnl;
-                const cHigh = Math.max(...slice.map(s => s.high !== undefined ? s.high : s.pnl));
-                const cLow = Math.min(...slice.map(s => s.low !== undefined ? s.low : s.pnl));
-                candleBuckets.push({
-                    timestamp: slice[0].timestamp,
-                    open: cOpen,
-                    high: cHigh,
-                    low: cLow,
-                    close: cClose,
-                    pnl: cClose
-                });
-            }
-        }
+        // Points are already aggregated by backend timeframe when available; avoid double-bucketing
+        const candleBuckets = points.map(pt => ({
+            timestamp: pt.timestamp,
+            open: pt.open !== undefined ? pt.open : pt.pnl,
+            high: pt.high !== undefined ? pt.high : pt.pnl,
+            low: pt.low !== undefined ? pt.low : pt.pnl,
+            close: pt.close !== undefined ? pt.close : pt.pnl,
+            pnl: pt.pnl
+        }));
 
         const barW = Math.max(3.5, Math.min(18, (chartW / candleBuckets.length) * 0.72));
         candleBuckets.forEach((cd) => {
@@ -4022,31 +4026,40 @@ function drawPnlCanvas(pnlData, chartType, mousePos = null) {
         ctx.fillText(`⚡ ${uSym} Intraday Spot (₹ ${Number(curSpot).toLocaleString('en-IN', { minimumFractionDigits: 1 })})`, padLeft + 172, padTop - 13);
     }
 
-    // 6. X-axis Clean Timestamps (Round half-hour and hour ticks)
-    ctx.fillStyle = "#64748b";
+    // 6. X-axis Clean Timestamps (Round half-hour and hour ticks, always ensuring start & end labels fit)
+    ctx.fillStyle = "#94a3b8";
     ctx.font = "10px monospace";
     ctx.textAlign = "center";
 
-    const drawnXTimes = new Set();
+    const drawnXTimes = [];
     points.forEach((pt, idx) => {
         const tm = pt.timestamp || "";
-        const isStandardMark = tm.endsWith(":00") || tm.endsWith(":30") || tm === "09:15" || tm === "15:30" || idx === 0 || idx === points.length - 1;
-        if (isStandardMark) {
+        const isHourMark = tm.endsWith(":00") || tm.endsWith(":30") || tm === "09:15" || tm === "15:30" || idx === 0 || idx === points.length - 1;
+        if (isHourMark) {
             const x = getX(idx);
-            // Avoid overlapping text within 45px
-            const isTooClose = Array.from(drawnXTimes).some(dx => Math.abs(dx - x) < 45);
+            const isTooClose = drawnXTimes.some(dx => Math.abs(dx - x) < 46);
             if (!isTooClose) {
-                drawnXTimes.add(x);
-                // Draw tiny tick marker
-                ctx.strokeStyle = "rgba(255, 255, 255, 0.1)";
+                drawnXTimes.push(x);
+                ctx.strokeStyle = "rgba(255, 255, 255, 0.14)";
                 ctx.beginPath();
                 ctx.moveTo(x, padTop + chartH);
                 ctx.lineTo(x, padTop + chartH + 4);
                 ctx.stroke();
-                ctx.fillText(tm, x, H - 16);
+                ctx.fillText(tm, x, padTop + chartH + 18);
             }
         }
     });
+    // Fallback when timeframe points miss exact :00/:30 boundaries: draw ~6 evenly spaced timestamps
+    if (drawnXTimes.length < 3 && points.length >= 2) {
+        const stride = Math.max(1, Math.floor((points.length - 1) / 5));
+        for (let idx = 0; idx < points.length; idx += stride) {
+            const x = getX(idx);
+            if (!drawnXTimes.some(dx => Math.abs(dx - x) < 46)) {
+                drawnXTimes.push(x);
+                ctx.fillText(points[idx].timestamp || "", x, padTop + chartH + 18);
+            }
+        }
+    }
 
     // 7. Interactive Crosshair HUD Rendering
     if (mousePos && mousePos.active && points.length > 0) {
@@ -5244,6 +5257,7 @@ function stepLiveStrikePrice(idx, direction) {
     else if (symText.includes("BANKEX")) posUnd = "BANKEX";
     else if (symText.includes("MIDCPNIFTY")) posUnd = "MIDCPNIFTY";
     else if (symText.includes("FINNIFTY")) posUnd = "FINNIFTY";
+    else if (symText.includes("CRUDEOILM_NSE") || (symText.includes("CRUDEOILM") && symText.includes("NSE_COM"))) posUnd = "CRUDEOILM_NSE";
     else if (symText.includes("CRUDEOIL_NSE") || symText.includes("NSE_COM")) posUnd = "CRUDEOIL_NSE";
     else if (symText.includes("CRUDEOILM")) posUnd = "CRUDEOILM";
     else if (symText.includes("CRUDEOIL")) posUnd = "CRUDEOIL";
@@ -13731,7 +13745,9 @@ function openStraddleDirectOrderModal(symbol, instrumentKey, strike, optType, si
     let und = undFromState;
     const symUpper = (symbol || "").toUpperCase();
     const ikUpper = (instrumentKey || "").toUpperCase();
-    if (ikUpper.includes("NSE_COM") || symUpper.includes("CRUDEOIL_NSE")) {
+    if (ikUpper.includes("CRUDEOILM_NSE") || symUpper.includes("CRUDEOILM_NSE") || ((ikUpper.includes("NSE_COM") || symUpper.includes("NSE")) && symUpper.includes("CRUDEOILM"))) {
+        und = "CRUDEOILM_NSE";
+    } else if (ikUpper.includes("NSE_COM") || symUpper.includes("CRUDEOIL_NSE")) {
         und = "CRUDEOIL_NSE";
     } else {
         for (const c of allCommodityCandidates) {
@@ -20603,6 +20619,11 @@ function serializeStraddleLatcherSettings() {
     const confirmationSec = (!isNaN(rawConf) && rawConf >= 0) ? rawConf : 0;
     const pauseOnReentry = document.getElementById("cfgLatcherPauseReentry") ? !!document.getElementById("cfgLatcherPauseReentry").checked : true;
     const realignHedgesOnShift = document.getElementById("cfgLatcherRealignHedges") ? !!document.getElementById("cfgLatcherRealignHedges").checked : true;
+    const noShiftAfterTime = String(document.getElementById("cfgLatcherNoShiftAfter")?.value || "").trim();
+    const rawPauseMtm = parseFloat(document.getElementById("cfgLatcherPauseAboveMtm")?.value);
+    const pauseAboveMtm = (!isNaN(rawPauseMtm) && rawPauseMtm > 0) ? rawPauseMtm : 0;
+    const rawMinCredit = parseFloat(document.getElementById("cfgLatcherMinRollCredit")?.value);
+    const minRollCredit = (!isNaN(rawMinCredit) && rawMinCredit > 0) ? rawMinCredit : 0;
 
     return {
         enabled,
@@ -20619,7 +20640,10 @@ function serializeStraddleLatcherSettings() {
         cooldown_sec: cooldownSec,
         confirmation_sec: confirmationSec,
         pause_on_reentry: pauseOnReentry,
-        realign_hedges_on_shift: realignHedgesOnShift
+        realign_hedges_on_shift: realignHedgesOnShift,
+        no_shift_after_time: noShiftAfterTime,
+        pause_above_mtm: pauseAboveMtm,
+        min_roll_credit: minRollCredit
     };
 }
 window.serializeStraddleLatcherSettings = serializeStraddleLatcherSettings;
@@ -20689,7 +20713,7 @@ function syncStraddleLatcherFieldStates() {
     const exEl = document.getElementById("latcherSafeBandExample");
     if (exEl) {
         const active = window._straddleState?.activeStrategy || {};
-        const und = String(active.underlying || document.getElementById("cfgStraddleUnderlying")?.value || "CRUDEOIL").toUpperCase();
+        const und = String(active.underlying || document.getElementById("cfgStrategyUnderlying")?.value || "CRUDEOIL").toUpperCase();
         const step = _LATCHER_STRIKE_STEPS[und] || 50;
         const spot = Number(window._straddleState?.underlying_spot || 0);
         const sampleCenter = spot > 0 ? Math.round(spot / step) * step : (step === 50 ? 7200 : step * 50);
@@ -20732,6 +20756,9 @@ function loadStraddleLatcherToUI(strat) {
     if (document.getElementById("cfgLatcherConfirmSec")) document.getElementById("cfgLatcherConfirmSec").value = (cfg.confirmation_sec !== undefined) ? cfg.confirmation_sec : 0;
     if (document.getElementById("cfgLatcherPauseReentry")) document.getElementById("cfgLatcherPauseReentry").checked = (cfg.pause_on_reentry !== false);
     if (document.getElementById("cfgLatcherRealignHedges")) document.getElementById("cfgLatcherRealignHedges").checked = (cfg.realign_hedges_on_shift !== false);
+    if (document.getElementById("cfgLatcherNoShiftAfter")) document.getElementById("cfgLatcherNoShiftAfter").value = cfg.no_shift_after_time || "";
+    if (document.getElementById("cfgLatcherPauseAboveMtm")) document.getElementById("cfgLatcherPauseAboveMtm").value = (cfg.pause_above_mtm !== undefined) ? cfg.pause_above_mtm : 0;
+    if (document.getElementById("cfgLatcherMinRollCredit")) document.getElementById("cfgLatcherMinRollCredit").value = (cfg.min_roll_credit !== undefined) ? cfg.min_roll_credit : 0;
 
     syncStraddleLatcherFieldStates();
     if (typeof updateTimingsHeaderBadge === "function") updateTimingsHeaderBadge();
@@ -20856,6 +20883,16 @@ function updateStraddleLatcherBadge() {
             titleEl.style.color = "#f59e0b";
             timerEl.textContent = "Cap Reached (SL/Tgt Only)";
             timerEl.style.color = "#f59e0b";
+        } else if (st === "CUTOFF_REACHED") {
+            titleEl.textContent = "🕒 Latcher:";
+            titleEl.style.color = "#f59e0b";
+            timerEl.textContent = "Cutoff Reached (SL/Tgt Only)";
+            timerEl.style.color = "#f59e0b";
+        } else if (st === "PAUSED_PROFIT") {
+            titleEl.textContent = "💰 Latcher:";
+            titleEl.style.color = "#10b981";
+            timerEl.textContent = "Paused (Profit Target)";
+            timerEl.style.color = "#10b981";
         } else if (st === "SHIFTING") {
             titleEl.textContent = "⚡ Latcher:";
             titleEl.style.color = "#38bdf8";

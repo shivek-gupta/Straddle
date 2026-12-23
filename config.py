@@ -70,11 +70,11 @@ STRIKE_STEPS = {
 # Default lot sizes per underlying
 DEFAULT_LOT_SIZES = {
     "NIFTY": 65,
-    "BANKNIFTY": 15,
-    "FINNIFTY": 65,
+    "BANKNIFTY": 30,
+    "FINNIFTY": 60,
     "MIDCPNIFTY": 120,
-    "SENSEX": 10,
-    "BANKEX": 15,
+    "SENSEX": 20,
+    "BANKEX": 30,
     "CRUDEOIL": 100,
     "CRUDEOILM": 10,
     "CRUDEOIL_NSE": 1,

@@ -609,7 +609,8 @@ class KotakNeoBrokerAdapter(BaseBrokerAdapter):
                     logger.debug(f"Note fetching live quote for MKT order conversion: {e_q}")
             return 0.0
 
-        if segment == "nse_fo" and clean_ot == "MKT":
+        is_opt_contract = _is_option_contract_symbol(symbol, instrument_key)
+        if clean_ot == "MKT" and (segment == "nse_fo" or (is_opt_contract and segment in ("bse_fo", "mcx_fo"))):
             clean_ot = "L"
             p_flt = float(price or 0.0)
             if p_flt <= 0:
@@ -847,7 +848,7 @@ class KotakNeoBrokerAdapter(BaseBrokerAdapter):
                 low_lpp_m = re.search(r"LOW\s+LPP\s*:\s*(\d+(?:\.\d+)?)", err_msg, re.IGNORECASE)
                 if high_lpp_m and clean_tt == "B" and retry_depth < 2:
                     high_lpp = float(high_lpp_m.group(1))
-                    clamped_p = round_to_tick(max(0.05, high_lpp - tick_size), tick_size=tick_size)
+                    clamped_p = round_to_tick(max(tick_size, high_lpp - tick_size), tick_size=tick_size)
                     logger.warning(
                         f"[Kotak Neo] RMS LPP breach on BUY: OrderPrice {clean_price} exceeded HIGH LPP {high_lpp}. "
                         f"Auto-clamping price to safe exchange limit ₹{clamped_p:.2f} and retrying immediately..."
@@ -901,9 +902,11 @@ class KotakNeoBrokerAdapter(BaseBrokerAdapter):
                     logger.info(f"[Kotak Neo] Order rejected with '{err_msg}'. Auto-retrying as tight Marketable Limit...")
                     mkt_price = float(price or 0.0)
                     if mkt_price <= 0:
-                        mkt_price = 5.0
-                    buf = max(0.30, min(1.50, mkt_price * 0.03))
-                    limit_alt_price = round_to_tick(mkt_price + buf, tick_size=tick_size) if clean_tt == "B" else round_to_tick(max(0.05, mkt_price - buf), tick_size=tick_size)
+                        mkt_price = _fast_ltp_lookup()
+                    if mkt_price <= 0:
+                        mkt_price = 5.0 if clean_tt == "B" else tick_size
+                    buf = max(tick_size * 4, min(mkt_max_buffer_inr or 15.0, mkt_price * 0.035))
+                    limit_alt_price = round_to_tick(mkt_price + buf, tick_size=tick_size) if clean_tt == "B" else round_to_tick(max(tick_size, mkt_price - buf), tick_size=tick_size)
                     return self._place_single_order(
                         client=client,
                         canonical_symbol=canonical_symbol,
@@ -1230,6 +1233,8 @@ class KotakNeoBrokerAdapter(BaseBrokerAdapter):
         price: Optional[float] = None,
         trigger_price: Optional[float] = None,
         order_type: Optional[str] = None,
+        symbol: str = "",
+        instrument_key: str = "",
     ) -> Dict[str, Any]:
         if "," in str(order_id):
             oids = [o.strip() for o in str(order_id).split(",") if o.strip()]
@@ -1237,7 +1242,7 @@ class KotakNeoBrokerAdapter(BaseBrokerAdapter):
                 return {"success": True, "order_id": str(order_id), "child_results": []}
             # Concurrent parallel modification for all slices (e.g. 150 lots with 6+ slices)
             child_res = []
-            futs = [_ORDER_THREAD_POOL.submit(self.modify_order, o, None, price, trigger_price, order_type) for o in oids]
+            futs = [_ORDER_THREAD_POOL.submit(self.modify_order, o, None, price, trigger_price, order_type, symbol, instrument_key) for o in oids]
             for fut in futs:
                 try:
                     child_res.append(fut.result())
@@ -1276,22 +1281,37 @@ class KotakNeoBrokerAdapter(BaseBrokerAdapter):
             else:
                 clean_ot = "L"
 
-            clean_price = str(round_to_tick(price)) if (price is not None and clean_ot != "MKT") else "0"
-            clean_trig = str(round_to_tick(trigger_price)) if (trigger_price is not None and clean_ot in ("SL", "SL-M")) else "0"
+            inferred_sym = symbol
+            inferred_ikey = instrument_key
+            if (not inferred_sym and not inferred_ikey) or (not quantity or int(quantity) <= 0):
+                for ob_it in (getattr(self, "_order_book_cache", None) or []):
+                    if str(ob_it.get("order_id") or "").strip() == str(order_id).strip():
+                        inferred_sym = inferred_sym or str(ob_it.get("trading_symbol") or "")
+                        inferred_ikey = inferred_ikey or str(ob_it.get("instrument_token") or "")
+                        if (not quantity or int(quantity) <= 0) and int(ob_it.get("quantity") or 0) > 0:
+                            quantity = int(ob_it.get("quantity"))
+                        break
 
-            # If quantity not provided, fetch existing quantity from order history so Kotak RMS doesn't reject with Invalid Quantity
-            if not quantity or int(quantity) <= 0:
+            # If quantity or symbol still missing, fetch from order history so Kotak RMS doesn't reject with Invalid Quantity or Tick
+            if not quantity or int(quantity) <= 0 or (not inferred_sym and not inferred_ikey):
                 try:
                     hist = client.order_history(order_id=str(order_id))
                     items = hist.get("data") if isinstance(hist, dict) else hist
                     if isinstance(items, dict):
                         items = items.get("data")
                     if isinstance(items, list) and items:
-                        quantity = int(items[0].get("qty") or items[0].get("fldQty") or 65)
+                        if not quantity or int(quantity) <= 0:
+                            quantity = int(items[0].get("qty") or items[0].get("fldQty") or 0) or None
+                        inferred_sym = inferred_sym or str(items[0].get("trdSym") or items[0].get("sym") or "")
+                        inferred_ikey = inferred_ikey or str(items[0].get("tok") or "")
                 except Exception:
                     pass
 
-            clean_qty = str(int(quantity or 65))
+            eff_tick = get_tick_size_for_symbol(inferred_sym, inferred_ikey) if (inferred_sym or inferred_ikey) else 0.05
+            clean_price = str(round_to_tick(price, tick_size=eff_tick)) if (price is not None and clean_ot != "MKT") else "0"
+            clean_trig = str(round_to_tick(trigger_price, tick_size=eff_tick)) if (trigger_price is not None and clean_ot in ("SL", "SL-M")) else "0"
+            fallback_lot = get_lot_size_for_symbol(inferred_sym, inferred_ikey) if (inferred_sym or inferred_ikey) else 65
+            clean_qty = str(int(quantity or fallback_lot))
 
             self._positions_cache = None
             self._positions_cache_ts = 0.0
@@ -1804,9 +1824,11 @@ class KotakNeoBrokerAdapter(BaseBrokerAdapter):
                 pnl = _safe_float(item.get("urmtom") or item.get("urMtom") or item.get("pnl"))
                 rpnl = _safe_float(item.get("rpnl") or item.get("realizedPnl") or item.get("rPnl"))
                 ikey = str(item.get("tok", item.get("instrument_token", item.get("instrument_key", ""))) or "")
-                lot_size = _safe_int(item.get("lotSz") or item.get("brdLtQty") or 65)
+                ex_seg = str(item.get("exSeg") or "nse_fo").strip()
+                inferred_lot = get_lot_size_for_symbol(tsym, f"{ex_seg.upper()}|{ikey}")
+                lot_size = _safe_int(item.get("lotSz") or item.get("brdLtQty") or inferred_lot)
                 if lot_size <= 0:
-                    lot_size = 65
+                    lot_size = inferred_lot
 
                 avg_price = buy_avg if net_qty > 0 else (sell_avg if net_qty < 0 else (((buy_avg + sell_avg) / 2.0) if (buy_avg > 0 and sell_avg > 0) else (buy_avg or sell_avg)))
 
@@ -1837,27 +1859,41 @@ class KotakNeoBrokerAdapter(BaseBrokerAdapter):
                     "option_type": str(item.get("optTp") or "").upper(),
                     "expiry_date": str(item.get("expDt") or ""),
                     "product": item.get("prod", "NRML"),
-                    "exchange_segment": item.get("exSeg", "nse_fo"),
+                    "exchange_segment": ex_seg,
                     "client_id": item.get("actId") or "Kotak Neo Live"
                 })
 
             # Backfill live LTP and Unrealized PnL if broker positions payload lacks real-time ticks
-            open_tokens = [p["token"] for p in standardized if p["net_qty"] != 0 and p.get("token")]
+            open_tokens = [
+                f"{str(p.get('exchange_segment') or 'nse_fo').upper()}|{p['token']}"
+                for p in standardized if p["net_qty"] != 0 and p.get("token")
+            ]
             if open_tokens:
                 try:
                     quotes = self.get_live_quotes(open_tokens)
                     for p in standardized:
                         tok = p.get("token")
+                        seg_u = str(p.get("exchange_segment") or "nse_fo").upper()
                         tsym_key = p.get("trading_symbol")
-                        q = quotes.get(tok) or quotes.get(f"NSE_FO|{tok}") or quotes.get(tsym_key)
+                        q = (
+                            quotes.get(f"{seg_u}|{tok}")
+                            or quotes.get(tok)
+                            or quotes.get(f"MCX_FO|{tok}")
+                            or quotes.get(f"NSE_FO|{tok}")
+                            or quotes.get(f"BSE_FO|{tok}")
+                            or quotes.get(f"NSE_COM|{tok}")
+                            or quotes.get(tsym_key)
+                        )
                         if q and _safe_float(q.get("ltp")) > 0:
                             live_p = _safe_float(q["ltp"])
                             p["ltp"] = round(live_p, 2)
                             p["last_price"] = round(live_p, 2)
+                            und_k = config.canonical_symbol_underlying(tsym_key or p.get("symbol", ""), seg_u)
+                            pnl_mult = float(getattr(config, "PNL_MULTIPLIERS", {}).get(und_k, 1.0))
                             if p["net_qty"] > 0 and p["avg_price"] > 0:
-                                p["pnl"] = round((live_p - p["avg_price"]) * p["net_qty"], 2)
+                                p["pnl"] = round((live_p - p["avg_price"]) * p["net_qty"] * pnl_mult, 2)
                             elif p["net_qty"] < 0 and p["avg_price"] > 0:
-                                p["pnl"] = round((p["avg_price"] - live_p) * abs(p["net_qty"]), 2)
+                                p["pnl"] = round((p["avg_price"] - live_p) * abs(p["net_qty"]) * pnl_mult, 2)
                 except Exception as q_err:
                     logger.debug(f"[Kotak Neo] Backfill live quotes note: {q_err}")
 
@@ -1927,6 +1963,7 @@ class KotakNeoBrokerAdapter(BaseBrokerAdapter):
         try:
             import straddle_engine
             now_ts = time.time()
+            remaining_tokens = list(instrument_tokens)
 
             # If Kotak recently returned 429 Too Many Requests, serve from cache to prevent API flooding
             if (now_ts - getattr(self, "_last_429_ts", 0.0)) < 2.0:
@@ -1939,7 +1976,6 @@ class KotakNeoBrokerAdapter(BaseBrokerAdapter):
 
             quotes_data = {}
             # 0. Ultra-Fast Upstox Primary Data Feed (frees Kotak Neo 100% for order execution)
-            remaining_tokens = list(instrument_tokens)
             try:
                 from upstox_feed import get_upstox_quotes
                 upx_res = get_upstox_quotes(remaining_tokens, ttl_sec=0.15)

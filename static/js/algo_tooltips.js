@@ -583,6 +583,103 @@
             title: "Premium Range Maximum (₹)",
             desc: "Upper bound of acceptable option premium when 'Premium Range' matching is selected.",
             example: "Min = ₹80, Max = ₹120 skips any strike trading above ₹120."
+        },
+
+        // ==================== SECTION 9: STRADDLE LATCHER (0DTE / EXPIRY AUTO-RECENTER) ====================
+        "cfgToggleStraddleLatcher": {
+            title: "Straddle Latcher (0DTE Auto-Recenter)",
+            desc: "Master toggle for dynamic Straddle Latcher. Periodically checks how far live ATM has drifted from your open straddle and automatically rolls legs back to the live ATM zone when your safe band is breached.",
+            example: "On CRUDEOILM at 7800 (step 50), if market drops to 7650 (3 strikes away > 2), Latcher exits 7800 CE/PE and opens 7650 CE/PE at the next scheduled check."
+        },
+        "cfgToggleLatcherSection": {
+            title: "Enable Straddle Latcher Auto-Recenter",
+            desc: "Activates or pauses the Straddle Latcher engine for this strategy. When disabled, open legs remain at their original strikes until manual exit, SL, or Target.",
+            example: "Enable on expiry-day NIFTY or NATGASMINI/CRUDEOILM straddles to keep theta decay centered near ATM without manual intervention."
+        },
+        "cfgLatcherRollStyle": {
+            title: "Which Leg(s) to Move (Roll Style)",
+            desc: "Controls which legs Latcher rolls when distance breaches the safe band: Both CE & PE (full straddle recenter), CE Only, PE Only, Untested Leg Only (rolls the winning/OTM leg closer to ATM), or Tested Leg Only (rolls the ITM/pressured leg).",
+            example: "Straddle at 7800 and market rallies to 7950: 'Both CE & PE' shifts both to 7950; 'Untested Only' rolls 7800 PE up to 7950 while keeping 7800 CE."
+        },
+        "cfgLatcherCheckMode": {
+            title: "Latcher Monitoring Mode",
+            desc: "Defines when distance checks trigger normal shifts: Clock-Aligned Minutes (e.g. 09:20, 09:25, 09:30), Fast Interval Seconds (every N seconds), Continuous (every ~1s tick), or Elapsed Minutes (N minutes since entry/last check).",
+            example: "Choose 'Clock-Aligned (Minutes)' with Interval 15 on CRUDEOILM to check cleanly at 14:15, 14:30, 14:45—ignoring mid-candle noise until Emergency Bypass triggers."
+        },
+        "cfgLatcherIntervalVal": {
+            title: "Check Interval (Minutes / Seconds)",
+            desc: "Number of minutes (for Clock-Aligned / Elapsed) or seconds (for Fast Interval) between distance evaluations. Ignored when Monitoring Mode is Continuous.",
+            example: "Mode = Clock-Aligned + Interval = 5 checks at :00, :05, :10, :15...; Mode = Fast Interval + Interval = 15 checks every 15 seconds."
+        },
+        "cfgLatcherComparator": {
+            title: "Shift Trigger Rule (Comparator)",
+            desc: "'More than (> N strikes)' keeps the straddle unchanged at distance = N and rolls only at N+1 strikes away. 'At least (>= N strikes)' rolls as soon as distance reaches N strikes.",
+            example: "With Strikes Away = 2 on CRUDEOILM (step 50) centered at 7800: 'More than > 2' allows 7700–7900 and shifts at 7650/7950; 'At least >= 2' shifts immediately at 7700/7900."
+        },
+        "cfgLatcherTriggerDist": {
+            title: "Safe Band Distance (Strikes Away)",
+            desc: "Maximum distance in strike steps between live ATM and your straddle anchor before Latcher triggers a recenter roll. Supports 0.5-strike steps for midpoint triggers.",
+            example: "NATGASMINI (step 5) straddle at 330 with Trigger = 2 (> 2 strikes): safe band is 320–340; rolling triggers when ATM reaches 315 or 345."
+        },
+        "cfgLatcherTargetOffset": {
+            title: "Move Offset (Strikes from ATM)",
+            desc: "How many strike steps away from live ATM to place the new rolled leg(s). Set 0 to roll directly onto exact live ATM.",
+            example: "Value = 0 rolls 7800 straddle directly to 7650 ATM; Value = 1 with 'OTM Strangle' rolls to 7700 CE + 7600 PE when ATM is 7650."
+        },
+        "cfgLatcherTargetOffsetMode": {
+            title: "Target Offset Direction",
+            desc: "Determines where Offset strikes are applied relative to live ATM: Behind ATM (conservative lag against trend), OTM Strangle (CE = ATM+N, PE = ATM-N), or Ahead of ATM (leads the trend).",
+            example: "Market rallies 7200 → 7350 with Offset = 1 (step 50): Behind ATM = 7300 CE/PE; OTM Strangle = 7400 CE + 7300 PE; Ahead of ATM = 7400 CE/PE."
+        },
+        "cfgLatcherEmergencyBypass": {
+            title: "Instant Emergency Bypass",
+            desc: "Overrides clock/minute timers and rolls immediately on any tick if spot surges beyond the Emergency Strikes threshold, protecting against sudden news/inventory spikes.",
+            example: "Even with a 15-min Clock check (next check at 14:30), if CRUDEOILM spikes 4 strikes at 14:21, Emergency Bypass rolls immediately without waiting 9 minutes."
+        },
+        "cfgLatcherEmergencyDist": {
+            title: "Emergency Bypass Threshold (Strikes >=)",
+            desc: "Distance in strikes at or above which Instant Emergency Bypass fires immediately without waiting for the scheduled timer or Wick Hold.",
+            example: "Set Normal Trigger = 2 and Emergency = 4: normal 3-strike drift waits for the 5-min clock, while a 4-strike flash move shifts instantaneously."
+        },
+        "cfgLatcherMaxShifts": {
+            title: "Max Shifts Per Day (0 = Unlimited)",
+            desc: "Hard cap on total Latcher rolls allowed today. Once reached, Latcher switches to 'Cap Reached' and only leg SL/Target/MTM protections remain active.",
+            example: "Set Max Shifts = 5 to prevent over-trading in a whipsaw market; after the 5th shift, positions hold until SL, Target, or End Time."
+        },
+        "cfgLatcherCooldownSec": {
+            title: "Cooldown After Shift (Seconds)",
+            desc: "Minimum mandatory pause (in seconds) after completing a roll before another Latcher shift can trigger, preventing rapid ping-pong whipsaws.",
+            example: "Set 15s (or 30s on volatile NATGASMINI/CRUDEOILM) so Kotak margin & quotes settle cleanly before evaluating the next move."
+        },
+        "cfgLatcherConfirmSec": {
+            title: "Wick Hold Confirmation (Seconds)",
+            desc: "Requires live ATM to stay outside the safe band continuously for N seconds before rolling (0 = immediate on check). Ignored by Emergency Bypass.",
+            example: "Set 10s so a brief 2-second spike above 2 strikes that snaps right back inside doesn't trigger an unnecessary roll and brokerage/slippage."
+        },
+        "cfgLatcherNoShiftAfter": {
+            title: "No-Latch After Time Cutoff (IST)",
+            desc: "Optional IST time (HH:MM:SS) after which Latcher stops opening new shifts for the day while keeping existing SL, Target, and End-Time square-off active.",
+            example: "Set 15:10:00 for NIFTY or 23:10:00 for MCX CRUDEOILM/NATGASMINI to avoid rolling into thin illiquid spreads near market close."
+        },
+        "cfgLatcherPauseAboveMtm": {
+            title: "Pause Latcher Above MTM (₹, 0 = Off)",
+            desc: "Optional strategy MTM profit threshold (in ₹) above which Latcher holds the current straddle steady to collect remaining theta decay without paying roll slippage.",
+            example: "Set ₹2,500 on CRUDEOILM: once strategy MTM reaches +₹2,500, Latcher pauses new rolls while SL/Target and Lock & Trail protect the profit."
+        },
+        "cfgLatcherMinRollCredit": {
+            title: "Min Combined Roll Credit (₹, 0 = Off)",
+            desc: "Skips rolling if the combined live premium (CE + PE) of the target strikes is below this minimum rupee value—protecting against rolling into near-zero expiry premiums.",
+            example: "Set ₹4.0 on NATGASMINI expiry evening so Latcher won't pay brokerage & slippage to roll into a 330 straddle worth only ₹2.50 combined."
+        },
+        "cfgLatcherPauseReentry": {
+            title: "Pause Latcher During Re-Entry",
+            desc: "Automatically pauses Latcher evaluations while any leg is in the middle of a Target/SL re-entry countdown or pending exit, preventing conflicting orders.",
+            example: "Enabled (recommended): if CE hits SL and is waiting for a 1-min candle close re-entry, Latcher waits until the CE re-entry completes before evaluating shifts."
+        },
+        "cfgLatcherRealignHedges": {
+            title: "Auto-Realign Hedges on Shift",
+            desc: "After shifting short legs to a new strike, automatically checks associated OTM Buy hedges and widens/realigns them if they crossed the short strike or exceeded Max Distance.",
+            example: "Enabled: if CE shifts from 7200 up to 7400 and your 8200 CE hedge is still valid, it stays; if CE shifted past the hedge or >22 strikes away, the hedge auto-realigns."
         }
     };
 
@@ -784,7 +881,21 @@
             ["cfgPremMaxDiffVal", "cfgPremMaxDiffVal"],
             ["cfgPremCloseToVal", "cfgPremCloseToVal"],
             ["cfgPremRangeMin", "cfgPremRangeMin"],
-            ["cfgPremRangeMax", "cfgPremRangeMax"]
+            ["cfgPremRangeMax", "cfgPremRangeMax"],
+            ["cfgLatcherRollStyle", "cfgLatcherRollStyle"],
+            ["cfgLatcherCheckMode", "cfgLatcherCheckMode"],
+            ["cfgLatcherIntervalVal", "cfgLatcherIntervalVal"],
+            ["cfgLatcherComparator", "cfgLatcherComparator"],
+            ["cfgLatcherTriggerDist", "cfgLatcherTriggerDist"],
+            ["cfgLatcherTargetOffset", "cfgLatcherTargetOffset"],
+            ["cfgLatcherTargetOffsetMode", "cfgLatcherTargetOffsetMode"],
+            ["cfgLatcherEmergencyDist", "cfgLatcherEmergencyDist"],
+            ["cfgLatcherMaxShifts", "cfgLatcherMaxShifts"],
+            ["cfgLatcherCooldownSec", "cfgLatcherCooldownSec"],
+            ["cfgLatcherConfirmSec", "cfgLatcherConfirmSec"],
+            ["cfgLatcherNoShiftAfter", "cfgLatcherNoShiftAfter"],
+            ["cfgLatcherPauseAboveMtm", "cfgLatcherPauseAboveMtm"],
+            ["cfgLatcherMinRollCredit", "cfgLatcherMinRollCredit"]
         ];
         idMappings.forEach(([id, key]) => attachByInputId(id, key));
 
@@ -859,9 +970,19 @@
             ["cfgToggleProfitCushion", "cfgToggleProfitCushion"],
             ["cfgToggleCushionReleaseLatch", "cfgToggleCushionReleaseLatch"],
             ["cfgTogglePreflightMarginSync", "cfgTogglePreflightMarginSync"],
-            ["cfgTogglePreflightLiveQuotes", "cfgTogglePreflightLiveQuotes"]
+            ["cfgTogglePreflightLiveQuotes", "cfgTogglePreflightLiveQuotes"],
+            ["cfgToggleStraddleLatcher", "cfgToggleStraddleLatcher"],
+            ["cfgToggleLatcherSection", "cfgToggleLatcherSection"],
+            ["cfgLatcherEmergencyBypass", "cfgLatcherEmergencyBypass"],
+            ["cfgLatcherPauseReentry", "cfgLatcherPauseReentry"],
+            ["cfgLatcherRealignHedges", "cfgLatcherRealignHedges"]
         ];
         toggleIds.forEach(([id, key]) => attachByToggleId(id, key));
+
+        // Ensure Section 9 header switch attaches tooltip to the section title span cleanly
+        const secLatcherSwitch = document.getElementById("cfgToggleLatcherSection");
+        const secLatcherHeader = secLatcherSwitch?.closest(".straddle-collapsible-header")?.querySelector(".algo-section-title");
+        if (secLatcherHeader) attachDotToLabel(secLatcherHeader, "cfgToggleLatcherSection");
 
         // 4. Premium Matching Radio Cards
         [

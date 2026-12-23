@@ -211,6 +211,14 @@
                             </div>
                             <span class="asset-exchange">NSE</span>
                         </div>
+                        <div class="asset-dropdown-item" data-und="CRUDEOILM_NSE"
+                            onclick="selectGlobalUnderlying('CRUDEOILM_NSE'); closeTopbarAssetMenu();">
+                            <div style="display:flex; align-items:center; gap:8px;">
+                                <span class="asset-dot" style="background:#38bdf8;"></span>
+                                <span class="asset-name">Crude Oil Mini (NSE)</span>
+                            </div>
+                            <span class="asset-exchange">NSE</span>
+                        </div>
                         <div class="asset-dropdown-item" data-und="CRUDEOILM"
                             onclick="selectGlobalUnderlying('CRUDEOILM'); closeTopbarAssetMenu();">
                             <div style="display:flex; align-items:center; gap:8px;">
@@ -680,6 +688,7 @@
                         <option value="SILVERM">Silver Mini (MCX)</option>
                         <option value="CRUDEOIL">Crude Oil (MCX)</option>
                         <option value="CRUDEOIL_NSE">Crude Oil (NSE)</option>
+                        <option value="CRUDEOILM_NSE">Crude Oil Mini (NSE)</option>
                         <option value="CRUDEOILM">Crude Oil Mini (MCX)</option>
                         <option value="NATURALGAS">Natural Gas (MCX)</option>
                         <option value="NATGASMINI">Natural Gas Mini (MCX)</option>
@@ -1476,6 +1485,7 @@
                                         <optgroup label="MCX Commodities">
                                             <option value="CRUDEOIL">CRUDE OIL</option>
                                             <option value="CRUDEOIL_NSE">CRUDE OIL (NSE)</option>
+                                            <option value="CRUDEOILM_NSE">CRUDE OIL MINI (NSE)</option>
                                             <option value="CRUDEOILM">CRUDE OIL MINI</option>
                                             <option value="NATURALGAS">NATURAL GAS</option>
                                             <option value="NATGASMINI">NATGAS MINI</option>
@@ -3733,6 +3743,24 @@
                                                 <label style="font-size:10.5px;">Wick Hold (sec):</label>
                                                 <input type="number" id="cfgLatcherConfirmSec" class="straddle-input"
                                                     value="0" min="0" max="600" onchange="onLatcherFieldChange()">
+                                            </div>
+                                        </div>
+
+                                        <div style="display:grid; grid-template-columns:1fr 1fr 1fr; gap:8px;">
+                                            <div class="straddle-form-group" style="margin-bottom:0;">
+                                                <label style="font-size:10.5px;">No-Latch After (IST):</label>
+                                                <input type="text" id="cfgLatcherNoShiftAfter" class="straddle-input"
+                                                    placeholder="e.g. 23:10:00" onchange="onLatcherFieldChange()">
+                                            </div>
+                                            <div class="straddle-form-group" style="margin-bottom:0;">
+                                                <label style="font-size:10.5px;">Pause Above MTM (₹):</label>
+                                                <input type="number" id="cfgLatcherPauseAboveMtm" class="straddle-input"
+                                                    value="0" min="0" step="500" onchange="onLatcherFieldChange()">
+                                            </div>
+                                            <div class="straddle-form-group" style="margin-bottom:0;">
+                                                <label style="font-size:10.5px;">Min Roll Credit (₹):</label>
+                                                <input type="number" id="cfgLatcherMinRollCredit" class="straddle-input"
+                                                    value="0" min="0" step="1" onchange="onLatcherFieldChange()">
                                             </div>
                                         </div>
 
@@ -6943,8 +6971,8 @@
 
     <!-- STRADDLE PLATFORM JAVASCRIPT BUNDLE -->
     <script src="/static/js/straddle_sound.js?v=20261203_robust_v2"></script>
-    <script src="/static/js/straddle_engine_ui.js?v=20261209_v1"></script>
-    <script src="/static/js/algo_tooltips.js?v=20261209_v1"></script>
+    <script src="/static/js/straddle_engine_ui.js?v=20261223_v1"></script>
+    <script src="/static/js/algo_tooltips.js?v=20261223_v1"></script>
 
     <!-- STANDALONE SYSTEM & KOTAK CONTROLLER -->
     <script>

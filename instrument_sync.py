@@ -35,7 +35,7 @@ MONTH_MAP = {
 }
 
 DEFAULT_LOTS = {
-    "NIFTY": 65, "BANKNIFTY": 30, "FINNIFTY": 65, "MIDCPNIFTY": 120, "SENSEX": 20, "BANKEX": 30,
+    "NIFTY": 65, "BANKNIFTY": 30, "FINNIFTY": 60, "MIDCPNIFTY": 120, "SENSEX": 20, "BANKEX": 30,
     "CRUDEOIL": 100, "CRUDEOILM": 10, "CRUDEOIL_NSE": 1, "CRUDEOILM_NSE": 1, "NATURALGAS": 1250, "NATGASMINI": 250,
     "GOLD": 1, "GOLDM": 100, "SILVER": 30, "SILVERM": 5, "COPPER": 2500
 }
@@ -218,7 +218,7 @@ def _sync_instruments_from_kotak_locked(force: bool = False, target_file: Option
                     import config as _cfg
                     q_mult = float(getattr(_cfg, "PNL_MULTIPLIERS", {}).get(canonical_name, 1.0))
                 except Exception:
-                    q_mult = 100.0 if seg == "NSE_COM" else 1.0
+                    q_mult = (10.0 if canonical_name == "CRUDEOILM_NSE" else 100.0) if seg == "NSE_COM" else 1.0
 
                 parsed_instruments.append({
                     "weekly": True,
