@@ -522,13 +522,101 @@ class KotakNeoBrokerAdapter(BaseBrokerAdapter):
         self._order_book_rl_until: float = 0.0
         self._hist_rl_until: float = 0.0
         self._last_429_ts: float = 0.0
+        self._ws_order_updates: Dict[str, Dict[str, Any]] = {}
+        self._ws_order_events: Dict[str, threading.Event] = {}
+        self._ws_order_feed_lock = threading.Lock()
+        self._ws_order_feed_started: bool = False
+        self._ws_order_feed_thread: Optional[threading.Thread] = None
         _init_kotak_symbol_maps()
 
     def _get_client(self):
         c = kotak_auth.get_authenticated_client(force=False)
         if c is None or not kotak_auth.is_client_trading_ready(c):
             c = kotak_auth.get_authenticated_client(force=True)
+        if c is not None and kotak_auth.is_client_trading_ready(c):
+            self._ensure_order_feed_started(c)
         return c
+
+    def _ensure_order_feed_started(self, client=None):
+        """Start a singleton background asyncio daemon listening to Kotak OrderFeedWebSocket for <5ms fill notifications."""
+        if getattr(self, "_ws_order_feed_started", False):
+            t = getattr(self, "_ws_order_feed_thread", None)
+            if t is not None and t.is_alive():
+                return
+        with self._ws_order_feed_lock:
+            t = getattr(self, "_ws_order_feed_thread", None)
+            if getattr(self, "_ws_order_feed_started", False) and t is not None and t.is_alive():
+                return
+            cli = client or kotak_auth.get_authenticated_client(force=False)
+            if cli is None or not kotak_auth.is_client_trading_ready(cli) or not hasattr(cli, "create_order_feed"):
+                return
+            self._ws_order_feed_started = True
+
+            def _order_feed_runner():
+                import asyncio
+                backoff = 1.0
+                while True:
+                    try:
+                        cur_cli = kotak_auth.get_authenticated_client(force=False)
+                        if cur_cli is None or not kotak_auth.is_client_trading_ready(cur_cli):
+                            time.sleep(2.0)
+                            continue
+
+                        async def _consume():
+                            async with cur_cli.create_order_feed(reconnect_delay=2.0, max_reconnect_attempts=50) as feed:
+                                async for msg in feed:
+                                    try:
+                                        msg_type = getattr(msg, "type", None) or (msg.get("type") if isinstance(msg, dict) else None)
+                                        if msg_type and str(msg_type).lower() not in ("order", "orderupdate"):
+                                            continue
+                                        data_obj = getattr(msg, "data", None) or (msg.get("data") if isinstance(msg, dict) else msg)
+                                        if data_obj is None:
+                                            continue
+                                        if isinstance(data_obj, dict):
+                                            oid = str(data_obj.get("nOrdNo") or data_obj.get("order_id") or "").strip()
+                                            ord_st = str(data_obj.get("ordSt") or data_obj.get("order_status") or "").strip()
+                                            avg_prc = float(data_obj.get("avgPrc") or data_obj.get("average_price") or data_obj.get("prc") or 0.0)
+                                            fld_qty = int(data_obj.get("fldQty") or data_obj.get("filled_quantity") or data_obj.get("qty") or 0)
+                                            rej_rsn = str(data_obj.get("rejRsn") or data_obj.get("rejection_reason") or "").strip()
+                                            fill_tm = str(data_obj.get("exchTm") or data_obj.get("ordDtTm") or "").strip()
+                                        else:
+                                            oid = str(getattr(data_obj, "order_id", None) or getattr(data_obj, "nOrdNo", None) or "").strip()
+                                            ord_st = str(getattr(data_obj, "order_status", None) or getattr(data_obj, "ordSt", None) or "").strip()
+                                            avg_prc = float(getattr(data_obj, "average_price", None) or getattr(data_obj, "avgPrc", None) or getattr(data_obj, "price", None) or 0.0)
+                                            fld_qty = int(getattr(data_obj, "filled_quantity", None) or getattr(data_obj, "fldQty", None) or getattr(data_obj, "quantity", None) or 0)
+                                            rej_rsn = str(getattr(data_obj, "rejRsn", None) or getattr(data_obj, "rejection_reason", None) or "").strip()
+                                            fill_tm = str(getattr(data_obj, "exchTm", None) or getattr(data_obj, "ordDtTm", None) or "").strip()
+                                        if not oid:
+                                            continue
+                                        with self._ws_order_feed_lock:
+                                            self._ws_order_updates[oid] = {
+                                                "status": ord_st,
+                                                "avg_price": avg_prc,
+                                                "filled_quantity": fld_qty,
+                                                "rej_reason": rej_rsn,
+                                                "exchange_filled_time": fill_tm or _now_ist_ms_str(),
+                                                "ts": time.time(),
+                                            }
+                                            if len(self._ws_order_updates) > 1000:
+                                                # Trim oldest entries
+                                                oldest = sorted(self._ws_order_updates.items(), key=lambda kv: kv[1].get("ts", 0))[:200]
+                                                for ok, _ in oldest:
+                                                    self._ws_order_updates.pop(ok, None)
+                                            ev = self._ws_order_events.get(oid)
+                                            if ev is not None:
+                                                ev.set()
+                                    except Exception:
+                                        continue
+
+                        asyncio.run(_consume())
+                        backoff = 1.0
+                    except Exception as e_of:
+                        logger.debug(f"[Kotak OrderFeed WS] reconnect loop notice: {e_of}")
+                        time.sleep(backoff)
+                        backoff = min(15.0, backoff * 1.5)
+
+            self._ws_order_feed_thread = threading.Thread(target=_order_feed_runner, name="kotak_order_feed_ws", daemon=True)
+            self._ws_order_feed_thread.start()
 
     def get_status(self) -> Dict[str, Any]:
         client = self._get_client()
@@ -1509,10 +1597,40 @@ class KotakNeoBrokerAdapter(BaseBrokerAdapter):
             }
 
         start_t = time.time()
-        # Fast-poll floor (35ms) with single-flight orderbook fallback to prevent 100025/429 storms
+        # Fast-poll floor (35ms) with OrderFeed WebSocket push wakeup + single-flight orderbook fallback
+        self._ensure_order_feed_started(client)
+        with self._ws_order_feed_lock:
+            ws_ev = self._ws_order_events.setdefault(oid_str, threading.Event())
         base_poll = max(0.035, float(poll_interval_sec or 0.05))
         poll_count = 0
         logger.debug(f"[Kotak Neo] Polling order {oid_str} until FILLED (timeout={timeout_sec}s, base_poll={base_poll}s)...")
+
+        def _check_ws_push() -> Optional[Dict[str, Any]]:
+            with self._ws_order_feed_lock:
+                wu = self._ws_order_updates.get(oid_str)
+            if not wu:
+                return None
+            st_u = str(wu.get("status") or "").lower()
+            if any(w in st_u for w in ("trad", "complete", "fill")) and "unfill" not in st_u:
+                return {
+                    "filled": True,
+                    "status": "COMPLETE",
+                    "order_id": oid_str,
+                    "price": float(wu.get("avg_price") or 0.0),
+                    "filled_quantity": int(wu.get("filled_quantity") or 0),
+                    "exchange_filled_time": wu.get("exchange_filled_time") or _now_ist_ms_str(),
+                    "via_ws": True,
+                }
+            if st_u in ("rejected", "cancelled"):
+                rej_m = wu.get("rej_reason") or f"Order {st_u}"
+                return {
+                    "filled": False,
+                    "status": st_u.upper(),
+                    "order_id": oid_str,
+                    "error": rej_m,
+                    "via_ws": True,
+                }
+            return None
 
         def _check_ob_for_oid(force_ob: bool, max_age: float = 0.20) -> Optional[Dict[str, Any]]:
             try:
@@ -1540,93 +1658,105 @@ class KotakNeoBrokerAdapter(BaseBrokerAdapter):
                 pass
             return None
 
-        while time.time() - start_t < timeout_sec:
-            poll_count += 1
-            # Use single-flight shared orderbook first (40ms max age) so parallel leg fills never hit 100025 rate limits
-            ob_fast = _check_ob_for_oid(force_ob=(poll_count > 1), max_age=0.04)
-            if ob_fast:
-                return ob_fast
-            rate_limited = time.time() < getattr(self, "_hist_rl_until", 0.0)
-            if not rate_limited and poll_count % 3 == 0:
-                try:
-                    hist = client.order_history(order_id=oid_str)
-                    if isinstance(hist, dict) and (
-                        hist.get("stCode") in (100025, 429)
-                        or "rate limit" in str(hist).lower()
-                        or "too many request" in str(hist).lower()
-                    ):
-                        rate_limited = True
-                        self._hist_rl_until = time.time() + 0.45
-                        items = []
-                    else:
-                        items = []
-                        if isinstance(hist, dict):
-                            d = hist.get("data")
-                            if isinstance(d, list):
-                                items = d
-                            elif isinstance(d, dict):
-                                items = d.get("data", []) if isinstance(d.get("data"), list) else [d]
-                        elif isinstance(hist, list):
-                            items = hist
+        try:
+            while time.time() - start_t < timeout_sec:
+                poll_count += 1
+                ws_hit = _check_ws_push()
+                if ws_hit:
+                    return ws_hit
+                # Use single-flight shared orderbook first (40ms max age) so parallel leg fills never hit 100025 rate limits
+                ob_fast = _check_ob_for_oid(force_ob=(poll_count > 1), max_age=0.04)
+                if ob_fast:
+                    return ob_fast
+                rate_limited = time.time() < getattr(self, "_hist_rl_until", 0.0)
+                if not rate_limited and poll_count % 3 == 0:
+                    try:
+                        hist = client.order_history(order_id=oid_str)
+                        if isinstance(hist, dict) and (
+                            hist.get("stCode") in (100025, 429)
+                            or "rate limit" in str(hist).lower()
+                            or "too many request" in str(hist).lower()
+                        ):
+                            rate_limited = True
+                            self._hist_rl_until = time.time() + 0.45
+                            items = []
+                        else:
+                            items = []
+                            if isinstance(hist, dict):
+                                d = hist.get("data")
+                                if isinstance(d, list):
+                                    items = d
+                                elif isinstance(d, dict):
+                                    items = d.get("data", []) if isinstance(d.get("data"), list) else [d]
+                            elif isinstance(hist, list):
+                                items = hist
 
-                    if items and isinstance(items, list):
-                        # Filter strictly by target order_id to prevent matching previous trades
-                        matched_items = [
-                            it for it in items
-                            if not (it.get("nOrdNo") or it.get("order_id") or it.get("ordNo"))
-                            or str(it.get("nOrdNo") or it.get("order_id") or it.get("ordNo") or "").strip() == oid_str
-                        ]
-                        traded_it = next((it for it in matched_items if any(w in str(it.get("ordSt", "")).lower() for w in ("trad", "complete", "fill")) and "unfill" not in str(it.get("ordSt", "")).lower()), None)
-                        if traded_it:
-                            avg_p = float(traded_it.get("avgPrc", traded_it.get("prc", 0.0)) or 0.0)
-                            f_qty = int(traded_it.get("fldQty", traded_it.get("qty", 0)) or 0)
-                            fill_ist = str(traded_it.get("exchTm") or traded_it.get("ordDtTm") or "").strip() or _now_ist_ms_str()
-                            logger.info(f"[Kotak Neo] Order {oid_str} confirmed FILLED: avg_price={avg_p}, qty={f_qty}")
-                            return {
-                                "filled": True,
-                                "status": "COMPLETE",
-                                "order_id": oid_str,
-                                "price": avg_p,
-                                "filled_quantity": f_qty,
-                                "exchange_filled_time": fill_ist,
-                                "data": traded_it,
-                            }
-                        # If any item is open or trigger pending, order is alive
-                        open_it = next((it for it in matched_items if any(w in str(it.get("ordSt", "")).upper() for w in ("TRIG", "TRIGGER", "OPEN", "PEND", "REQ", "SUBMIT", "MODIF"))), None)
-                        if not open_it:
-                            # Check rejected or cancelled only if no open or trigger status exists
-                            canc_it = next((it for it in matched_items if str(it.get("ordSt", "")).lower() in ("rejected", "cancelled")), None)
-                            if canc_it:
-                                st = str(canc_it.get("ordSt", "")).lower()
-                                rej_msg = canc_it.get("rejRsn") or canc_it.get("rejLongDesc") or canc_it.get("rejShortDesc") or f"Order {st}"
-                                logger.warning(f"[Kotak Neo] Order {oid_str} not filled: status='{st}', reason='{rej_msg}'")
-                                if "adapter has been logged off" in rej_msg.lower() or "adapter is logged off" in rej_msg.lower():
-                                    rej_msg = "Adapter has been Logged off (Market Closed: Exchange Gateway is offline outside trading hours / on weekends. Orders will execute when market opens)."
+                        if items and isinstance(items, list):
+                            # Filter strictly by target order_id to prevent matching previous trades
+                            matched_items = [
+                                it for it in items
+                                if not (it.get("nOrdNo") or it.get("order_id") or it.get("ordNo"))
+                                or str(it.get("nOrdNo") or it.get("order_id") or it.get("ordNo") or "").strip() == oid_str
+                            ]
+                            traded_it = next((it for it in matched_items if any(w in str(it.get("ordSt", "")).lower() for w in ("trad", "complete", "fill")) and "unfill" not in str(it.get("ordSt", "")).lower()), None)
+                            if traded_it:
+                                avg_p = float(traded_it.get("avgPrc", traded_it.get("prc", 0.0)) or 0.0)
+                                f_qty = int(traded_it.get("fldQty", traded_it.get("qty", 0)) or 0)
+                                fill_ist = str(traded_it.get("exchTm") or traded_it.get("ordDtTm") or "").strip() or _now_ist_ms_str()
+                                logger.info(f"[Kotak Neo] Order {oid_str} confirmed FILLED: avg_price={avg_p}, qty={f_qty}")
                                 return {
-                                    "filled": False,
-                                    "status": st.upper(),
+                                    "filled": True,
+                                    "status": "COMPLETE",
                                     "order_id": oid_str,
-                                    "error": rej_msg,
-                                    "data": canc_it,
+                                    "price": avg_p,
+                                    "filled_quantity": f_qty,
+                                    "exchange_filled_time": fill_ist,
+                                    "data": traded_it,
                                 }
-                except Exception as e:
-                    if "429" in str(e) or "rate limit" in str(e).lower():
-                        rate_limited = True
-                        self._hist_rl_until = time.time() + 0.45
-                    logger.debug(f"[Kotak Neo] Exception checking order {oid_str} history: {e}")
+                            # If any item is open or trigger pending, order is alive
+                            open_it = next((it for it in matched_items if any(w in str(it.get("ordSt", "")).upper() for w in ("TRIG", "TRIGGER", "OPEN", "PEND", "REQ", "SUBMIT", "MODIF"))), None)
+                            if not open_it:
+                                # Check rejected or cancelled only if no open or trigger status exists
+                                canc_it = next((it for it in matched_items if str(it.get("ordSt", "")).lower() in ("rejected", "cancelled")), None)
+                                if canc_it:
+                                    st = str(canc_it.get("ordSt", "")).lower()
+                                    rej_msg = canc_it.get("rejRsn") or canc_it.get("rejLongDesc") or canc_it.get("rejShortDesc") or f"Order {st}"
+                                    logger.warning(f"[Kotak Neo] Order {oid_str} not filled: status='{st}', reason='{rej_msg}'")
+                                    if "adapter has been logged off" in rej_msg.lower() or "adapter is logged off" in rej_msg.lower():
+                                        rej_msg = "Adapter has been Logged off (Market Closed: Exchange Gateway is offline outside trading hours / on weekends. Orders will execute when market opens)."
+                                    return {
+                                        "filled": False,
+                                        "status": st.upper(),
+                                        "order_id": oid_str,
+                                        "error": rej_msg,
+                                        "data": canc_it,
+                                    }
+                    except Exception as e:
+                        if "429" in str(e) or "rate limit" in str(e).lower():
+                            rate_limited = True
+                            self._hist_rl_until = time.time() + 0.45
+                        logger.debug(f"[Kotak Neo] Exception checking order {oid_str} history: {e}")
 
-            # Cross-check shared single-flight order book every 3rd poll or immediately if order_history was rate-limited
-            if rate_limited or (poll_count % 3 == 0):
-                ob_hit = _check_ob_for_oid(force_ob=True, max_age=0.20)
-                if ob_hit:
-                    return ob_hit
+                # Cross-check shared single-flight order book every 3rd poll or immediately if order_history was rate-limited
+                if rate_limited or (poll_count % 3 == 0):
+                    ob_hit = _check_ob_for_oid(force_ob=True, max_age=0.20)
+                    if ob_hit:
+                        return ob_hit
 
-            # Fast adaptive polling: 35-50ms -> 80ms -> 150ms -> 250ms
-            if rate_limited:
-                step_sleep = 0.35
-            else:
-                step_sleep = base_poll if poll_count <= 4 else (0.08 if poll_count <= 10 else (0.15 if poll_count <= 18 else 0.25))
-            time.sleep(max(base_poll, step_sleep))
+                # Fast adaptive polling with instant OrderFeed Event wakeup: 35-50ms -> 80ms -> 150ms -> 250ms
+                if rate_limited:
+                    step_sleep = 0.35
+                else:
+                    step_sleep = base_poll if poll_count <= 4 else (0.08 if poll_count <= 10 else (0.15 if poll_count <= 18 else 0.25))
+                ws_ev.wait(timeout=max(base_poll, step_sleep))
+                if ws_ev.is_set():
+                    ws_ev.clear()
+                    ws_hit_w = _check_ws_push()
+                    if ws_hit_w:
+                        return ws_hit_w
+        finally:
+            with self._ws_order_feed_lock:
+                self._ws_order_events.pop(oid_str, None)
 
         # Fallback check against active broker order report (force=True to avoid stale cache)
         try:
@@ -2017,10 +2147,21 @@ class KotakNeoBrokerAdapter(BaseBrokerAdapter):
                 "SILVERM": ("483080", "mcx_fo"),
                 "CRUDEOIL": ("573422", "mcx_fo"),
                 "CRUDEOILM": ("573423", "mcx_fo"),
+                "CRUDEOIL_NSE": ("573422", "mcx_fo"),
+                "CRUDEOILM_NSE": ("573423", "mcx_fo"),
                 "NATURALGAS": ("574319", "mcx_fo"),
                 "NATGASMINI": ("574320", "mcx_fo"),
                 "COPPER": ("578634", "mcx_fo"),
             }
+            # Override static tokens dynamically from latest synced UNDERLYING_KEYS / _KOTAK_TOKEN_INFO_MAP
+            dyn_und_map = getattr(straddle_engine, "UNDERLYING_KEYS", {}) or {}
+            for c_sym_k in list(comm_fut_map.keys()):
+                lookup_k = "CRUDEOIL" if c_sym_k == "CRUDEOIL_NSE" else ("CRUDEOILM" if c_sym_k == "CRUDEOILM_NSE" else c_sym_k)
+                dk = dyn_und_map.get(lookup_k)
+                if dk and "|" in str(dk):
+                    d_seg, d_tok = str(dk).split("|", 1)
+                    if d_tok.isdigit() and int(d_tok) > 100:
+                        comm_fut_map[c_sym_k] = (d_tok, d_seg.lower())
 
             for tok in remaining_tokens:
                 raw_tok = str(tok).strip()
@@ -2161,14 +2302,17 @@ class KotakNeoBrokerAdapter(BaseBrokerAdapter):
                                     quotes_data[f"NSE_FO|{tok}"] = entry
                                     quotes_data[f"BSE_FO|{tok}"] = entry
                                     quotes_data[f"MCX_FO|{tok}"] = entry
+                                    quotes_data[f"NSE_COM|{tok}"] = entry
                                     self._quotes_cache[tok] = entry
                                     self._quotes_cache[f"NSE_FO|{tok}"] = entry
                                     self._quotes_cache[f"BSE_FO|{tok}"] = entry
                                     self._quotes_cache[f"MCX_FO|{tok}"] = entry
+                                    self._quotes_cache[f"NSE_COM|{tok}"] = entry
                                     self._quotes_cache_ts[tok] = now_ts
                                     self._quotes_cache_ts[f"NSE_FO|{tok}"] = now_ts
                                     self._quotes_cache_ts[f"BSE_FO|{tok}"] = now_ts
                                     self._quotes_cache_ts[f"MCX_FO|{tok}"] = now_ts
+                                    self._quotes_cache_ts[f"NSE_COM|{tok}"] = now_ts
 
                                     if tok in reverse_index:
                                         idx_sym = reverse_index[tok]

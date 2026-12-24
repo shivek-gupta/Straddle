@@ -3455,7 +3455,7 @@ function renderPnlEntitiesList() {
     } else if (window._straddleState.lastState && typeof window._straddleState.lastState.total_mtm === "number") {
         portfolioMtm = window._straddleState.lastState.total_mtm;
     } else {
-        portfolioMtm = strats.reduce((acc, s) => acc + (Number(s.mtm) || 0.0), 0.0);
+        portfolioMtm = strats.reduce((acc, s) => acc + (s.total_pnl !== undefined ? Number(s.total_pnl) : (Number(s.mtm) || 0.0)), 0.0);
     }
 
     let items = [];
@@ -3471,13 +3471,16 @@ function renderPnlEntitiesList() {
     strats.forEach(s => {
         const isEnabled = s.enabled !== false;
         const status = s.status || (isEnabled ? "Trade Active" : "Stopped");
+        const stratTotal = (s.total_pnl !== undefined && s.total_pnl !== null) ? Number(s.total_pnl) : (Number(s.mtm) || 0.0);
         items.push({
             id: s.strategy_id,
             name: s.name || s.strategy_id,
             is_overall: false,
             status: status,
             enabled: isEnabled,
-            mtm: Number(s.mtm) || 0.0
+            mtm: stratTotal,
+            realised_pnl: s.realised_pnl,
+            open_mtm: s.open_mtm
         });
     });
 
@@ -13760,7 +13763,8 @@ function openStraddleDirectOrderModal(symbol, instrumentKey, strike, optType, si
 
     const COMMODITY_LOT_DEFAULTS = {
         "GOLD": 1, "GOLDM": 100, "SILVER": 30, "SILVERM": 5,
-        "CRUDEOIL": 100, "CRUDEOILM": 10, "CRUDEOIL_NSE": 1, "NATURALGAS": 1250, "NATGASMINI": 250,
+        "CRUDEOIL": 100, "CRUDEOILM": 10, "CRUDEOIL_NSE": 1, "CRUDEOILM_NSE": 1,
+        "NATURALGAS": 1250, "NATGASMINI": 250,
         "COPPER": 2500, "NIFTY": 65, "BANKNIFTY": 15, "FINNIFTY": 65,
         "MIDCPNIFTY": 120, "SENSEX": 10, "BANKEX": 15
     };
@@ -13794,7 +13798,7 @@ function openStraddleDirectOrderModal(symbol, instrumentKey, strike, optType, si
 
     const subEl = document.getElementById("directOrderSubtitle");
     const seg = ["SENSEX", "BANKEX"].includes(und) ? "BFO" : 
-                (und === "CRUDEOIL_NSE" ? "NSE_COM" :
+                (["CRUDEOIL_NSE", "CRUDEOILM_NSE"].includes(und) ? "NSE_COM" :
                 (["CRUDEOIL", "CRUDEOILM", "NATURALGAS", "NATGASMINI", "GOLD", "GOLDM", "SILVER", "SILVERM", "COPPER"].includes(und) ? "MCX" : "NFO"));
     if (subEl) subEl.textContent = `${seg} • ${und} Strike ${strike} ${optType}`;
 
@@ -20624,6 +20628,8 @@ function serializeStraddleLatcherSettings() {
     const pauseAboveMtm = (!isNaN(rawPauseMtm) && rawPauseMtm > 0) ? rawPauseMtm : 0;
     const rawMinCredit = parseFloat(document.getElementById("cfgLatcherMinRollCredit")?.value);
     const minRollCredit = (!isNaN(rawMinCredit) && rawMinCredit > 0) ? rawMinCredit : 0;
+    const rawMaxLoss = parseFloat(document.getElementById("cfgLatcherMaxLoss")?.value);
+    const maxRollLoss = (!isNaN(rawMaxLoss) && rawMaxLoss > 0) ? rawMaxLoss : 0;
 
     return {
         enabled,
@@ -20643,7 +20649,8 @@ function serializeStraddleLatcherSettings() {
         realign_hedges_on_shift: realignHedgesOnShift,
         no_shift_after_time: noShiftAfterTime,
         pause_above_mtm: pauseAboveMtm,
-        min_roll_credit: minRollCredit
+        min_roll_credit: minRollCredit,
+        max_roll_loss: maxRollLoss
     };
 }
 window.serializeStraddleLatcherSettings = serializeStraddleLatcherSettings;
@@ -20759,6 +20766,7 @@ function loadStraddleLatcherToUI(strat) {
     if (document.getElementById("cfgLatcherNoShiftAfter")) document.getElementById("cfgLatcherNoShiftAfter").value = cfg.no_shift_after_time || "";
     if (document.getElementById("cfgLatcherPauseAboveMtm")) document.getElementById("cfgLatcherPauseAboveMtm").value = (cfg.pause_above_mtm !== undefined) ? cfg.pause_above_mtm : 0;
     if (document.getElementById("cfgLatcherMinRollCredit")) document.getElementById("cfgLatcherMinRollCredit").value = (cfg.min_roll_credit !== undefined) ? cfg.min_roll_credit : 0;
+    if (document.getElementById("cfgLatcherMaxLoss")) document.getElementById("cfgLatcherMaxLoss").value = (cfg.max_roll_loss !== undefined) ? cfg.max_roll_loss : 0;
 
     syncStraddleLatcherFieldStates();
     if (typeof updateTimingsHeaderBadge === "function") updateTimingsHeaderBadge();
@@ -20888,6 +20896,11 @@ function updateStraddleLatcherBadge() {
             titleEl.style.color = "#f59e0b";
             timerEl.textContent = "Cutoff Reached (SL/Tgt Only)";
             timerEl.style.color = "#f59e0b";
+        } else if (st === "PAUSED_MAX_LOSS") {
+            titleEl.textContent = "🛡️ Latcher:";
+            titleEl.style.color = "#f43f5e";
+            timerEl.textContent = "Paused (Max Loss Stop)";
+            timerEl.style.color = "#f43f5e";
         } else if (st === "PAUSED_PROFIT") {
             titleEl.textContent = "💰 Latcher:";
             titleEl.style.color = "#10b981";

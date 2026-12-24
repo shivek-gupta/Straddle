@@ -680,6 +680,31 @@
             title: "Auto-Realign Hedges on Shift",
             desc: "After shifting short legs to a new strike, automatically checks associated OTM Buy hedges and widens/realigns them if they crossed the short strike or exceeded Max Distance.",
             example: "Enabled: if CE shifts from 7200 up to 7400 and your 8200 CE hedge is still valid, it stays; if CE shifted past the hedge or >22 strikes away, the hedge auto-realigns."
+        },
+        "cfgLatcherMaxLoss": {
+            title: "Max Roll Loss Stop (₹, 0 = Off)",
+            desc: "Pauses Latcher rolling for the day if total strategy P&L (Realised + Open MTM) drops to or below -₹X, stopping repeated whipsaw losses while leaving leg SL/Target active.",
+            example: "Set ₹3,000 on NATGASMINI: if bumpy reversals accumulate -₹3,000 strategy drawdown, Latcher pauses new shifts ('Paused Max Loss Stop') until manual review or MTM recovery."
+        },
+        "latcherQuickPresetsLabel": {
+            title: "Quick Cadence Presets",
+            desc: "One-click buttons that automatically configure Monitoring Mode and Check Interval (e.g. Live Continuous, 5s/15s/30s fast scalping, or 1m–30m Clock-Aligned candle checks) and turn Latcher ON.",
+            example: "Click '15m' for CRUDEOILM: sets Monitoring Mode = Clock-Aligned (Minutes), Interval = 15, and activates Straddle Latcher immediately."
+        },
+        "latcherLiveRulePreview": {
+            title: "Live Latcher Rule Summary",
+            desc: "Shows a live plain-English summary of your active Latcher configuration (which legs move, check cadence, distance trigger, daily shift cap, and emergency bypass).",
+            example: "Reads 'Roll Both CE & PE | Every 5m (Clock) | Trigger > 2 strikes | Max 5 shifts | ⚡ Bypass >=4' and updates instantly whenever you change a control."
+        },
+        "latcherSafeBandExample": {
+            title: "Dynamic Safe Band Example",
+            desc: "Automatically calculates concrete strike numbers for the currently selected Underlying and strike step so you can verify your Trigger Distance & Offset math before deploying live.",
+            example: "On CRUDEOILM (step 50) near 7500 with Trigger > 2: immediately displays Safe Band 7400–7600 and exact breakout shift strikes 7650 / 7350."
+        },
+        "straddleLatcherLiveBadge": {
+            title: "Live Straddle Latcher Status",
+            desc: "Real-time telemetry pill showing current straddle anchor strike, Safe Band range, Live ATM & distance in strikes, completed shifts vs cap, and countdown to next check.",
+            example: "Shows 'Straddle 7500 (Band 7400–7600) | ATM 7500 (0.0 strk) | Shifts: 0/5 | Next: 04:12' while active."
         }
     };
 
@@ -895,7 +920,8 @@
             ["cfgLatcherConfirmSec", "cfgLatcherConfirmSec"],
             ["cfgLatcherNoShiftAfter", "cfgLatcherNoShiftAfter"],
             ["cfgLatcherPauseAboveMtm", "cfgLatcherPauseAboveMtm"],
-            ["cfgLatcherMinRollCredit", "cfgLatcherMinRollCredit"]
+            ["cfgLatcherMinRollCredit", "cfgLatcherMinRollCredit"],
+            ["cfgLatcherMaxLoss", "cfgLatcherMaxLoss"]
         ];
         idMappings.forEach(([id, key]) => attachByInputId(id, key));
 
@@ -983,6 +1009,16 @@
         const secLatcherSwitch = document.getElementById("cfgToggleLatcherSection");
         const secLatcherHeader = secLatcherSwitch?.closest(".straddle-collapsible-header")?.querySelector(".algo-section-title");
         if (secLatcherHeader) attachDotToLabel(secLatcherHeader, "cfgToggleLatcherSection");
+
+        // Additional Section 9 helpers & live badge tooltips
+        [
+            ["latcherQuickPresetsLabel", "latcherQuickPresetsLabel"],
+            ["latcherLiveRulePreview", "latcherLiveRulePreview"],
+            ["latcherSafeBandExample", "latcherSafeBandExample"]
+        ].forEach(([id, key]) => {
+            const el = document.getElementById(id);
+            if (el) attachDotToLabel(el, key);
+        });
 
         // 4. Premium Matching Radio Cards
         [

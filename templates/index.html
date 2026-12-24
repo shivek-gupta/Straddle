@@ -3640,7 +3640,7 @@
                                         </div>
 
                                         <div>
-                                            <div style="font-size:10px; color:#64748b; font-weight:700; margin-bottom:4px;">
+                                            <div id="latcherQuickPresetsLabel" style="font-size:10px; color:#64748b; font-weight:700; margin-bottom:4px; display:inline-flex; align-items:center; gap:4px;">
                                                 Quick Cadence Presets:
                                             </div>
                                             <div style="display:flex; gap:4px; flex-wrap:wrap;">
@@ -3746,21 +3746,29 @@
                                             </div>
                                         </div>
 
-                                        <div style="display:grid; grid-template-columns:1fr 1fr 1fr; gap:8px;">
+                                        <div style="display:grid; grid-template-columns:1fr 1fr; gap:8px;">
                                             <div class="straddle-form-group" style="margin-bottom:0;">
                                                 <label style="font-size:10.5px;">No-Latch After (IST):</label>
                                                 <input type="text" id="cfgLatcherNoShiftAfter" class="straddle-input"
                                                     placeholder="e.g. 23:10:00" onchange="onLatcherFieldChange()">
                                             </div>
                                             <div class="straddle-form-group" style="margin-bottom:0;">
+                                                <label style="font-size:10.5px;">Min Roll Credit (₹):</label>
+                                                <input type="number" id="cfgLatcherMinRollCredit" class="straddle-input"
+                                                    value="0" min="0" step="1" onchange="onLatcherFieldChange()">
+                                            </div>
+                                        </div>
+
+                                        <div style="display:grid; grid-template-columns:1fr 1fr; gap:8px;">
+                                            <div class="straddle-form-group" style="margin-bottom:0;">
                                                 <label style="font-size:10.5px;">Pause Above MTM (₹):</label>
                                                 <input type="number" id="cfgLatcherPauseAboveMtm" class="straddle-input"
                                                     value="0" min="0" step="500" onchange="onLatcherFieldChange()">
                                             </div>
                                             <div class="straddle-form-group" style="margin-bottom:0;">
-                                                <label style="font-size:10.5px;">Min Roll Credit (₹):</label>
-                                                <input type="number" id="cfgLatcherMinRollCredit" class="straddle-input"
-                                                    value="0" min="0" step="1" onchange="onLatcherFieldChange()">
+                                                <label style="font-size:10.5px;">Max Roll Loss Stop (₹):</label>
+                                                <input type="number" id="cfgLatcherMaxLoss" class="straddle-input"
+                                                    value="0" min="0" step="500" onchange="onLatcherFieldChange()">
                                             </div>
                                         </div>
 
@@ -6971,8 +6979,8 @@
 
     <!-- STRADDLE PLATFORM JAVASCRIPT BUNDLE -->
     <script src="/static/js/straddle_sound.js?v=20261203_robust_v2"></script>
-    <script src="/static/js/straddle_engine_ui.js?v=20261223_v1"></script>
-    <script src="/static/js/algo_tooltips.js?v=20261223_v1"></script>
+    <script src="/static/js/straddle_engine_ui.js?v=20261224_v1"></script>
+    <script src="/static/js/algo_tooltips.js?v=20261224_v1"></script>
 
     <!-- STANDALONE SYSTEM & KOTAK CONTROLLER -->
     <script>
