@@ -97,35 +97,35 @@ PNL_MULTIPLIERS = {
     "CRUDEOILM_NSE": 10.0,
 }
 
-# Exchange Freeze Limits in Lots
+# Exchange Freeze Limits in Lots (synchronized with live Kotak Neo Scrip Master)
 FREEZE_LIMIT_LOTS = {
     "NIFTY": 27,        # NSE NIFTY Freeze: 27 lots (1,755 qty <= 1,800 freeze limit @ 65 lot size)
-    "BANKNIFTY": 60,    # NSE BANKNIFTY Freeze: 60 lots (900 qty @ 15 lot size)
-    "FINNIFTY": 27,     # NSE FINNIFTY Freeze: 27 lots (1,755 qty <= 1,800 freeze limit @ 65 lot size)
+    "BANKNIFTY": 20,    # NSE BANKNIFTY Freeze: 20 lots (600 qty <= 600 freeze limit @ 30 lot size)
+    "FINNIFTY": 20,     # NSE FINNIFTY Freeze: 20 lots (1,200 qty <= 1,200 freeze limit @ 60 lot size)
     "MIDCPNIFTY": 23,   # NSE MIDCPNIFTY Freeze: 23 lots (2,760 qty <= 2,800 freeze limit @ 120 lot size)
-    "SENSEX": 100,      # BSE SENSEX Freeze: 100 lots (1,000 qty @ 10 lot size)
-    "BANKEX": 60,       # BSE BANKEX Freeze: 60 lots (900 qty @ 15 lot size)
+    "SENSEX": 50,       # BSE SENSEX Freeze: 50 lots (1,000 qty @ 20 lot size)
+    "BANKEX": 30,       # BSE BANKEX Freeze: 30 lots (900 qty @ 30 lot size)
     "CRUDEOIL": 100,    # MCX CRUDEOIL: 100 lots (10,000 qty @ 100)
     "CRUDEOILM": 1000,  # MCX CRUDEOILM: 1000 lots (10,000 qty @ 10)
     "CRUDEOIL_NSE": 100,# NSE_COM CRUDEOIL: 100 lots (100 qty @ 1 lot = 100 bbl)
     "CRUDEOILM_NSE": 1000, # NSE_COM CRUDEOILM: 1000 lots (1000 qty @ 1 lot = 10 bbl)
     "NATURALGAS": 48,   # MCX NATURALGAS: 48 lots (60,000 qty @ 1250)
     "NATGASMINI": 240,  # MCX NATGASMINI: 240 lots (60,000 qty @ 250)
-    "GOLD": 100,        # MCX GOLD: 100 lots (100 qty @ 1)
+    "GOLD": 100,        # MCX GOLD Options: 100 lots (100 qty @ 1)
     "GOLDM": 100,       # MCX GOLDM: 100 lots (10,000 qty @ 100)
     "SILVER": 20,       # MCX SILVER: 20 lots (600 qty @ 30)
     "SILVERM": 120,     # MCX SILVERM: 120 lots (600 qty @ 5)
-    "COPPER": 20,       # MCX COPPER: 20 lots (50,000 qty @ 2500)
+    "COPPER": 28,       # MCX COPPER: 28 lots (70,000 qty @ 2500)
 }
 
 # Quantity Freeze Limits for Order Slicing (Quantity = Freeze Lots * Lot Size)
 FREEZE_LIMITS = {
     "NIFTY": 1800,       # Max order limit: 1800 qty (27 lots * 65 = 1755)
-    "BANKNIFTY": 900,    # 60 lots * 15
-    "FINNIFTY": 1800,    # Max order limit: 1800 qty (27 lots * 65 = 1755)
+    "BANKNIFTY": 600,    # Max order limit: 600 qty (20 lots * 30 = 600)
+    "FINNIFTY": 1200,    # Max order limit: 1200 qty (20 lots * 60 = 1200)
     "MIDCPNIFTY": 2800,  # Max order limit: 2800 qty (23 lots * 120 = 2760)
-    "SENSEX": 1000,      # 100 lots * 10
-    "BANKEX": 900,       # 60 lots * 15
+    "SENSEX": 1000,      # 50 lots * 20
+    "BANKEX": 900,       # 30 lots * 30
     "CRUDEOIL": 10000,   # 100 lots * 100
     "CRUDEOILM": 10000,  # 1000 lots * 10
     "CRUDEOIL_NSE": 100, # 100 lots * 1
@@ -136,7 +136,7 @@ FREEZE_LIMITS = {
     "GOLDM": 10000,      # 100 lots * 100
     "SILVER": 600,       # 20 lots * 30
     "SILVERM": 600,      # 120 lots * 5
-    "COPPER": 50000,     # 20 lots * 2500
+    "COPPER": 70000,     # 28 lots * 2500
 }
 
 # Minimum Price Tick Size per Underlying (Futures / Default)
@@ -168,7 +168,7 @@ OPTION_TICK_SIZES = {
     "MIDCPNIFTY": 0.05,
     "SENSEX": 0.05,
     "BANKEX": 0.05,
-    "CRUDEOIL": 0.05,
+    "CRUDEOIL": 0.10,
     "CRUDEOILM": 0.05,
     "CRUDEOIL_NSE": 0.05,
     "CRUDEOILM_NSE": 0.05,
@@ -178,7 +178,7 @@ OPTION_TICK_SIZES = {
     "GOLDM": 0.50,
     "SILVER": 0.50,
     "SILVERM": 0.50,
-    "COPPER": 0.05,
+    "COPPER": 0.01,
 }
 
 # Approximate Margin per Short Lot (SPAN + Exposure) for Baskets & Leverage Multipliers
@@ -460,7 +460,7 @@ ALL_UNDERLYINGS_LIST = [
         "lot_size": 2500,
         "strike_step": 10,
         "tick_size": 0.05,
-        "freeze_limit": 50000,
+        "freeze_limit": 70000,
         "market_hours": "09:00 - 23:30",
         "quote_unit": "₹/kg"
     }

@@ -235,7 +235,7 @@ def api_kotak_status():
 @app.route("/api/kotak/login", methods=["POST"])
 def api_kotak_login():
     try:
-        client = kotak_auth.get_authenticated_client(force=True)
+        client = kotak_auth.get_authenticated_client(force=True, force_relogin=True)
         if client:
             return jsonify({"success": True, "message": "Authenticated with Kotak Neo successfully!"})
         err = kotak_auth.get_last_auth_error() or "Login failed. Please verify credentials and whitelist IP."
@@ -250,6 +250,7 @@ def api_kotak_save_credentials():
         data = request.get_json(silent=True) or {}
         ok = config.save_kotak_credentials(data)
         if ok:
+            kotak_auth.invalidate_session()
             return jsonify({"success": True, "message": "Kotak Neo credentials saved successfully."})
         return jsonify({"success": False, "error": "Failed to save credentials."}), 500
     except Exception as e:

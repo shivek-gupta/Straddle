@@ -2787,7 +2787,7 @@ function stepAlgoMultiplier(strategyId, delta) {
     const sIdStr = String(strategyId).trim();
     const strat = (window._straddleState?.allStrategies || []).find(s => String(s.strategy_id || "").trim() === sIdStr || String(s.name || "").trim() === sIdStr);
     const curr = strat ? (strat.multiplier || 1) : 1;
-    const next = Math.max(1, Math.min(100, curr + delta));
+    const next = Math.max(1, Math.min(5000, curr + delta));
     onChangeAlgoMultiplier(strategyId, next);
 }
 window.stepAlgoMultiplier = stepAlgoMultiplier;
@@ -5287,7 +5287,7 @@ function stepLiveLots(idx, direction) {
     const input = document.getElementById(`live_lots_${idx}`);
     if (!input) return;
     let curVal = parseInt(input.value) || 1;
-    curVal = Math.max(1, Math.min(100, curVal + direction));
+    curVal = Math.max(1, Math.min(5000, curVal + direction));
     input.value = curVal;
     markRunningLegChanged(idx);
 }
@@ -6239,6 +6239,13 @@ function renderStraddlePositions(positions, groupMtm, totalMtm) {
                 const step = Number((m.trail_step || 0) * mult);
                 const val = Number((m.trail_val || 0) * mult);
                 mtmTgtEl.textContent = `Trail +₹${val.toFixed(0)} / +₹${step.toFixed(0)}`;
+            } else if (m.type === "MTM in %" || m.type === "Fixed %") {
+                const tvPct = Number(m.value !== undefined ? m.value : (m.target_value || 0));
+                if (!isNaN(tvPct) && tvPct > 0) {
+                    mtmTgtEl.textContent = `${tvPct.toFixed(2)}%`;
+                } else {
+                    mtmTgtEl.textContent = "None";
+                }
             } else {
                 const tv = Number((m.value !== undefined ? m.value : (m.target_value || 0)) * mult);
                 if (!isNaN(tv) && tv > 0) {
@@ -6251,9 +6258,11 @@ function renderStraddlePositions(positions, groupMtm, totalMtm) {
             // Also display configured MTM Stoploss if active
             const slCfg = activeStratForTarget.mtm_stoploss || activeStratForTarget.stoploss;
             if (slCfg && slCfg.type && slCfg.type !== "None") {
-                const slVal = Number(slCfg.value || 0) * mult;
+                const isPctSl = (slCfg.type === "MTM in %" || slCfg.type === "Fixed %");
+                const slVal = Number(slCfg.value || 0) * (isPctSl ? 1 : mult);
                 if (slVal !== 0) {
-                    mtmTgtEl.innerHTML += ` <span style="color:#64748b; margin:0 4px;">|</span> <span style="color:#f43f5e; font-weight:800;" title="MTM Stoploss">SL: ₹ ${Math.abs(slVal).toFixed(2)}</span>`;
+                    const slFmt = isPctSl ? `${Math.abs(slVal).toFixed(2)}%` : `₹ ${Math.abs(slVal).toFixed(2)}`;
+                    mtmTgtEl.innerHTML += ` <span style="color:#64748b; margin:0 4px;">|</span> <span style="color:#f43f5e; font-weight:800;" title="MTM Stoploss">SL: ${slFmt}</span>`;
                 }
             }
         }
@@ -9519,7 +9528,7 @@ function stepFormMultiplier(delta) {
     const el = document.getElementById("cfgMultiplier");
     if (!el) return;
     let val = parseInt(el.value, 10) || 1;
-    val = Math.max(1, Math.min(100, val + delta));
+    val = Math.max(1, Math.min(5000, val + delta));
     el.value = val;
     if (typeof onFormManualMultiplierChange === "function") {
         onFormManualMultiplierChange(val);
@@ -12282,11 +12291,11 @@ const STRADDLE_STRIKE_STEPS = {
 
 const STRADDLE_LOT_SIZES = {
     "NIFTY": 65,
-    "BANKNIFTY": 15,
-    "FINNIFTY": 65,
+    "BANKNIFTY": 30,
+    "FINNIFTY": 60,
     "MIDCPNIFTY": 120,
-    "SENSEX": 10,
-    "BANKEX": 15,
+    "SENSEX": 20,
+    "BANKEX": 30,
     "CRUDEOIL": 100,
     "CRUDEOILM": 10,
     "CRUDEOIL_NSE": 1,
@@ -16397,7 +16406,7 @@ function removeBasketOrder(idx) {
 
 function stepBasketMultiplier(step) {
     const cur = window._basketMultiplier || 1;
-    const mult = Math.max(1, Math.min(100, cur + step));
+    const mult = Math.max(1, Math.min(5000, cur + step));
     window._basketMultiplier = mult;
     try {
         localStorage.setItem("straddle_basket_multiplier", mult.toString());
@@ -16418,7 +16427,7 @@ function stepBasketMultiplier(step) {
 }
 
 function onBasketMultiplierChange(val) {
-    const mult = Math.max(1, Math.min(100, parseInt(val) || 1));
+    const mult = Math.max(1, Math.min(5000, parseInt(val) || 1));
     window._basketMultiplier = mult;
     try {
         localStorage.setItem("straddle_basket_multiplier", mult.toString());

@@ -11740,22 +11740,54 @@ input[type="checkbox"]:checked + .tradeable-toggle-switch .toggle-circle {
    Prevents lines, grids, and fields from getting cut off in portrait.
    ========================================================== */
 @media (max-width: 768px) {
-    /* Never clip Algo builder cards or accordion bodies horizontally */
+    html, body {
+        max-width: 100vw !important;
+        overflow-x: clip !important;
+    }
+
+    /* Prevent horizontal field clipping inside Algo Builder, Terminal, Algos, Open Positions, & P&L */
     #straddleSubView_settings,
+    #straddleSubView_terminal,
+    #straddleSubView_algos,
+    #straddleSubView_open_positions,
+    #straddleSubView_pnl,
+    #straddleSubView_orderbook,
     #straddleSettingsPanel,
     #straddleSettingsPanel .straddle-card,
     #straddleSettingsPanel .straddle-collapsible-body,
-    #straddleSubView_terminal .straddle-card {
+    #straddleSubView_terminal .straddle-card,
+    .straddle-header-card,
+    .straddle-mtm-strip {
         max-width: 100% !important;
-        overflow-x: visible !important;
+        min-width: 0 !important;
         box-sizing: border-box !important;
     }
 
-    /* Wrap all inline-flex / flex rows inside Algo Builder & Modals */
+    /* Allow shrink-to-fit inside every flex & grid track on mobile */
+    #straddleSettingsPanel *,
+    #straddleSubView_terminal .straddle-header-card *,
+    #straddleSubView_terminal .straddle-mtm-strip *,
+    .straddle-modal-body * {
+        min-width: 0 !important;
+    }
+    .straddle-table-wrap th,
+    .straddle-table-wrap td,
+    .straddle-table-wrap input,
+    .straddle-table-wrap select {
+        min-width: revert !important;
+    }
+
+    /* Wrap all inline-flex / flex rows inside Algo Builder, Terminal header, & Modals */
     #straddleSettingsPanel [style*="display:flex"],
     #straddleSettingsPanel [style*="display: flex"],
     #straddleSettingsPanel [style*="display:inline-flex"],
     #straddleSettingsPanel [style*="display: inline-flex"],
+    #straddleSubView_terminal .straddle-header-card [style*="display:flex"],
+    #straddleSubView_terminal .straddle-header-card [style*="display: flex"],
+    #straddleSubView_algos [style*="display:flex"],
+    #straddleSubView_algos [style*="display: flex"],
+    #straddleSubView_open_positions [style*="display:flex"],
+    #straddleSubView_open_positions [style*="display: flex"],
     .straddle-modal-body [style*="display:flex"],
     .straddle-modal-body [style*="display: flex"],
     .straddle-modal-body [style*="display:inline-flex"],
@@ -11770,11 +11802,19 @@ input[type="checkbox"]:checked + .tradeable-toggle-switch .toggle-circle {
         grid-template-columns: 1fr !important;
     }
 
-    #straddleSettingsPanel [style*="grid-template-columns"] {
+    #straddleSettingsPanel [style*="grid-template-columns"],
+    .straddle-grid-2col,
+    .straddle-grid-3col {
         grid-template-columns: 1fr !important;
     }
 
-    /* Ensure labels, spans, inputs, and selects wrap & stay inside viewport */
+    /* Ensure form groups, labels, spans, inputs, and selects wrap & stay inside viewport */
+    #straddleSettingsPanel .straddle-form-group,
+    #straddleSettingsPanel .straddle-collapsible-body > div {
+        width: 100% !important;
+        max-width: 100% !important;
+    }
+
     #straddleSettingsPanel label,
     #straddleSettingsPanel span,
     #straddleSettingsPanel .straddle-input,
@@ -11783,11 +11823,27 @@ input[type="checkbox"]:checked + .tradeable-toggle-switch .toggle-circle {
     #straddleSettingsPanel select,
     #straddleSettingsPanel input[type="text"],
     #straddleSettingsPanel input[type="number"],
-    #straddleSettingsPanel input[type="time"] {
+    #straddleSettingsPanel input[type="time"],
+    #straddleSubView_terminal .straddle-select,
+    #straddleSubView_open_positions .straddle-select {
         max-width: 100% !important;
         box-sizing: border-box !important;
         white-space: normal !important;
         word-break: break-word !important;
+    }
+
+    #straddleSettingsPanel select,
+    #straddleSettingsPanel .straddle-select,
+    #straddleSettingsPanel input[type="text"] {
+        width: 100% !important;
+    }
+
+    /* Keep stepper inputs and compact time/checkbox controls properly sized */
+    #straddleSettingsPanel .straddle-stepper-box,
+    #straddleSettingsPanel .straddle-stepper-input,
+    #straddleSettingsPanel input[type="checkbox"],
+    #straddleSettingsPanel input[type="radio"] {
+        width: auto !important;
     }
 
     /* Keep leg builder & positions tables horizontally scrollable inside their wrapper */

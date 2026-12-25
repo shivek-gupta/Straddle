@@ -1458,20 +1458,20 @@
                         </div>
                         <!-- Strategy Name Header Bar -->
                         <div
-                            style="display:flex; align-items:center; justify-content:space-between; gap:16px; background:#0c0d12; border:1px solid #161822; border-radius:8px; padding:10px 14px; margin-bottom:14px; flex-wrap:wrap;">
+                            style="display:flex; align-items:center; justify-content:space-between; gap:12px; background:#0c0d12; border:1px solid #161822; border-radius:8px; padding:10px 14px; margin-bottom:14px; flex-wrap:wrap;">
                             <div
-                                style="display:flex; align-items:center; gap:10px; flex:1; min-width:280px; flex-wrap:wrap;">
+                                style="display:flex; align-items:center; gap:10px; flex:1 1 240px; min-width:0; flex-wrap:wrap;">
                                 <span
                                     style="font-size:12px; font-weight:800; color:#94a3b8; text-transform:uppercase; letter-spacing:0.5px;">Algo
                                     Name:</span>
                                 <input type="text" id="cfgStrategyName" class="straddle-input"
-                                    style="flex:1; min-width:180px; max-width:320px; font-size:13px; font-weight:700; color:#60a5fa;"
+                                    style="flex:1 1 160px; min-width:0; max-width:320px; font-size:13px; font-weight:700; color:#60a5fa;"
                                     placeholder="e.g. NIFTY 9:20 Short Straddle">
-                                <div style="display:flex; align-items:center; gap:6px; margin-left:6px;">
+                                <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap; min-width:0; max-width:100%;">
                                     <span
                                         style="font-size:12px; font-weight:800; color:#94a3b8; text-transform:uppercase; letter-spacing:0.5px;">Underlying:</span>
                                     <select id="cfgStrategyUnderlying" class="straddle-select"
-                                        style="min-width:145px; font-weight:700; color:#38bdf8; background:#161822; border:1px solid #3b82f6;"
+                                        style="min-width:120px; max-width:100%; font-weight:700; color:#38bdf8; background:#161822; border:1px solid #3b82f6;"
                                         onchange="onStrategyUnderlyingChange(this.value)"
                                         title="Choose Underlying Index or Commodity">
                                         <optgroup label="NSE / BSE Equity Indices">
@@ -1588,11 +1588,11 @@
                                 <div class="straddle-form-group" id="grpManualMultiplier" style="margin-bottom:0;">
                                     <label>Lots Multiplier:</label>
                                     <div class="straddle-stepper-box"
-                                        style="height:30px; display:inline-flex; width:85px;">
+                                        style="height:30px; display:inline-flex; width:96px;">
                                         <input type="number" id="cfgMultiplier"
                                             class="straddle-input straddle-stepper-input"
-                                            style="width:55px; text-align:center; font-weight:800; border:none; background:transparent; padding:2px;"
-                                            value="1" min="1" max="100"
+                                            style="width:66px; text-align:center; font-weight:800; border:none; background:transparent; padding:2px;"
+                                            value="1" min="1" max="5000"
                                             onchange="onFormManualMultiplierChange(this.value)">
                                         <div class="straddle-stepper-arrows" style="width:18px;">
                                             <button type="button" class="lot-step-btn" onclick="stepFormMultiplier(1)"
@@ -2497,15 +2497,15 @@
                                             style="font-size:10.5px; color:#a855f7; font-family:monospace; margin-top:2px;">
                                             Min ≤ CE & PE ≤ Max
                                         </div>
-                                        <div style="display:flex; align-items:center; gap:4px; margin-top:6px; flex-wrap:nowrap;"
+                                        <div style="display:flex; align-items:center; gap:4px; margin-top:6px; flex-wrap:wrap; max-width:100%;"
                                             onclick="event.stopPropagation()">
                                             <input type="number" id="cfgPremRangeMin" class="straddle-input"
-                                                style="width:48%; font-weight:700; padding:4px 6px;" placeholder="Min ₹"
+                                                style="flex:1 1 70px; min-width:0; font-weight:700; padding:4px 6px;" placeholder="Min ₹"
                                                 min="0" step="1" oninput="syncPremiumMatchingFieldStates()">
                                             <span
                                                 style="font-size:10px; font-weight:800; color:#64748b; padding:0 2px; white-space:nowrap;">TO</span>
                                             <input type="number" id="cfgPremRangeMax" class="straddle-input"
-                                                style="width:48%; font-weight:700; padding:4px 6px;" placeholder="Max ₹"
+                                                style="flex:1 1 70px; min-width:0; font-weight:700; padding:4px 6px;" placeholder="Max ₹"
                                                 min="0" step="1" oninput="syncPremiumMatchingFieldStates()">
                                         </div>
                                         <div style="display:flex; align-items:center; gap:4px; margin-top:6px;"
@@ -2541,17 +2541,17 @@
                                             <span id="badgeCombinedPrem"
                                                 style="font-size:9.5px; font-weight:700; color:#64748b; background:rgba(255,255,255,0.05); padding:1px 6px; border-radius:3px;">Off</span>
                                         </div>
-                                        <div style="display:flex; align-items:center; gap:8px;">
+                                        <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap; max-width:100%;">
                                             <select id="cfgCombinedPremType" class="straddle-select"
-                                                style="width:145px; font-weight:700;"
+                                                style="flex:1 1 130px; min-width:0; max-width:165px; font-weight:700;"
                                                 onchange="syncPremiumMatchingFieldStates()">
                                                 <option value="Lower than" selected>Lower than (≤)</option>
                                                 <option value="Higher than">Higher than (≥)</option>
                                             </select>
-                                            <div style="display:flex; align-items:center; gap:4px; flex:1;">
+                                            <div style="display:flex; align-items:center; gap:4px; flex:1 1 110px; min-width:0;">
                                                 <span style="font-size:12px; color:#94a3b8; font-weight:700;">₹</span>
                                                 <input type="number" id="cfgCombinedPremVal" class="straddle-input"
-                                                    style="flex:1; font-weight:700;" placeholder="Threshold ₹" min="0"
+                                                    style="flex:1; min-width:0; font-weight:700;" placeholder="Threshold ₹" min="0"
                                                     step="5" oninput="syncPremiumMatchingFieldStates()">
                                             </div>
                                         </div>
@@ -3395,8 +3395,8 @@
                                         <span style="font-size:11.5px; font-weight:700; color:#94a3b8;">Lots
                                             Multiplier:</span>
                                         <input type="number" id="sec8MultiplierInput" class="straddle-input"
-                                            style="width:72px; text-align:center; font-weight:800;" value="1" min="1"
-                                            max="100" oninput="syncSec8ManualMult(this.value)">
+                                            style="width:82px; text-align:center; font-weight:800;" value="1" min="1"
+                                            max="5000" oninput="syncSec8ManualMult(this.value)">
                                     </div>
 
                                     <div id="sec8GrpAutoCushion"
@@ -6129,9 +6129,9 @@
                             style="display:flex; align-items:center; background:#08090e; border:1px solid #252836; border-radius:6px; overflow:hidden;">
                             <button type="button" onclick="stepBasketMultiplier(-1)"
                                 style="background:#161822; color:#cbd5e1; border:none; width:28px; height:28px; cursor:pointer; font-weight:800; font-size:14px;">-</button>
-                            <input type="number" id="basketMultiplierInput" min="1" max="100" value="1"
+                            <input type="number" id="basketMultiplierInput" min="1" max="5000" value="1"
                                 onchange="onBasketMultiplierChange(this.value)"
-                                style="width:42px; height:28px; background:transparent; border:none; text-align:center; font-family:var(--font-mono); font-weight:800; color:#f8fafc; font-size:13px; outline:none;">
+                                style="width:52px; height:28px; background:transparent; border:none; text-align:center; font-family:var(--font-mono); font-weight:800; color:#f8fafc; font-size:13px; outline:none;">
                             <button type="button" onclick="stepBasketMultiplier(1)"
                                 style="background:#161822; color:#cbd5e1; border:none; width:28px; height:28px; cursor:pointer; font-weight:800; font-size:14px;">+</button>
                         </div>

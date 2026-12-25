@@ -26,15 +26,15 @@ import config
 import kotak_auth
 import concurrent.futures
 
-_ORDER_THREAD_POOL = concurrent.futures.ThreadPoolExecutor(max_workers=16, thread_name_prefix="KotakFastOrder")
+_ORDER_THREAD_POOL = concurrent.futures.ThreadPoolExecutor(max_workers=40, thread_name_prefix="KotakFastOrder")
 
 
 class _KotakOrderRateLimiter:
     """Thread-safe token-bucket rate limiter for Kotak Neo order mutations (place/modify/cancel).
-    Allows a burst of up to 4 simultaneous legs (0ms wait for 2-leg/4-leg straddles)
-    while pacing sustained traffic at 10 req/s to prevent Kotak 429 / HTTP/2 GOAWAY drops.
+    Allows a burst of up to 12 simultaneous order slices (0ms wait for 200-lot single leg or multi-leg bursts)
+    while pacing sustained traffic at 12 req/s to prevent Kotak 429 / HTTP/2 GOAWAY drops.
     """
-    def __init__(self, rate_per_sec: float = 10.0, burst_capacity: float = 4.0):
+    def __init__(self, rate_per_sec: float = 12.0, burst_capacity: float = 12.0):
         self._lock = threading.Lock()
         self._rate = float(rate_per_sec)
         self._capacity = float(burst_capacity)
@@ -69,7 +69,7 @@ class _KotakOrderRateLimiter:
             self._tokens = 0.0
 
 
-_KOTAK_ORDER_LIMITER = _KotakOrderRateLimiter(rate_per_sec=10.0, burst_capacity=8.0)
+_KOTAK_ORDER_LIMITER = _KotakOrderRateLimiter(rate_per_sec=12.0, burst_capacity=12.0)
 _TAG_SEQ = 0
 _TAG_LOCK = threading.Lock()
 _IST_TZ = datetime.timezone(datetime.timedelta(hours=5, minutes=30)) if hasattr(datetime, "timezone") else None
@@ -138,6 +138,8 @@ MONTH_CODE_MAP = {
 _KOTAK_TOKEN_MAP: Dict[str, str] = {}
 _KOTAK_SYM_TO_TOKEN: Dict[str, str] = {}
 _KOTAK_DISPLAY_MAP: Dict[str, str] = {}
+_KOTAK_FREEZE_MAP: Dict[str, int] = {}
+_KOTAK_LOT_MAP: Dict[str, int] = {}
 _MAP_LOCK = threading.Lock()
 _MAP_LOADED = False
 
@@ -175,12 +177,30 @@ def _init_kotak_symbol_maps():
                         if seg in ("NSE_FO", "BSE_FO", "MCX_FO", "NSE_COM") and r.get("exchange_token"):
                             tok = str(r["exchange_token"]).strip()
                             tsym = str(r.get("trading_symbol", "")).strip()
+                            ikey_r = str(r.get("instrument_key") or f"{seg}|{tok}").strip()
+                            lot_r = int(r.get("lot_size") or 0)
+                            raw_frz = int(float(r.get("freeze_quantity") or 0))
+                            if lot_r > 0:
+                                _KOTAK_LOT_MAP[ikey_r] = lot_r
+                                if tsym:
+                                    _KOTAK_LOT_MAP[tsym.upper()] = lot_r
+                            if raw_frz > 0 and raw_frz < 90000000:
+                                # NSE lFreezeQty uses strict '>' threshold (e.g. 1801 -> max valid qty 1800)
+                                eff_frz = (raw_frz - 1) if (seg == "NSE_FO" and lot_r > 0 and (raw_frz % lot_r) == 1) else raw_frz
+                                if eff_frz > 0:
+                                    _KOTAK_FREEZE_MAP[ikey_r] = eff_frz
+                                    if tsym:
+                                        _KOTAK_FREEZE_MAP[tsym.upper()] = eff_frz
                             if r.get("kotak_trading_symbol"):
                                 canon = str(r["kotak_trading_symbol"]).strip()
                                 _KOTAK_TOKEN_MAP[tok] = canon
                                 _KOTAK_DISPLAY_MAP[tsym.upper()] = canon
                                 _KOTAK_DISPLAY_MAP[tsym.upper().replace(" ", "")] = canon
                                 _KOTAK_DISPLAY_MAP[canon.upper()] = canon
+                                if lot_r > 0:
+                                    _KOTAK_LOT_MAP[canon.upper()] = lot_r
+                                if raw_frz > 0 and raw_frz < 90000000 and eff_frz > 0:
+                                    _KOTAK_FREEZE_MAP[canon.upper()] = eff_frz
                                 continue
                             parts = tsym.split()
                             if len(parts) >= 6:
@@ -337,6 +357,13 @@ def get_tick_size_for_symbol(symbol: str = "", instrument_key: str = "") -> floa
 
 
 def get_lot_size_for_symbol(symbol: str = "", instrument_key: str = "") -> int:
+    if not _MAP_LOADED:
+        _init_kotak_symbol_maps()
+    ik = str(instrument_key or "").strip()
+    sym_u = str(symbol or "").strip().upper()
+    for k in (ik, sym_u):
+        if k and k in _KOTAK_LOT_MAP and _KOTAK_LOT_MAP[k] > 0:
+            return _KOTAK_LOT_MAP[k]
     s = f"{symbol} {instrument_key}".upper()
     if "NSE_COM" in s or "CRUDEOILM_NSE" in s or "CRUDEOILMNSE" in s or "CRUDEOIL_NSE" in s or "CRUDEOILNSE" in s:
         is_mini_nse = ("CRUDEOILM_NSE" in s or "CRUDEOILMNSE" in s or ("CRUDEOILM" in s and "NSE_COM" in s))
@@ -349,6 +376,16 @@ def get_lot_size_for_symbol(symbol: str = "", instrument_key: str = "") -> int:
 
 
 def get_freeze_limit_lots_for_symbol(symbol: str = "", instrument_key: str = "") -> int:
+    if not _MAP_LOADED:
+        _init_kotak_symbol_maps()
+    ik = str(instrument_key or "").strip()
+    sym_u = str(symbol or "").strip().upper()
+    lot_sz = get_lot_size_for_symbol(symbol, instrument_key)
+    for k in (ik, sym_u):
+        if k and k in _KOTAK_FREEZE_MAP and _KOTAK_FREEZE_MAP[k] > 0 and lot_sz > 0:
+            dyn_lots = _KOTAK_FREEZE_MAP[k] // lot_sz
+            if dyn_lots > 0:
+                return dyn_lots
     s = f"{symbol} {instrument_key}".upper()
     if "NSE_COM" in s or "CRUDEOILM_NSE" in s or "CRUDEOILMNSE" in s or "CRUDEOIL_NSE" in s or "CRUDEOILNSE" in s:
         is_mini_nse = ("CRUDEOILM_NSE" in s or "CRUDEOILMNSE" in s or ("CRUDEOILM" in s and "NSE_COM" in s))
@@ -357,7 +394,7 @@ def get_freeze_limit_lots_for_symbol(symbol: str = "", instrument_key: str = "")
     for und, fl_lots in sorted(getattr(config, "FREEZE_LIMIT_LOTS", {}).items(), key=lambda x: len(x[0]), reverse=True):
         if und in s:
             return fl_lots
-    return 27 if "NIFTY" in s else 60
+    return 27 if "NIFTY" in s else 20
 
 
 def get_freeze_limit_for_symbol(symbol: str = "", instrument_key: str = "") -> int:
@@ -1327,20 +1364,65 @@ class KotakNeoBrokerAdapter(BaseBrokerAdapter):
         if "," in str(order_id):
             oids = [o.strip() for o in str(order_id).split(",") if o.strip()]
             if not oids:
-                return {"success": True, "order_id": str(order_id), "child_results": []}
-            # Concurrent parallel modification for all slices (e.g. 150 lots with 6+ slices)
-            child_res = []
-            futs = [_ORDER_THREAD_POOL.submit(self.modify_order, o, None, price, trigger_price, order_type, symbol, instrument_key) for o in oids]
-            for fut in futs:
+                return {"success": True, "all_success": True, "order_id": str(order_id), "child_results": [], "failed_order_ids": []}
+            # Skip slices already known to be COMPLETE/CANCELLED/REJECTED in orderbook cache to save OMS rate-limiter tokens
+            ob_cache_map = {str(it.get("order_id") or "").strip(): it for it in (getattr(self, "_order_book_cache", None) or []) if it.get("order_id")}
+            active_oids = []
+            skipped_results = []
+            for o in oids:
+                cached_o = ob_cache_map.get(o)
+                c_st = str((cached_o or {}).get("status") or "").upper()
+                if cached_o and any(w in c_st for w in ("COMP", "TRAD", "CANC", "REJ")):
+                    skipped_results.append({"success": False, "order_id": o, "skipped_terminal": True, "status": c_st, "error": f"Order already {c_st}"})
+                else:
+                    active_oids.append(o)
+            if not active_oids:
+                return {
+                    "success": False,
+                    "all_success": False,
+                    "order_id": str(order_id),
+                    "child_results": skipped_results,
+                    "failed_order_ids": oids,
+                }
+            # Concurrent parallel modification for all active slices (e.g. 200 lots with 8 slices)
+            child_res = list(skipped_results)
+            futs = {
+                _ORDER_THREAD_POOL.submit(self.modify_order, o, None, price, trigger_price, order_type, symbol, instrument_key): o
+                for o in active_oids
+            }
+            failed_oids = []
+            for fut, o in futs.items():
                 try:
-                    child_res.append(fut.result())
+                    r = fut.result()
                 except Exception as e_m:
-                    child_res.append({"success": False, "error": str(e_m)})
+                    r = {"success": False, "order_id": o, "error": str(e_m)}
+                if not r.get("success"):
+                    err_l = str(r.get("error") or "").lower()
+                    if any(k in err_l for k in ("rate limit", "100025", "429", "from core", "timeout", "lock")):
+                        failed_oids.append(o)
+                    else:
+                        child_res.append(r)
+                else:
+                    child_res.append(r)
+            # Single fast retry for transient rate-limit / core failures on individual slices
+            if failed_oids:
+                time.sleep(0.18)
+                retry_futs = {
+                    _ORDER_THREAD_POOL.submit(self.modify_order, o, None, price, trigger_price, order_type, symbol, instrument_key): o
+                    for o in failed_oids
+                }
+                for fut, o in retry_futs.items():
+                    try:
+                        child_res.append(fut.result())
+                    except Exception as e_m2:
+                        child_res.append({"success": False, "order_id": o, "error": str(e_m2)})
+            still_failed = [str(r.get("order_id")) for r in child_res if not r.get("success") and r.get("order_id")]
             return {
                 "success": any(r.get("success") for r in child_res),
-                "all_success": all(r.get("success") for r in child_res),
+                "all_success": len(still_failed) == 0 and all(r.get("success") for r in child_res),
                 "order_id": str(order_id),
-                "child_results": child_res
+                "child_results": child_res,
+                "failed_order_ids": still_failed,
             }
 
         if _is_kotak_disconnected():
@@ -1425,20 +1507,44 @@ class KotakNeoBrokerAdapter(BaseBrokerAdapter):
         if "," in str(order_id):
             oids = [o.strip() for o in str(order_id).split(",") if o.strip()]
             if not oids:
-                return {"success": True, "order_id": str(order_id), "child_results": []}
-            # Concurrent parallel cancellation for all slices (e.g. 150 lots with 6+ slices)
+                return {"success": True, "all_success": True, "order_id": str(order_id), "child_results": [], "failed_order_ids": []}
+            # Skip slices already known to be COMPLETE/CANCELLED/REJECTED in orderbook cache
+            ob_cache_map = {str(it.get("order_id") or "").strip(): it for it in (getattr(self, "_order_book_cache", None) or []) if it.get("order_id")}
+            active_oids = []
             child_res = []
-            futs = [_ORDER_THREAD_POOL.submit(self.cancel_order, o) for o in oids]
-            for fut in futs:
-                try:
-                    child_res.append(fut.result())
-                except Exception as e_c:
-                    child_res.append({"success": False, "error": str(e_c)})
+            for o in oids:
+                cached_o = ob_cache_map.get(o)
+                c_st = str((cached_o or {}).get("status") or "").upper()
+                if cached_o and any(w in c_st for w in ("COMP", "TRAD", "CANC", "REJ")):
+                    child_res.append({"success": ("CANC" in c_st), "order_id": o, "skipped_terminal": True, "status": c_st})
+                else:
+                    active_oids.append(o)
+            if active_oids:
+                futs = {_ORDER_THREAD_POOL.submit(self.cancel_order, o): o for o in active_oids}
+                retry_oids = []
+                for fut, o in futs.items():
+                    try:
+                        r = fut.result()
+                    except Exception as e_c:
+                        r = {"success": False, "order_id": o, "error": str(e_c)}
+                    if not r.get("success") and any(k in str(r.get("error") or "").lower() for k in ("rate limit", "100025", "429", "from core", "timeout", "lock")):
+                        retry_oids.append(o)
+                    else:
+                        child_res.append(r)
+                if retry_oids:
+                    time.sleep(0.18)
+                    for fut in [_ORDER_THREAD_POOL.submit(self.cancel_order, o) for o in retry_oids]:
+                        try:
+                            child_res.append(fut.result())
+                        except Exception as e_c2:
+                            child_res.append({"success": False, "error": str(e_c2)})
+            failed_oids = [str(r.get("order_id")) for r in child_res if not r.get("success") and r.get("order_id")]
             return {
                 "success": any(r.get("success") for r in child_res),
                 "all_success": all(r.get("success") for r in child_res),
                 "order_id": str(order_id),
-                "child_results": child_res
+                "child_results": child_res,
+                "failed_order_ids": failed_oids,
             }
 
         if _is_kotak_disconnected():
@@ -1479,18 +1585,80 @@ class KotakNeoBrokerAdapter(BaseBrokerAdapter):
 
         if "," in oid_str:
             oids = [o.strip() for o in oid_str.split(",") if o.strip()]
-            statuses = [self.get_order_status(o) for o in oids]
-            all_filled = bool(statuses and all(s.get("filled") for s in statuses))
-            any_cancelled = any("CANCEL" in str(s.get("status", "")).upper() for s in statuses)
-            any_rejected = any("REJECT" in str(s.get("status", "")).upper() for s in statuses)
-            agg_st = "COMPLETE" if all_filled else ("CANCELLED" if any_cancelled else ("REJECTED" if any_rejected else "OPEN"))
-            filled_prices = [float(s.get("price") or 0.0) for s in statuses if float(s.get("price") or 0.0) > 0]
-            avg_slice_price = round(sum(filled_prices) / len(filled_prices), 2) if filled_prices else 0.0
+            # Single orderbook fetch first so N slices don't fire N REST calls
+            ob_map = {}
+            try:
+                ob_map = {str(o.get("order_id") or "").strip(): o for o in (self.get_order_book(force=True, max_age_sec=0.15) or []) if o.get("order_id")}
+            except Exception:
+                ob_map = {}
+            statuses = []
+            filled_oids = []
+            open_oids = []
+            cancelled_oids = []
+            rejected_oids = []
+            total_val = 0.0
+            total_f_qty = 0
+            total_open_qty = 0
+            for o in oids:
+                ob_it = ob_map.get(o)
+                if ob_it:
+                    st_u = str(ob_it.get("status", "")).upper()
+                    s_obj = {
+                        "filled": st_u == "COMPLETE",
+                        "status": st_u,
+                        "price": float(ob_it.get("average_price") or ob_it.get("price") or 0.0),
+                        "quantity": int(ob_it.get("filled_quantity") or ob_it.get("quantity") or 0),
+                        "order_id": o,
+                        "error": ob_it.get("status_message", ""),
+                    }
+                else:
+                    s_obj = self.get_order_status(o)
+                statuses.append(s_obj)
+                st_s = str(s_obj.get("status", "")).upper()
+                q_s = int(s_obj.get("quantity") or 0)
+                p_s = float(s_obj.get("price") or 0.0)
+                if s_obj.get("filled") or "COMP" in st_s or "TRAD" in st_s:
+                    filled_oids.append(o)
+                    total_f_qty += q_s
+                    if p_s > 0:
+                        total_val += (p_s * max(1, q_s))
+                elif "CANCEL" in st_s:
+                    cancelled_oids.append(o)
+                elif "REJECT" in st_s:
+                    rejected_oids.append(o)
+                else:
+                    open_oids.append(o)
+                    total_open_qty += q_s
+
+            all_filled = bool(statuses and len(filled_oids) == len(oids))
+            if all_filled:
+                agg_st = "COMPLETE"
+            elif filled_oids and open_oids:
+                agg_st = "PARTIAL_FILL"
+            elif open_oids:
+                agg_st = "OPEN"
+            elif cancelled_oids and not rejected_oids:
+                agg_st = "CANCELLED"
+            elif rejected_oids:
+                agg_st = "REJECTED"
+            else:
+                agg_st = "OPEN"
+
+            vwap = round(total_val / max(1, total_f_qty), 2) if total_f_qty > 0 and total_val > 0 else 0.0
+            if vwap <= 0:
+                filled_prices = [float(s.get("price") or 0.0) for s in statuses if s.get("filled") and float(s.get("price") or 0.0) > 0]
+                vwap = round(sum(filled_prices) / len(filled_prices), 2) if filled_prices else 0.0
             return {
                 "filled": all_filled,
                 "status": agg_st,
-                "price": avg_slice_price,
-                "average_price": avg_slice_price,
+                "price": vwap,
+                "average_price": vwap,
+                "filled_quantity": total_f_qty,
+                "open_quantity": total_open_qty,
+                "filled_order_ids": filled_oids,
+                "open_order_ids": open_oids,
+                "cancelled_order_ids": cancelled_oids,
+                "rejected_order_ids": rejected_oids,
                 "order_id": oid_str,
                 "child_statuses": statuses
             }
@@ -1568,32 +1736,149 @@ class KotakNeoBrokerAdapter(BaseBrokerAdapter):
 
         oid_str = str(order_id).strip()
         if "," in oid_str:
+            # Unified single-loop batch polling across all slices: zero redundant REST calls or thread pool exhaustion!
             child_ids = [c.strip() for c in oid_str.split(",") if c.strip()]
+            self._ensure_order_feed_started(client)
+            resolved: Dict[str, Dict[str, Any]] = {}
+            start_b = time.time()
+            base_poll = max(0.035, float(poll_interval_sec or 0.04))
+            poll_b = 0
+            while time.time() - start_b < timeout_sec:
+                poll_b += 1
+                # 1. Check WebSocket order push cache in memory (O(1))
+                with self._ws_order_feed_lock:
+                    for cid in child_ids:
+                        if cid in resolved:
+                            continue
+                        wu = self._ws_order_updates.get(cid)
+                        if not wu:
+                            continue
+                        st_u = str(wu.get("status") or "").lower()
+                        if any(w in st_u for w in ("trad", "complete", "fill")) and "unfill" not in st_u:
+                            resolved[cid] = {
+                                "filled": True, "status": "COMPLETE", "order_id": cid,
+                                "price": float(wu.get("avg_price") or 0.0),
+                                "filled_quantity": int(wu.get("filled_quantity") or 0),
+                                "exchange_filled_time": wu.get("exchange_filled_time") or _now_ist_ms_str(),
+                            }
+                        elif st_u in ("rejected", "cancelled"):
+                            resolved[cid] = {
+                                "filled": False, "status": st_u.upper(), "order_id": cid,
+                                "error": wu.get("rej_reason") or f"Order {st_u}",
+                            }
+                if len(resolved) >= len(child_ids):
+                    break
+
+                # 2. Single-flight shared orderbook check for all remaining slices
+                try:
+                    ob = self.get_order_book(force=(poll_b > 1), max_age_sec=0.04) or []
+                    ob_by_id = {str(o.get("order_id") or "").strip(): o for o in ob if o.get("order_id")}
+                    for cid in child_ids:
+                        if cid in resolved:
+                            continue
+                        o = ob_by_id.get(cid)
+                        if not o:
+                            continue
+                        st = str(o.get("status", "")).upper()
+                        if "COMP" in st or "TRAD" in st:
+                            resolved[cid] = {
+                                "filled": True, "status": "COMPLETE", "order_id": cid,
+                                "price": float(o.get("average_price") or o.get("price") or 0.0),
+                                "filled_quantity": int(o.get("filled_quantity") or o.get("quantity") or 0),
+                                "exchange_filled_time": o.get("order_timestamp") or _now_ist_ms_str(),
+                            }
+                        elif "REJ" in st or "CAN" in st:
+                            resolved[cid] = {
+                                "filled": False, "status": st, "order_id": cid,
+                                "error": o.get("status_message") or "Order rejected/cancelled",
+                            }
+                except Exception:
+                    pass
+                if len(resolved) >= len(child_ids):
+                    break
+
+                step_s = base_poll if poll_b <= 4 else (0.08 if poll_b <= 10 else 0.15)
+                time.sleep(step_s)
+
+            # Final authoritative snapshot check for any unresolved slices
+            if len(resolved) < len(child_ids):
+                try:
+                    ob = self.get_order_book(force=True) or []
+                    ob_by_id = {str(o.get("order_id") or "").strip(): o for o in ob if o.get("order_id")}
+                    for cid in child_ids:
+                        if cid in resolved:
+                            continue
+                        o = ob_by_id.get(cid)
+                        if o:
+                            st = str(o.get("status", "")).upper()
+                            if "COMP" in st or "TRAD" in st:
+                                resolved[cid] = {
+                                    "filled": True, "status": "COMPLETE", "order_id": cid,
+                                    "price": float(o.get("average_price") or o.get("price") or 0.0),
+                                    "filled_quantity": int(o.get("filled_quantity") or o.get("quantity") or 0),
+                                    "exchange_filled_time": o.get("order_timestamp") or _now_ist_ms_str(),
+                                }
+                            elif "REJ" in st or "CAN" in st:
+                                resolved[cid] = {
+                                    "filled": False, "status": st, "order_id": cid,
+                                    "error": o.get("status_message") or "Order rejected/cancelled",
+                                }
+                            else:
+                                resolved[cid] = {
+                                    "filled": False, "status": "OPEN", "is_open": True, "timed_out": True,
+                                    "order_id": cid, "price": float(o.get("price") or 0.0),
+                                    "error": "Order resting open on exchange",
+                                }
+                except Exception:
+                    pass
+
             child_f_qty = 0
             child_val = 0.0
-            all_filled = True
+            filled_ids = []
+            open_ids = []
+            failed_ids = []
             first_err = None
-            futs = [_ORDER_THREAD_POOL.submit(self.wait_for_order_fill, cid, timeout_sec, poll_interval_sec) for cid in child_ids]
-            for fut in futs:
-                res_c = fut.result()
-                if res_c.get("filled"):
-                    q = int(res_c.get("filled_quantity") or 0)
-                    p = float(res_c.get("price") or 0.0)
+            first_fill_ts = None
+            for cid in child_ids:
+                r = resolved.get(cid) or {"filled": False, "status": "TIMEOUT", "timed_out": True, "order_id": cid, "error": f"Timed out after {timeout_sec}s"}
+                if r.get("filled"):
+                    filled_ids.append(cid)
+                    q = int(r.get("filled_quantity") or 0)
+                    p = float(r.get("price") or 0.0)
                     child_f_qty += q
-                    child_val += (q * p)
-                else:
-                    all_filled = False
+                    child_val += (max(1, q) * p) if p > 0 else 0.0
+                    if not first_fill_ts and r.get("exchange_filled_time"):
+                        first_fill_ts = r.get("exchange_filled_time")
+                elif r.get("is_open") or r.get("timed_out") or r.get("status") in ("OPEN", "TIMEOUT", "TRIGGER PENDING"):
+                    open_ids.append(cid)
                     if not first_err:
-                        first_err = res_c.get("error") or res_c.get("status")
-            vwap = round(child_val / max(1, child_f_qty), 2) if child_f_qty > 0 else 0.0
+                        first_err = r.get("error") or r.get("status")
+                else:
+                    failed_ids.append(cid)
+                    if not first_err:
+                        first_err = r.get("error") or r.get("status")
+
+            all_filled = (len(filled_ids) == len(child_ids)) and len(child_ids) > 0
+            vwap = round(child_val / max(1, child_f_qty), 2) if child_f_qty > 0 and child_val > 0 else 0.0
+            if not all_filled and filled_ids and vwap <= 0:
+                prcs = [float(resolved[c].get("price") or 0.0) for c in filled_ids if float(resolved[c].get("price") or 0.0) > 0]
+                vwap = round(sum(prcs) / len(prcs), 2) if prcs else 0.0
+            agg_status = "COMPLETE" if all_filled else ("OPEN" if open_ids and not failed_ids else ("PARTIAL" if filled_ids else (resolved.get(child_ids[0], {}).get("status") or "TIMEOUT")))
             return {
                 "filled": all_filled,
-                "partial_filled": (not all_filled and child_f_qty > 0),
-                "status": "COMPLETE" if all_filled else ("PARTIAL" if child_f_qty > 0 else "FAILED"),
+                "partial_filled": (not all_filled and len(filled_ids) > 0),
+                "is_open": bool(open_ids and not failed_ids),
+                "timed_out": bool(open_ids and not failed_ids),
+                "status": agg_status,
                 "order_id": oid_str,
                 "price": vwap,
                 "filled_quantity": child_f_qty,
-                "error": first_err if not all_filled else None
+                "filled_order_ids": filled_ids,
+                "open_order_ids": open_ids,
+                "failed_order_ids": failed_ids,
+                "child_results": resolved,
+                "exchange_filled_time": first_fill_ts or _now_ist_ms_str(),
+                "error": first_err if not all_filled else None,
             }
 
         start_t = time.time()
@@ -2564,8 +2849,11 @@ class PaperBrokerAdapter(BaseBrokerAdapter):
         trigger_price: float = 0.0,
         tag: str = "straddle_algo",
         mkt_max_buffer_inr: Optional[float] = None,
+        **kwargs,
     ) -> Dict[str, Any]:
         with self._lock:
+            self._seq = getattr(self, "_seq", 0) + 1
+            seq_num = self._seq
             canonical_symbol = _resolve_kotak_trading_symbol(symbol, instrument_key)
             tick_size = get_tick_size_for_symbol(canonical_symbol, instrument_key)
             freeze_limit_qty = get_freeze_limit_for_symbol(canonical_symbol, instrument_key)
@@ -2618,7 +2906,7 @@ class PaperBrokerAdapter(BaseBrokerAdapter):
             init_status = ("TRIGGER PENDING" if "SL" in order_type.upper() else "OPEN") if is_adv else "COMPLETE"
 
             for s_idx, slice_qty in enumerate(slices):
-                order_id = f"PAPER_{int(time.time()*1000)}_{s_idx+1}"
+                order_id = f"PAPER_{int(time.time()*1000)}_{seq_num}_{s_idx+1}"
                 order_ids.append(order_id)
                 slice_label = f" [Slice {s_idx+1}/{len(slices)}]" if len(slices) > 1 else ""
                 init_msg = f"Resting on Paper Orderbook ({slice_qty} qty{slice_label})" if is_adv else f"Filled in Paper Simulation ({slice_qty} qty{slice_label})"
@@ -2688,6 +2976,7 @@ class PaperBrokerAdapter(BaseBrokerAdapter):
         price: Optional[float] = None,
         trigger_price: Optional[float] = None,
         order_type: Optional[str] = None,
+        **kwargs,
     ) -> Dict[str, Any]:
         if "," in str(order_id):
             oids = [o.strip() for o in str(order_id).split(",") if o.strip()]
@@ -2710,9 +2999,9 @@ class PaperBrokerAdapter(BaseBrokerAdapter):
                         o["quantity"] = int(quantity)
                     break
             self._write_json(self._orderbook_file, orders)
-            return {"success": True, "order_id": order_id, "message": "Paper order updated"}
+            return {"success": True, "all_success": True, "order_id": order_id, "message": "Paper order updated"}
 
-    def cancel_order(self, order_id: str) -> Dict[str, Any]:
+    def cancel_order(self, order_id: str, **kwargs) -> Dict[str, Any]:
         if "," in str(order_id):
             oids = [o.strip() for o in str(order_id).split(",") if o.strip()]
             child_res = [self.cancel_order(o) for o in oids]
@@ -2733,10 +3022,34 @@ class PaperBrokerAdapter(BaseBrokerAdapter):
             return {"success": True, "order_id": order_id, "message": "Paper order cancelled"}
 
     def get_order_status(self, order_id: str) -> Dict[str, Any]:
+        oid_str = str(order_id).strip()
+        if "," in oid_str:
+            child_ids = [c.strip() for c in oid_str.split(",") if c.strip()]
+            statuses = [self.get_order_status(c) for c in child_ids]
+            filled_ids = [s["order_id"] for s in statuses if s.get("filled")]
+            open_ids = [s["order_id"] for s in statuses if not s.get("filled") and "CANC" not in str(s.get("status", "")) and "REJ" not in str(s.get("status", ""))]
+            canc_ids = [s["order_id"] for s in statuses if "CANC" in str(s.get("status", ""))]
+            all_filled = bool(statuses and len(filled_ids) == len(child_ids))
+            tot_q = sum(int(s.get("quantity") or 0) for s in statuses if s.get("filled"))
+            tot_v = sum(int(s.get("quantity") or 0) * float(s.get("price") or 0.0) for s in statuses if s.get("filled") and float(s.get("price") or 0.0) > 0)
+            vwap = round(tot_v / max(1, tot_q), 2) if tot_q > 0 and tot_v > 0 else 0.0
+            agg_st = "COMPLETE" if all_filled else ("PARTIAL_FILL" if filled_ids and open_ids else ("CANCELLED" if canc_ids and not open_ids else "OPEN"))
+            return {
+                "status": agg_st,
+                "filled": all_filled,
+                "price": vwap,
+                "average_price": vwap,
+                "filled_quantity": tot_q,
+                "filled_order_ids": filled_ids,
+                "open_order_ids": open_ids,
+                "cancelled_order_ids": canc_ids,
+                "order_id": oid_str,
+                "child_statuses": statuses,
+            }
         with self._lock:
             orders = self._read_json(self._orderbook_file)
             for o in orders:
-                if str(o.get("order_id")) == str(order_id):
+                if str(o.get("order_id")) == oid_str:
                     st = str(o.get("status", "OPEN")).upper()
                     return {
                         "status": st,
@@ -2744,9 +3057,9 @@ class PaperBrokerAdapter(BaseBrokerAdapter):
                         "price": float(o.get("average_price") or o.get("price") or 0.0),
                         "trigger_price": float(o.get("trigger_price") or 0.0),
                         "quantity": int(o.get("quantity") or 0),
-                        "order_id": str(order_id)
+                        "order_id": oid_str
                     }
-            return {"status": "UNKNOWN", "order_id": str(order_id)}
+            return {"status": "UNKNOWN", "order_id": oid_str}
 
     def get_order_book(self, force: bool = False) -> List[Dict[str, Any]]:
         return self._read_json(self._orderbook_file)
@@ -2806,6 +3119,44 @@ class PaperBrokerAdapter(BaseBrokerAdapter):
     ) -> Dict[str, Any]:
         oid_str = str(order_id).strip()
         orders = self._read_json(self._orderbook_file)
+        if "," in oid_str:
+            child_ids = [c.strip() for c in oid_str.split(",") if c.strip()]
+            ob_map = {str(o.get("order_id")): o for o in orders if o.get("order_id")}
+            filled_ids = []
+            open_ids = []
+            failed_ids = []
+            tot_q = 0
+            tot_v = 0.0
+            for cid in child_ids:
+                m = ob_map.get(cid)
+                if not m:
+                    filled_ids.append(cid)
+                    continue
+                st = str(m.get("status", "COMPLETE")).upper()
+                if any(x in st for x in ("TRAD", "COMP", "FILL")):
+                    filled_ids.append(cid)
+                    q = int(m.get("filled_quantity") or m.get("quantity") or 0)
+                    p = float(m.get("average_price") or m.get("price") or 0.0)
+                    tot_q += q
+                    tot_v += (q * p) if p > 0 else 0.0
+                elif "CANC" in st or "REJ" in st:
+                    failed_ids.append(cid)
+                else:
+                    open_ids.append(cid)
+            all_filled = len(filled_ids) == len(child_ids) and len(child_ids) > 0
+            vwap = round(tot_v / max(1, tot_q), 2) if tot_q > 0 and tot_v > 0 else 0.0
+            agg_st = "COMPLETE" if all_filled else ("PARTIAL" if filled_ids else ("CANCELLED" if failed_ids else "OPEN"))
+            return {
+                "filled": all_filled,
+                "partial_filled": (not all_filled and len(filled_ids) > 0),
+                "status": agg_st,
+                "order_id": oid_str,
+                "price": vwap,
+                "filled_quantity": tot_q,
+                "filled_order_ids": filled_ids,
+                "open_order_ids": open_ids,
+                "failed_order_ids": failed_ids,
+            }
         matching = next((o for o in orders if str(o.get("order_id")) == oid_str), None)
         if matching:
             st = str(matching.get("status", "COMPLETE")).upper()
@@ -2816,6 +3167,7 @@ class PaperBrokerAdapter(BaseBrokerAdapter):
                 "status": st,
                 "order_id": oid_str,
                 "price": p,
+                "filled_quantity": int(matching.get("filled_quantity") or matching.get("quantity") or 0),
                 "data": matching,
             }
         return {"filled": True, "status": "COMPLETE", "order_id": oid_str, "price": 0.0}

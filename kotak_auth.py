@@ -42,6 +42,9 @@ def today_ist_str() -> str:
 _AUTH_LOCK = threading.Lock()
 _ACTIVE_CLIENT: Optional[NeoAPI] = None
 _LAST_LOGIN_ATTEMPT: float = 0.0
+_LAST_LOGIN_SUCCESS_TS: float = 0.0
+_LAST_USED_TOTP_STEP: int = 0
+_LAST_AUTH_ERROR_ALERT_TS: float = 0.0
 _COOLDOWN_SECONDS: float = 10.0
 _LAST_AUTH_ERROR: str = ""
 
@@ -138,19 +141,30 @@ def get_last_auth_error() -> str:
     return _LAST_AUTH_ERROR
 
 
-def _get_telegram_pref(category: str, default: bool = False) -> bool:
-    """Read Telegram notification category preference from straddle_state.json."""
+def _read_telegram_state() -> Dict[str, Any]:
+    """Read persisted Telegram settings & credentials from straddle_state.json."""
     try:
         state_file = getattr(config, "STRADDLE_STATE_FILE", None)
         if state_file and state_file.exists():
             with open(state_file, "r", encoding="utf-8") as f:
                 st = json.load(f)
-            tg = st.get("telegram_settings") or {}
-            if not tg.get("enabled", True):
-                return False
-            cats = tg.get("categories") or {}
-            if category in cats:
-                return bool(cats[category])
+            if isinstance(st, dict):
+                return st
+    except Exception:
+        pass
+    return {}
+
+
+def _get_telegram_pref(category: str, default: bool = False) -> bool:
+    """Read Telegram notification category preference from straddle_state.json."""
+    try:
+        st = _read_telegram_state()
+        tg = st.get("telegram_settings") or {}
+        if not tg.get("enabled", True):
+            return False
+        cats = tg.get("categories") or {}
+        if category in cats:
+            return bool(cats[category])
     except Exception:
         pass
     return default
@@ -173,10 +187,13 @@ def send_telegram_notification(message: str, category: str = "auth_events") -> b
     except Exception:
         pass
 
-    if not _get_telegram_pref(category, default=(category == "errors")):
+    default_on = category in ("errors", "auth_events")
+    if not _get_telegram_pref(category, default=default_on):
         return False
-    token = getattr(config, "TELEGRAM_BOT_TOKEN", "")
-    chat_id = getattr(config, "TELEGRAM_CHAT_ID", "")
+    st = _read_telegram_state()
+    tg = st.get("telegram_settings") or {}
+    token = str(tg.get("bot_token") or st.get("telegram_bot_token") or os.environ.get("TELEGRAM_BOT_TOKEN") or getattr(config, "TELEGRAM_BOT_TOKEN", "") or "").strip()
+    chat_id = str(tg.get("chat_id") or st.get("telegram_chat_id") or os.environ.get("TELEGRAM_CHAT_ID") or getattr(config, "TELEGRAM_CHAT_ID", "") or "").strip()
     if not token or not chat_id:
         return False
     try:
@@ -259,9 +276,10 @@ def _extract_neo_error(res: Any) -> str:
 
 def invalidate_session():
     """Clear memory client and cached session state on 401, 2FA, or token expiration."""
-    global _ACTIVE_CLIENT, _LAST_AUTH_ERROR
+    global _ACTIVE_CLIENT, _LAST_AUTH_ERROR, _LAST_LOGIN_SUCCESS_TS
     with _AUTH_LOCK:
         _ACTIVE_CLIENT = None
+        _LAST_LOGIN_SUCCESS_TS = 0.0
         _LAST_AUTH_ERROR = "Session expired or unauthorized (2FA required)"
         session = get_cached_session()
         session["is_authenticated"] = False
@@ -283,15 +301,16 @@ def is_session_active_for_today() -> bool:
     return is_client_trading_ready(_ACTIVE_CLIENT)
 
 
-def get_authenticated_client(force: bool = False) -> Optional[NeoAPI]:
+def get_authenticated_client(force: bool = False, force_relogin: bool = False) -> Optional[NeoAPI]:
     """
     Retrieve authenticated NeoAPI client instance with verified 2FA trading permissions.
     If session is missing, unauthenticated, or missing trade tokens, performs automated TOTP login + MPIN validation.
+    Guards against concurrent duplicate TOTP logins within the same 30s TOTP window (which caused false Telegram failure alerts).
     """
-    global _ACTIVE_CLIENT, _LAST_LOGIN_ATTEMPT, _LAST_AUTH_ERROR
+    global _ACTIVE_CLIENT, _LAST_LOGIN_ATTEMPT, _LAST_LOGIN_SUCCESS_TS, _LAST_USED_TOTP_STEP, _LAST_AUTH_ERROR_ALERT_TS, _LAST_AUTH_ERROR
 
     # Fast path: Zero-lock atomic read for parallel sub-millisecond order dispatch
-    if not force:
+    if not force and not force_relogin:
         cached = _ACTIVE_CLIENT
         if cached is not None and is_client_trading_ready(cached):
             if not _WARMUP_THREAD_STARTED:
@@ -299,8 +318,14 @@ def get_authenticated_client(force: bool = False) -> Optional[NeoAPI]:
             return cached
 
     with _AUTH_LOCK:
-        if not force and _ACTIVE_CLIENT is not None and is_client_trading_ready(_ACTIVE_CLIENT):
-            return _ACTIVE_CLIENT
+        # Even if force=True (e.g. concurrent startup threads or morning scheduler),
+        # never burn the same TOTP window twice if an active trading-ready client was just authenticated!
+        if not force_relogin and _ACTIVE_CLIENT is not None and is_client_trading_ready(_ACTIVE_CLIENT):
+            if (not force) or (time.time() - _LAST_LOGIN_SUCCESS_TS) < 45.0:
+                return _ACTIVE_CLIENT
+            # If caller passed force=True on an already trading-ready session from today, reuse it unless invalidated
+            if is_session_active_for_today():
+                return _ACTIVE_CLIENT
 
         creds = config.get_kotak_credentials()
         consumer_key = creds.get("consumer_key", "").strip()
@@ -355,76 +380,104 @@ def get_authenticated_client(force: bool = False) -> Optional[NeoAPI]:
 
         print(f"[{now_ist().strftime('%H:%M:%S')}] [KOTAK-AUTH] Initiating automated TOTP login for UCC: {ucc} (Mobile: {clean_mobile})...")
 
-        try:
-            # 1. Initialize NeoAPI with HTTP/2 pooling, ultra-responsive socket timeouts, and 3600s keepalive
-            client = NeoAPI(
-                consumer_key=consumer_key,
-                environment=env,
-                http2=True,
-                timeout=httpx.Timeout(connect=2.0, read=5.0, write=3.0, pool=2.0),
-                limits=httpx.Limits(max_connections=100, max_keepalive_connections=50, keepalive_expiry=3600.0)
-            )
+        last_exc: Optional[Exception] = None
+        for attempt in range(1, 3):
+            try:
+                # 1. Initialize NeoAPI with HTTP/2 pooling, ultra-responsive socket timeouts, and 3600s keepalive
+                client = NeoAPI(
+                    consumer_key=consumer_key,
+                    environment=env,
+                    http2=True,
+                    timeout=httpx.Timeout(connect=2.0, read=5.0, write=3.0, pool=2.0),
+                    limits=httpx.Limits(max_connections=100, max_keepalive_connections=50, keepalive_expiry=3600.0)
+                )
 
-            # 2. Generate live TOTP code via pyotp with network time synchronization
-            totp_clean = totp_key.replace(" ", "").upper()
-            drift = get_network_time_offset()
-            if abs(drift) > 3.0:
-                logger.info(f"[Kotak Auth] Clock skew detected ({drift:+.1f}s). Synchronizing TOTP generation with real server time.")
-            synced_now = datetime.datetime.fromtimestamp(time.time() + drift, tz=datetime.timezone.utc)
-            totp_code = pyotp.TOTP(totp_clean).at(synced_now)
+                # 2. Generate live TOTP code via pyotp with network time synchronization
+                totp_clean = totp_key.replace(" ", "").upper()
+                drift = get_network_time_offset()
+                if abs(drift) > 3.0:
+                    logger.info(f"[Kotak Auth] Clock skew detected ({drift:+.1f}s). Synchronizing TOTP generation with real server time.")
+                synced_epoch = time.time() + drift
+                cur_totp_step = int(synced_epoch // 30)
+                # If the exact same 30s TOTP code was already consumed on a prior login in this window,
+                # wait cleanly for the next 30s step when retrying (or if remaining <= 6s) so Kotak doesn't reject reused TOTP.
+                if _LAST_USED_TOTP_STEP == cur_totp_step and attempt > 1:
+                    rem_step_s = 30.2 - (synced_epoch % 30)
+                    if 0 < rem_step_s <= 12.0:
+                        time.sleep(rem_step_s)
+                        synced_epoch = time.time() + drift
+                        cur_totp_step = int(synced_epoch // 30)
+                synced_now = datetime.datetime.fromtimestamp(synced_epoch, tz=datetime.timezone.utc)
+                totp_code = pyotp.TOTP(totp_clean).at(synced_now)
 
-            # 3. Call totp_login (Step 1: View Access)
-            login_res = client.totp_login(
-                mobile_number=clean_mobile,
-                ucc=ucc,
-                totp=totp_code
-            )
-            logger.info(f"[Kotak Auth] Step 1 totp_login response: {login_res}")
+                # 3. Call totp_login (Step 1: View Access)
+                login_res = client.totp_login(
+                    mobile_number=clean_mobile,
+                    ucc=ucc,
+                    totp=totp_code
+                )
+                logger.info(f"[Kotak Auth] Step 1 totp_login response (attempt {attempt}): {login_res}")
 
-            login_err = _extract_neo_error(login_res)
-            view_token = getattr(client.configuration, "view_token", None)
-            if login_err or not view_token:
-                raise RuntimeError(f"TOTP Login failed: {login_err or 'No view token received from Kotak Neo'}")
+                login_err = _extract_neo_error(login_res)
+                view_token = getattr(client.configuration, "view_token", None)
+                if login_err or not view_token:
+                    raise RuntimeError(f"TOTP Login failed: {login_err or 'No view token received from Kotak Neo'}")
 
-            # 4. Call totp_validate with MPIN (Step 2: Full Trading Access / 2FA Validation)
-            val_res = client.totp_validate(mpin=mpin)
-            logger.info(f"[Kotak Auth] Step 2 totp_validate response: {val_res}")
+                _LAST_USED_TOTP_STEP = cur_totp_step
 
-            val_err = _extract_neo_error(val_res)
-            edit_token = getattr(client.configuration, "edit_token", None)
-            edit_sid = getattr(client.configuration, "edit_sid", None)
-            if val_err or not edit_token or not edit_sid:
-                raise RuntimeError(f"MPIN 2FA Validation failed: {val_err or 'No trade authorization token received from Kotak Neo (2FA incomplete)'}")
+                # 4. Call totp_validate with MPIN (Step 2: Full Trading Access / 2FA Validation)
+                val_res = client.totp_validate(mpin=mpin)
+                logger.info(f"[Kotak Auth] Step 2 totp_validate response (attempt {attempt}): {val_res}")
 
-            _ACTIVE_CLIENT = client
-            _LAST_AUTH_ERROR = ""
-            threading.Thread(target=warm_up_connection, args=(client,), daemon=True).start()
-            _start_connection_warmup_daemon()
+                val_err = _extract_neo_error(val_res)
+                edit_token = getattr(client.configuration, "edit_token", None)
+                edit_sid = getattr(client.configuration, "edit_sid", None)
+                if val_err or not edit_token or not edit_sid:
+                    raise RuntimeError(f"MPIN 2FA Validation failed: {val_err or 'No trade authorization token received from Kotak Neo (2FA incomplete)'}")
 
-            session_data = {
-                "is_authenticated": True,
-                "has_edit_token": bool(edit_token),
-                "has_edit_sid": bool(edit_sid),
-                "date": today_ist_str(),
-                "time": now_ist().strftime("%H:%M:%S"),
-                "ucc": ucc,
-                "mobile": mobile[-4:] if len(mobile) >= 4 else mobile,
-                "environment": env,
-                "last_success_ts": time.time()
-            }
-            save_cached_session(session_data)
+                _ACTIVE_CLIENT = client
+                _LAST_AUTH_ERROR = ""
+                _LAST_LOGIN_SUCCESS_TS = time.time()
+                threading.Thread(target=warm_up_connection, args=(client,), daemon=True).start()
+                _start_connection_warmup_daemon()
 
-            msg = "Kotak Neo Auto-Login Successful\nUCC: " + str(ucc) + "\nTime: " + now_ist().strftime("%d-%b-%Y %H:%M:%S IST")
-            send_telegram_notification(msg, category="auth_events")
-            print(f"[{now_ist().strftime('%H:%M:%S')}] [KOTAK-AUTH] Login successful! Session established with verified 2FA trading permissions.")
+                session_data = {
+                    "is_authenticated": True,
+                    "has_edit_token": bool(edit_token),
+                    "has_edit_sid": bool(edit_sid),
+                    "date": today_ist_str(),
+                    "time": now_ist().strftime("%H:%M:%S"),
+                    "ucc": ucc,
+                    "mobile": mobile[-4:] if len(mobile) >= 4 else mobile,
+                    "environment": env,
+                    "last_success_ts": _LAST_LOGIN_SUCCESS_TS
+                }
+                save_cached_session(session_data)
+
+                msg = "✅ Kotak Neo Auto-Login Successful\nUCC: " + str(ucc) + "\nTime: " + now_ist().strftime("%d-%b-%Y %H:%M:%S IST")
+                send_telegram_notification(msg, category="auth_events")
+                print(f"[{now_ist().strftime('%H:%M:%S')}] [KOTAK-AUTH] Login successful! Session established with verified 2FA trading permissions.")
+                return _ACTIVE_CLIENT
+
+            except Exception as e:
+                last_exc = e
+                _LAST_AUTH_ERROR = str(e)
+                logger.warning(f"[Kotak Auth] Auto-login attempt {attempt}/2 failed: {e}")
+                if attempt == 1:
+                    time.sleep(1.5)
+
+        # Only reach here if BOTH attempts failed; never emit false failure if another active client is already ready
+        if _ACTIVE_CLIENT is not None and is_client_trading_ready(_ACTIVE_CLIENT):
+            logger.info("[Kotak Auth] Existing trading-ready session preserved; suppressing transient re-auth failure alert.")
             return _ACTIVE_CLIENT
 
-        except Exception as e:
-            _LAST_AUTH_ERROR = str(e)
-            logger.error(f"[Kotak Auth] Auto-login failed: {e}")
-            err_msg = "🚨 Kotak Neo Auto-Login Failed\nError: " + str(e) + "\nTime: " + now_ist().strftime("%d-%b-%Y %H:%M:%S IST")
+        logger.error(f"[Kotak Auth] Auto-login failed after retries: {last_exc}")
+        now_err_ts = time.time()
+        if (now_err_ts - _LAST_AUTH_ERROR_ALERT_TS) >= 60.0:
+            _LAST_AUTH_ERROR_ALERT_TS = now_err_ts
+            err_msg = "🚨 Kotak Neo Auto-Login Failed\nError: " + str(last_exc) + "\nTime: " + now_ist().strftime("%d-%b-%Y %H:%M:%S IST")
             send_telegram_notification(err_msg, category="errors")
-            return None
+        return None
 
 
 def get_auth_status() -> Dict[str, Any]:
