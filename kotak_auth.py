@@ -15,6 +15,7 @@ import json
 import logging
 import threading
 import datetime
+import importlib.metadata
 from pathlib import Path
 from typing import Dict, Any, Optional
 
@@ -510,6 +511,23 @@ def get_authenticated_client(force: bool = False, force_relogin: bool = False) -
         return None
 
 
+_KOTAK_SDK_VERSION: Optional[str] = None
+
+
+def get_kotak_sdk_version() -> str:
+    """Return installed kotakneoapi package version cleanly."""
+    global _KOTAK_SDK_VERSION
+    if _KOTAK_SDK_VERSION is None:
+        try:
+            _KOTAK_SDK_VERSION = importlib.metadata.version("kotakneoapi")
+        except Exception:
+            try:
+                _KOTAK_SDK_VERSION = f"legacy:{importlib.metadata.version('neo_api_client')}"
+            except Exception:
+                _KOTAK_SDK_VERSION = "unknown"
+    return _KOTAK_SDK_VERSION
+
+
 def get_auth_status() -> Dict[str, Any]:
     """Return comprehensive status for Web UI and health monitoring."""
     creds = config.get_kotak_credentials()
@@ -534,6 +552,7 @@ def get_auth_status() -> Dict[str, Any]:
         "has_totp_key": bool(creds.get("totp_key")),
         "has_mpin": bool(creds.get("mpin")),
         "environment": creds.get("environment", "prod"),
+        "sdk_version": get_kotak_sdk_version(),
         "last_error": _LAST_AUTH_ERROR
     }
 

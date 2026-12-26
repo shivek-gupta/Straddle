@@ -2326,6 +2326,7 @@ def api_system_git_status():
             "head": head_res.stdout.strip(),
             "log": log_res.stdout.strip(),
             "status": status_res.stdout.strip(),
+            "sdk_version": kotak_auth.get_kotak_sdk_version(),
         }
         _GIT_STATUS_CACHE["ts"] = now_ts
         _GIT_STATUS_CACHE["data"] = payload
@@ -2338,6 +2339,7 @@ def api_system_git_status():
                 "head": fb.get("head") or "",
                 "log": f"Commit {(fb.get('head') or '--')[:8]} (git CLI unavailable: {e})",
                 "status": "",
+                "sdk_version": kotak_auth.get_kotak_sdk_version(),
                 "fallback": True,
                 "warning": str(e),
             }
@@ -2523,7 +2525,15 @@ def _execute_safe_git_pull_operation():
         except Exception as e_rest:
             out += f"\nNote restoring {rel}: {e_rest}"
 
-    # 4. Trigger fresh instrument synchronization in background post-reset
+    # 4. Ensure Kotak Neo Python SDK (>= 3.0.13) & systemd service unit stay synced
+    try:
+        sdk_note = _ensure_kotak_sdk_and_service_updated()
+        if sdk_note:
+            out += f"\n{sdk_note}"
+    except Exception as e_sdk:
+        logger.warning(f"[GitPull] Kotak SDK sync notice: {e_sdk}")
+
+    # 5. Trigger fresh instrument synchronization in background post-reset
     try:
         from instrument_sync import sync_instruments_from_kotak
         threading.Thread(target=sync_instruments_from_kotak, kwargs={"force": False}, daemon=True).start()
@@ -2531,6 +2541,69 @@ def _execute_safe_git_pull_operation():
         logger.warning(f"[GitPull] Post-reset instrument sync check: {e_sync}")
 
     return success, out
+
+
+def _parse_version_tuple(ver: str) -> tuple:
+    parts = []
+    for seg in str(ver or "").split("."):
+        num = ""
+        for ch in seg:
+            if ch.isdigit():
+                num += ch
+            else:
+                break
+        if num:
+            parts.append(int(num))
+    while len(parts) < 3:
+        parts.append(0)
+    return tuple(parts[:3])
+
+
+def _ensure_kotak_sdk_and_service_updated() -> str:
+    """Upgrade kotakneoapi to >=3.0.13 (removing legacy neo_api_client if found) and sync straddle.service on Linux."""
+    notes = []
+    import importlib.metadata
+    need_upgrade = False
+    try:
+        cur_ver = importlib.metadata.version("kotakneoapi")
+        if _parse_version_tuple(cur_ver) < (3, 0, 13):
+            need_upgrade = True
+    except Exception:
+        need_upgrade = True
+
+    for legacy_pkg in ("neo_api_client", "neo-api-client"):
+        try:
+            importlib.metadata.distribution(legacy_pkg)
+            subprocess.run([sys.executable, "-m", "pip", "uninstall", "-y", "neo_api_client"], capture_output=True, text=True, timeout=60)
+            notes.append("Uninstalled legacy neo_api_client.")
+            need_upgrade = True
+        except Exception:
+            pass
+
+    if need_upgrade:
+        cmd = [sys.executable, "-m", "pip", "install", "--upgrade", "kotakneoapi>=3.0.13"]
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+        if res.returncode != 0 and "externally-managed" in ((res.stderr or "") + (res.stdout or "")).lower():
+            res = subprocess.run(cmd + ["--break-system-packages"], capture_output=True, text=True, timeout=120)
+        if res.returncode == 0:
+            kotak_auth._KOTAK_SDK_VERSION = None
+            notes.append(f"Upgraded kotakneoapi to {kotak_auth.get_kotak_sdk_version()}.")
+            logger.info(f"[SDK-Updater] Upgraded kotakneoapi cleanly to {kotak_auth.get_kotak_sdk_version()}")
+        else:
+            err = (res.stderr or res.stdout or "").strip()[-300:]
+            notes.append(f"kotakneoapi upgrade warning: {err}")
+            logger.warning(f"[SDK-Updater] Upgrade warning: {err}")
+
+    if sys.platform.startswith("linux"):
+        try:
+            svc_src = config.PROJECT_ROOT / "straddle.service"
+            if svc_src.exists():
+                subprocess.run(["sudo", "-n", "cp", "-u", str(svc_src), "/etc/systemd/system/straddle.service"], capture_output=True, text=True, timeout=10)
+                subprocess.run(["sudo", "-n", "systemctl", "daemon-reload"], capture_output=True, text=True, timeout=10)
+        except Exception:
+            pass
+
+    return " ".join(notes)
 
 
 @app.route("/api/system/git_pull", methods=["POST"])
@@ -2642,6 +2715,22 @@ def init_services():
         Thread(target=_auto_git_sync_worker, daemon=True, name="AutoGitSyncWorker").start()
     except Exception as e:
         logger.warning(f"Could not start auto git sync worker: {e}")
+
+    if sys.platform.startswith("linux") and _parse_version_tuple(kotak_auth.get_kotak_sdk_version()) < (3, 0, 13):
+        def _bg_sdk_self_heal():
+            try:
+                note = _ensure_kotak_sdk_and_service_updated()
+                if "Upgraded kotakneoapi" in note:
+                    logger.info("[SDK-Updater] Restarting server so kotakneoapi>=3.0.13 takes effect...")
+                    time.sleep(1.5)
+                    try:
+                        subprocess.run(["sudo", "-n", "systemctl", "restart", "straddle"], timeout=10)
+                    except Exception:
+                        pass
+                    os.execv(sys.executable, [sys.executable] + sys.argv)
+            except Exception as ex_sdk:
+                logger.warning(f"[SDK-Updater] Background self-heal note: {ex_sdk}")
+        Thread(target=_bg_sdk_self_heal, daemon=True, name="KotakSdkUpdater").start()
 
     if sys.platform.startswith("linux"):
         app.config["HTTPS_BOOTSTRAP_STATUS"] = {"state": "pending"}
