@@ -566,9 +566,9 @@ class KotakNeoBrokerAdapter(BaseBrokerAdapter):
         self._ws_order_feed_thread: Optional[threading.Thread] = None
         _init_kotak_symbol_maps()
 
-    def _get_client(self):
+    def _get_client(self, allow_force: bool = True):
         c = kotak_auth.get_authenticated_client(force=False)
-        if c is None or not kotak_auth.is_client_trading_ready(c):
+        if (c is None or not kotak_auth.is_client_trading_ready(c)) and allow_force:
             c = kotak_auth.get_authenticated_client(force=True)
         if c is not None and kotak_auth.is_client_trading_ready(c):
             self._ensure_order_feed_started(c)
@@ -645,18 +645,23 @@ class KotakNeoBrokerAdapter(BaseBrokerAdapter):
                                     except Exception:
                                         continue
 
+                        t_ws_start = time.time()
                         asyncio.run(_consume())
-                        backoff = 1.0
+                        if (time.time() - t_ws_start) < 2.0:
+                            backoff = min(30.0, max(5.0, backoff * 1.5))
+                            time.sleep(backoff)
+                        else:
+                            backoff = 2.0
                     except Exception as e_of:
                         logger.debug(f"[Kotak OrderFeed WS] reconnect loop notice: {e_of}")
-                        time.sleep(backoff)
-                        backoff = min(15.0, backoff * 1.5)
+                        time.sleep(max(3.0, backoff))
+                        backoff = min(30.0, backoff * 1.5)
 
             self._ws_order_feed_thread = threading.Thread(target=_order_feed_runner, name="kotak_order_feed_ws", daemon=True)
             self._ws_order_feed_thread.start()
 
     def get_status(self) -> Dict[str, Any]:
-        client = self._get_client()
+        client = self._get_client(allow_force=False)
         status_info = kotak_auth.get_auth_status()
         is_ready = bool(client is not None and kotak_auth.is_client_trading_ready(client))
         return {
@@ -2090,7 +2095,7 @@ class KotakNeoBrokerAdapter(BaseBrokerAdapter):
         if not force and cache_age < max_age_sec:
             return list(self._order_book_cache) if getattr(self, "_order_book_cache", None) else []
 
-        client = self._get_client()
+        client = self._get_client(allow_force=False)
         if client is None:
             return []
 
@@ -2172,7 +2177,7 @@ class KotakNeoBrokerAdapter(BaseBrokerAdapter):
         if not force and (now_ts - getattr(self, "_positions_cache_ts", 0.0)) < 2.0:
             return list(self._positions_cache) if self._positions_cache else []
 
-        client = self._get_client()
+        client = self._get_client(allow_force=False)
         if client is None:
             return list(self._positions_cache) if self._positions_cache else []
 
@@ -2328,7 +2333,7 @@ class KotakNeoBrokerAdapter(BaseBrokerAdapter):
         if not force_refresh and (now_ts - getattr(self, "_funds_cache_ts", 0.0)) < 2.5:
             return self._funds_cache if self._funds_cache else {"available_margin": 0.0, "used_margin": 0.0, "net_cash": 0.0}
 
-        client = self._get_client()
+        client = self._get_client(allow_force=False)
         if client is None:
             return self._funds_cache if self._funds_cache else {"available_margin": 0.0, "used_margin": 0.0, "net_cash": 0.0}
 
@@ -2375,7 +2380,7 @@ class KotakNeoBrokerAdapter(BaseBrokerAdapter):
             return self._funds_cache or {"available_margin": 0.0, "used_margin": 0.0, "net_cash": 0.0}
 
     def get_live_quotes(self, instrument_tokens: List[str]) -> Dict[str, Any]:
-        client = self._get_client()
+        client = self._get_client(allow_force=False)
         if client is None or not instrument_tokens:
             return {}
 
@@ -2672,7 +2677,7 @@ class KotakNeoBrokerAdapter(BaseBrokerAdapter):
         to_date: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         """Retrieve authentic 1-minute (or other interval) historical candle bars directly from Kotak Neo."""
-        client = self._get_client()
+        client = self._get_client(allow_force=False)
         if not client:
             return []
         try:
@@ -2751,7 +2756,7 @@ class KotakNeoBrokerAdapter(BaseBrokerAdapter):
         trigger_price: float = 0.0,
     ) -> Dict[str, Any]:
         """Query Kotak Neo API for exact margin required for this order (30s in-memory cache)."""
-        client = self._get_client()
+        client = self._get_client(allow_force=False)
         if not client:
             return {"success": False, "margin_required": 0.0}
         try:

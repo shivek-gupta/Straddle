@@ -23,7 +23,12 @@
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link
         href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800;900&family=JetBrains+Mono:wght@400;500;600;700;800&display=swap"
-        rel="stylesheet">
+        rel="stylesheet" media="print" onload="this.media='all'">
+    <noscript>
+        <link
+            href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800;900&family=JetBrains+Mono:wght@400;500;600;700;800&display=swap"
+            rel="stylesheet">
+    </noscript>
     <link rel="stylesheet" href="/static/css/straddle.css?v=20261204_fix_v1">
     <style>
         .live-tick-pulse {
@@ -7068,17 +7073,36 @@
         }
 
         async function updateGitStatus() {
+            const badgeEl = document.getElementById("gitBranchBadge");
+            const branchEl = document.getElementById("gitModalBranch");
+            const commitEl = document.getElementById("gitModalCommit");
+            const logEl = document.getElementById("gitModalLog");
             try {
                 const res = await fetch("/api/system/git_status");
-                const d = await res.json();
-                if (d && d.branch) {
-                    document.getElementById("gitBranchBadge").textContent = d.branch;
-                    document.getElementById("gitModalBranch").textContent = d.branch;
-                    document.getElementById("gitModalCommit").textContent = (d.head || "").slice(0, 8);
-                    document.getElementById("gitModalLog").textContent = d.log || "No recent commits.";
+                let d = null;
+                try {
+                    d = await res.json();
+                } catch (_) {
+                    d = null;
+                }
+                if (res.ok && d && (d.branch || d.head)) {
+                    const branchText = d.branch || "main";
+                    const headText = (d.head || "--").slice(0, 8) || "--";
+                    if (badgeEl) badgeEl.textContent = branchText;
+                    if (branchEl) branchEl.textContent = branchText;
+                    if (commitEl) commitEl.textContent = headText;
+                    if (logEl) logEl.textContent = d.log || d.warning || "No recent commits.";
+                } else {
+                    const errMsg = (d && (d.error || d.warning)) || `HTTP ${res.status} while checking repository status`;
+                    if (branchEl) branchEl.textContent = "unavailable";
+                    if (commitEl) commitEl.textContent = "--";
+                    if (logEl) logEl.textContent = `Unable to load git log: ${errMsg}`;
                 }
             } catch (e) {
                 console.warn("Git status error:", e);
+                if (branchEl) branchEl.textContent = "unavailable";
+                if (commitEl) commitEl.textContent = "--";
+                if (logEl) logEl.textContent = `Unable to load git status: ${e && e.message ? e.message : "Network error"}`;
             }
         }
 

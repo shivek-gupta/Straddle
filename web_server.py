@@ -114,19 +114,49 @@ def service_worker():
     return Response("// no-op sw", mimetype="application/javascript")
 
 
+import gzip
+
+_COMPRESSIBLE_PREFIXES = ("text/html", "text/css", "application/javascript", "text/javascript", "application/json")
+
+
 @app.after_request
 def add_cache_headers(response):
     path = getattr(request, "path", "") or ""
     if path == "/manifest.json" or path.startswith("/static/icons/"):
         response.headers["Cache-Control"] = "public, max-age=86400"
-        return response
-    if path == "/sw.js":
+    elif path.startswith("/static/css/") or path.startswith("/static/js/"):
+        response.headers["Cache-Control"] = "no-cache"
+    elif path == "/sw.js":
         response.headers["Cache-Control"] = "no-cache"
         response.headers["Service-Worker-Allowed"] = "/"
         return response
-    response.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
-    response.headers["Pragma"] = "no-cache"
-    response.headers["Expires"] = "0"
+    else:
+        response.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
+        response.headers["Pragma"] = "no-cache"
+        response.headers["Expires"] = "0"
+
+    try:
+        if (
+            response.status_code == 200
+            and "Content-Encoding" not in response.headers
+            and "gzip" in (request.headers.get("Accept-Encoding", "") or "").lower()
+        ):
+            ctype = (response.headers.get("Content-Type", "") or "").lower()
+            if any(ctype.startswith(p) for p in _COMPRESSIBLE_PREFIXES):
+                if response.direct_passthrough:
+                    response.direct_passthrough = False
+                raw = response.get_data()
+                if raw and len(raw) > 1024:
+                    compressed = gzip.compress(raw, compresslevel=4)
+                    if len(compressed) < len(raw):
+                        response.set_data(compressed)
+                        response.headers["Content-Encoding"] = "gzip"
+                        response.headers["Content-Length"] = str(len(compressed))
+                        vary = response.headers.get("Vary", "")
+                        if "accept-encoding" not in vary.lower():
+                            response.headers["Vary"] = f"{vary}, Accept-Encoding".strip(", ")
+    except Exception:
+        pass
     return response
 
 
@@ -2244,21 +2274,76 @@ def api_straddle_market_depth():
 # SYSTEM, GIT UPDATES & ZERO DATA LOSS RESTORATION
 # ==========================================================
 
+_GIT_STATUS_CACHE: dict = {"ts": 0.0, "data": None}
+
+
+def _read_git_head_fallback() -> dict:
+    """Read local .git HEAD metadata without spawning subprocesses (fallback under FD pressure)."""
+    git_dir = os.path.join(str(config.PROJECT_ROOT), ".git")
+    head_path = os.path.join(git_dir, "HEAD")
+    branch = "main"
+    head_sha = ""
+    if os.path.exists(head_path):
+        with open(head_path, "r", encoding="utf-8", errors="ignore") as f:
+            head_raw = f.read().strip()
+        if head_raw.startswith("ref:"):
+            ref_rel = head_raw.split(":", 1)[1].strip()
+            branch = ref_rel.rsplit("/", 1)[-1] or "main"
+            ref_file = os.path.join(git_dir, *ref_rel.split("/"))
+            if os.path.exists(ref_file):
+                with open(ref_file, "r", encoding="utf-8", errors="ignore") as rf:
+                    head_sha = rf.read().strip()
+            else:
+                packed_refs = os.path.join(git_dir, "packed-refs")
+                if os.path.exists(packed_refs):
+                    with open(packed_refs, "r", encoding="utf-8", errors="ignore") as pf:
+                        for line in pf:
+                            if not line or line.startswith("#") or line.startswith("^"):
+                                continue
+                            parts = line.strip().split(" ")
+                            if len(parts) == 2 and parts[1] == ref_rel:
+                                head_sha = parts[0]
+                                break
+        else:
+            head_sha = head_raw
+    return {"branch": branch, "head": head_sha}
+
+
 @app.route("/api/system/git_status", methods=["GET"])
 def api_system_git_status():
+    now_ts = time.time()
+    cached = _GIT_STATUS_CACHE.get("data")
+    if isinstance(cached, dict) and (now_ts - float(_GIT_STATUS_CACHE.get("ts", 0.0) or 0.0)) < 10.0:
+        return jsonify(cached)
+
     try:
-        branch_res = subprocess.run(["git", "branch", "--show-current"], cwd=str(config.PROJECT_ROOT), capture_output=True, text=True)
-        head_res = subprocess.run(["git", "rev-parse", "HEAD"], cwd=str(config.PROJECT_ROOT), capture_output=True, text=True)
-        log_res = subprocess.run(["git", "log", "-n", "3", "--oneline"], cwd=str(config.PROJECT_ROOT), capture_output=True, text=True)
-        status_res = subprocess.run(["git", "status", "-s"], cwd=str(config.PROJECT_ROOT), capture_output=True, text=True)
-        return jsonify({
+        branch_res = subprocess.run(["git", "branch", "--show-current"], cwd=str(config.PROJECT_ROOT), capture_output=True, text=True, timeout=3.0)
+        head_res = subprocess.run(["git", "rev-parse", "HEAD"], cwd=str(config.PROJECT_ROOT), capture_output=True, text=True, timeout=3.0)
+        log_res = subprocess.run(["git", "log", "-n", "3", "--oneline"], cwd=str(config.PROJECT_ROOT), capture_output=True, text=True, timeout=3.0)
+        status_res = subprocess.run(["git", "status", "-s"], cwd=str(config.PROJECT_ROOT), capture_output=True, text=True, timeout=3.0)
+        payload = {
             "branch": branch_res.stdout.strip() or "main",
             "head": head_res.stdout.strip(),
             "log": log_res.stdout.strip(),
-            "status": status_res.stdout.strip()
-        })
+            "status": status_res.stdout.strip(),
+        }
+        _GIT_STATUS_CACHE["ts"] = now_ts
+        _GIT_STATUS_CACHE["data"] = payload
+        return jsonify(payload)
     except Exception as e:
-        return jsonify({"error": str(e)}), 500
+        try:
+            fb = _read_git_head_fallback()
+            payload = {
+                "branch": fb.get("branch") or "main",
+                "head": fb.get("head") or "",
+                "log": f"Commit {(fb.get('head') or '--')[:8]} (git CLI unavailable: {e})",
+                "status": "",
+                "fallback": True,
+                "warning": str(e),
+            }
+            return jsonify(payload)
+        except Exception as e2:
+            return jsonify({"branch": "unknown", "head": "", "log": f"Error: {e2}", "error": str(e2)}), 500
 
 
 @app.route("/api/system/git_commit_push", methods=["POST"])
@@ -2542,7 +2627,7 @@ def _auto_git_sync_worker():
                         os.execv(sys.executable, [sys.executable] + sys.argv)
         except Exception as e:
             logger.debug(f"[Auto-Updater] Check notice: {e}")
-        time.sleep(15)
+        time.sleep(45)
 
 
 def init_services():

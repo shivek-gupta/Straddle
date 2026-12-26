@@ -808,6 +808,7 @@ MCX_MORNING_ONLY_HOLIDAYS = {
 
 MARKET_HOLIDAYS_FILE = DATA_DIR / "market_holidays.json"
 _CUSTOM_HOLIDAYS_CACHE = {"mtime": 0.0, "data": {}}
+_HOLIDAY_RESULT_CACHE: dict = {}
 
 
 def _load_custom_market_holidays() -> dict:
@@ -821,6 +822,7 @@ def _load_custom_market_holidays() -> dict:
                     d = json.load(f)
                 if isinstance(d, dict):
                     _CUSTOM_HOLIDAYS_CACHE = {"mtime": mt, "data": d}
+                    _HOLIDAY_RESULT_CACHE.clear()
         return _CUSTOM_HOLIDAYS_CACHE["data"]
     except Exception:
         return {}
@@ -841,6 +843,11 @@ def get_market_holiday_name(dt=None, underlying: str = "NIFTY") -> str:
         return "Weekend (Exchange Closed)"
 
     key = normalize_underlying_key(underlying)
+    is_morn = dt.hour < 17
+    cache_key = (date_s, key, is_morn)
+    if cache_key in _HOLIDAY_RESULT_CACHE and not MARKET_HOLIDAYS_FILE.exists():
+        return _HOLIDAY_RESULT_CACHE[cache_key]
+
     is_mcx = key in (
         "CRUDEOIL", "CRUDEOILM", "NATURALGAS", "NATGASMINI",
         "GOLD", "GOLDM", "SILVER", "SILVERM", "COPPER",
@@ -848,28 +855,32 @@ def get_market_holiday_name(dt=None, underlying: str = "NIFTY") -> str:
     is_nse_com = key in ("CRUDEOIL_NSE", "CRUDEOILM_NSE")
     custom = _load_custom_market_holidays()
 
+    res = ""
     if is_mcx:
         custom_mcx = custom.get("mcx_full") if isinstance(custom.get("mcx_full"), dict) else {}
         if date_s in custom_mcx:
-            return str(custom_mcx[date_s])
-        if date_s in MCX_FULL_DAY_HOLIDAYS:
-            return MCX_FULL_DAY_HOLIDAYS[date_s]
-        custom_mcx_morn = custom.get("mcx_morning") if isinstance(custom.get("mcx_morning"), dict) else {}
-        morn_name = custom_mcx_morn.get(date_s) or MCX_MORNING_ONLY_HOLIDAYS.get(date_s)
-        if morn_name and dt.hour < 17:
-            return str(morn_name)
-        return ""
+            res = str(custom_mcx[date_s])
+        elif date_s in MCX_FULL_DAY_HOLIDAYS:
+            res = MCX_FULL_DAY_HOLIDAYS[date_s]
+        else:
+            custom_mcx_morn = custom.get("mcx_morning") if isinstance(custom.get("mcx_morning"), dict) else {}
+            morn_name = custom_mcx_morn.get(date_s) or MCX_MORNING_ONLY_HOLIDAYS.get(date_s)
+            if morn_name and is_morn:
+                res = str(morn_name)
+    else:
+        # NSE / BSE / NSE_COM
+        custom_nse = custom.get("nse_bse") if isinstance(custom.get("nse_bse"), dict) else {}
+        if date_s in custom_nse:
+            res = str(custom_nse[date_s])
+        elif date_s in NSE_BSE_HOLIDAYS:
+            res = NSE_BSE_HOLIDAYS[date_s]
+        elif is_nse_com and date_s in MCX_FULL_DAY_HOLIDAYS:
+            res = MCX_FULL_DAY_HOLIDAYS[date_s]
 
-    # NSE / BSE / NSE_COM
-    custom_nse = custom.get("nse_bse") if isinstance(custom.get("nse_bse"), dict) else {}
-    if date_s in custom_nse:
-        return str(custom_nse[date_s])
-    if date_s in NSE_BSE_HOLIDAYS:
-        # On NSE_COM, evening session behaves like NSE commodity; full holiday still closes it
-        return NSE_BSE_HOLIDAYS[date_s]
-    if is_nse_com and date_s in MCX_FULL_DAY_HOLIDAYS:
-        return MCX_FULL_DAY_HOLIDAYS[date_s]
-    return ""
+    if len(_HOLIDAY_RESULT_CACHE) > 256:
+        _HOLIDAY_RESULT_CACHE.clear()
+    _HOLIDAY_RESULT_CACHE[cache_key] = res
+    return res
 
 
 def is_market_holiday(dt=None, underlying: str = "NIFTY") -> bool:

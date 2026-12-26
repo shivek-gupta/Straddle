@@ -2805,7 +2805,8 @@ class StraddleManager:
                     "disable_web_page_preview": True
                 }).encode("utf-8")
                 req = urllib.request.Request(url, data=payload, headers={"Content-Type": "application/json"})
-                urllib.request.urlopen(req, timeout=5.0)
+                with urllib.request.urlopen(req, timeout=5.0) as _:
+                    pass
             except Exception as e:
                 # If Markdown parsing fails due to special characters, fallback to plain text
                 try:
@@ -2815,7 +2816,8 @@ class StraddleManager:
                         "disable_web_page_preview": True
                     }).encode("utf-8")
                     req_plain = urllib.request.Request(url, data=payload_plain, headers={"Content-Type": "application/json"})
-                    urllib.request.urlopen(req_plain, timeout=5.0)
+                    with urllib.request.urlopen(req_plain, timeout=5.0) as _:
+                        pass
                 except Exception as e2:
                     logger.debug(f"[Telegram Alert] Failed to dispatch notification: {e2}")
 
@@ -5067,15 +5069,21 @@ class StraddleManager:
         return None
 
     def get_all_strategies(self) -> List[Dict[str, Any]]:
+        def _strip_heavy(items: List[Any]) -> List[Dict[str, Any]]:
+            return [
+                {k: v for k, v in s.items() if k != "_pnl_history"}
+                for s in items if isinstance(s, dict)
+            ]
+
         acquired = _ENGINE_LOCK.acquire(timeout=0.5)
         if acquired:
             try:
                 if not self._strategies:
                     self._load_strategies()
-                return [dict(s) for s in self._strategies if isinstance(s, dict)]
+                return _strip_heavy(self._strategies)
             finally:
                 _ENGINE_LOCK.release()
-        return [dict(s) for s in getattr(self, "_strategies", []) if isinstance(s, dict)]
+        return _strip_heavy(getattr(self, "_strategies", []))
 
     def get_strategy(self, strategy_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
         if strategy_id:
@@ -5893,7 +5901,7 @@ class StraddleManager:
         except Exception as e_trim:
             logger.warning(f"[Auto-Trim Symmetry] Error trimming opposing legs: {e_trim}")
 
-    def get_effective_multiplier(self, strat: Dict[str, Any], is_re_entry: bool = False, lock_for_day: bool = False) -> int:
+    def get_effective_multiplier(self, strat: Dict[str, Any], is_re_entry: bool = False, lock_for_day: bool = False, allow_cached_stale: bool = False) -> int:
         """
         Determines the effective lot multiplier for a strategy:
         - If 'MANUAL': returns user-entered multiplier.
@@ -5921,7 +5929,7 @@ class StraddleManager:
         # Always prioritize live broker/paper available margin over any stale saved capital field
         available_capital = 0.0
         try:
-            funds = self.get_margin_overview()
+            funds = self.get_margin_overview(allow_cached_stale=allow_cached_stale)
             available_capital = float(funds.get("available_margin") or funds.get("available_cash") or 0.0)
         except Exception:
             available_capital = 0.0
@@ -6455,7 +6463,20 @@ class StraddleManager:
         now_ts = time.time()
         cached_resp = getattr(self, "_cached_open_positions_response", None)
         cached_ts = getattr(self, "_cached_open_positions_ts", 0.0)
-        if not force and cached_resp and (now_ts - cached_ts) < 1.0:
+        cache_age = now_ts - cached_ts
+        if not force and cached_resp:
+            if cache_age >= 1.5 and not getattr(self, "_open_positions_refresh_inflight", False):
+                self._open_positions_refresh_inflight = True
+
+                def _bg_refresh_positions():
+                    try:
+                        self.get_all_open_positions(force=True)
+                    except Exception:
+                        pass
+                    finally:
+                        self._open_positions_refresh_inflight = False
+
+                threading.Thread(target=_bg_refresh_positions, daemon=True, name="OpenPosBgRefresh").start()
             return dict(cached_resp)
 
         mode = self._state.get("execution_mode", "LIVE_BROKER")
@@ -16959,10 +16980,10 @@ class StraddleManager:
 
         mode = self._state.get("execution_mode", "LIVE_BROKER")
         
-        # Query broker adapter for live funds
+        # Query broker adapter for live funds using shared singleton adapter
         funds = {}
         try:
-            broker = KotakNeoBrokerAdapter()
+            broker = get_broker_adapter(mode or "LIVE_BROKER")
             funds = broker.get_funds()
         except Exception as e:
             logger.warning(f"Error querying live Kotak funds: {e}")
@@ -20809,15 +20830,59 @@ class StraddleManager:
                 logger.debug(f"Spot tick note: {e}")
             time.sleep(1.0)
 
+    def _compute_runner_sleep(self, base_interval: float) -> float:
+        """Keep 25ms precision for active/imminent strategies; throttle to 0.5s when idle or on holiday."""
+        try:
+            now_ist = datetime.now(IST)
+            state = getattr(self, "_state", None) or {}
+            if state.get("status") in ("TRADE_ACTIVE", "EXIT_PENDING", "PENDING"):
+                return base_interval
+
+            strategies = getattr(self, "_strategies", None) or []
+            now_hm = now_ist.hour * 60 + now_ist.minute
+            for s in strategies:
+                if not isinstance(s, dict):
+                    continue
+                if s.get("status") in ("TRADE_ACTIVE", "EXIT_PENDING", "PENDING") or s.get("_rt_positions"):
+                    return base_interval
+                legs = s.get("legs") or {}
+                if isinstance(legs, dict) and any(
+                    isinstance(lg, dict) and lg.get("status") in ("OPEN", "EXIT_PENDING", "PENDING")
+                    for lg in legs.values()
+                ):
+                    return base_interval
+                if not s.get("enabled") or s.get("status") in ("COMPLETED", "STOPPED", "EXITED"):
+                    continue
+                exch = str(s.get("exchange") or "NSE").upper()
+                if config.is_market_holiday(now_ist, exchange=exch):
+                    continue
+                end_hm = (23 * 60 + 55) if exch == "MCX" else (15 * 60 + 35)
+                if now_hm > end_hm:
+                    continue
+                st_str = str(s.get("start_time") or "09:20")
+                try:
+                    hh, mm = [int(p) for p in st_str.split(":")[:2]]
+                    start_hm = hh * 60 + mm
+                except Exception:
+                    return base_interval
+                if now_hm >= start_hm - 2:
+                    return base_interval
+            return max(base_interval, 0.5)
+        except Exception:
+            return base_interval
+
     def _runner_loop(self):
         logger.info("Straddle Engine background evaluation loop started (ultra-low latency).")
         cycle_interval = getattr(config, "EXECUTION_CYCLE_INTERVAL_SEC", 0.05)
         while not self._stop_event.is_set():
+            cycle_start = time.monotonic()
             try:
                 self._evaluate_cycle()
             except Exception as e:
                 logger.error(f"Error in straddle evaluation cycle: {e}")
-            time.sleep(cycle_interval)
+            sleep_sec = self._compute_runner_sleep(cycle_interval)
+            elapsed = time.monotonic() - cycle_start
+            time.sleep(max(0.005, sleep_sec - elapsed))
 
     def _resolve_ob_order_status(self, ob_lookup: Dict[str, Any], broker: BaseBrokerAdapter, oid_val: Any) -> Optional[Dict[str, Any]]:
         """Resolve aggregated order status for single or comma-separated multi-slice broker order IDs."""
@@ -23660,7 +23725,7 @@ class StraddleManager:
                     s["cushion_released_active"] = False
                 else:
                     try:
-                        s["effective_multiplier"] = self.get_effective_multiplier(s)
+                        s["effective_multiplier"] = self.get_effective_multiplier(s, allow_cached_stale=True)
                         s["effective_cushion_margin"] = self.get_effective_cushion_margin(s)
                     except Exception:
                         s["effective_multiplier"] = s.get("multiplier", 1)
@@ -23684,8 +23749,11 @@ class StraddleManager:
                 "order_api_running": self._state.get("order_api_running", True),
                 "execution_mode": self._state.get("execution_mode", "LIVE_BROKER"),
                 "broker_connected": self.is_broker_connected(),
-                "active_strategy": copy.deepcopy(active_strat) if active_strat else {},
-                "all_strategies": copy.deepcopy(list(self._strategies)),
+                "active_strategy": copy.deepcopy({k: v for k, v in active_strat.items() if k != "_pnl_history"}) if active_strat else {},
+                "all_strategies": copy.deepcopy([
+                    {k: v for k, v in s.items() if k != "_pnl_history"}
+                    for s in self._strategies if isinstance(s, dict)
+                ]),
                 "positions": copy.deepcopy(active_positions),
                 "closed_positions": copy.deepcopy(active_closed),
                 "re_execution_counts": reexec_counts,

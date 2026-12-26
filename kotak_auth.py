@@ -47,6 +47,21 @@ _LAST_USED_TOTP_STEP: int = 0
 _LAST_AUTH_ERROR_ALERT_TS: float = 0.0
 _COOLDOWN_SECONDS: float = 10.0
 _LAST_AUTH_ERROR: str = ""
+_CONSECUTIVE_AUTH_FAILURES: int = 0
+_NEXT_RETRY_ALLOWED_TS: float = 0.0
+
+
+def _close_neo_client(client: Optional[NeoAPI]) -> None:
+    """Safely close underlying httpx.Client connection pool to prevent socket/FD leaks."""
+    if client is None:
+        return
+    try:
+        rest_cli = getattr(getattr(client, "api_client", None), "rest_client", None)
+        sess = getattr(rest_cli, "session", None)
+        if sess is not None and hasattr(sess, "close"):
+            sess.close()
+    except Exception:
+        pass
 
 _WARMUP_THREAD_STARTED = False
 _WARMUP_LOCK = threading.Lock()
@@ -278,9 +293,11 @@ def invalidate_session():
     """Clear memory client and cached session state on 401, 2FA, or token expiration."""
     global _ACTIVE_CLIENT, _LAST_AUTH_ERROR, _LAST_LOGIN_SUCCESS_TS
     with _AUTH_LOCK:
+        old_cli = _ACTIVE_CLIENT
         _ACTIVE_CLIENT = None
         _LAST_LOGIN_SUCCESS_TS = 0.0
         _LAST_AUTH_ERROR = "Session expired or unauthorized (2FA required)"
+        _close_neo_client(old_cli)
         session = get_cached_session()
         session["is_authenticated"] = False
         session["has_edit_token"] = False
@@ -307,7 +324,7 @@ def get_authenticated_client(force: bool = False, force_relogin: bool = False) -
     If session is missing, unauthenticated, or missing trade tokens, performs automated TOTP login + MPIN validation.
     Guards against concurrent duplicate TOTP logins within the same 30s TOTP window (which caused false Telegram failure alerts).
     """
-    global _ACTIVE_CLIENT, _LAST_LOGIN_ATTEMPT, _LAST_LOGIN_SUCCESS_TS, _LAST_USED_TOTP_STEP, _LAST_AUTH_ERROR_ALERT_TS, _LAST_AUTH_ERROR
+    global _ACTIVE_CLIENT, _LAST_LOGIN_ATTEMPT, _LAST_LOGIN_SUCCESS_TS, _LAST_USED_TOTP_STEP, _LAST_AUTH_ERROR_ALERT_TS, _LAST_AUTH_ERROR, _CONSECUTIVE_AUTH_FAILURES, _NEXT_RETRY_ALLOWED_TS
 
     # Fast path: Zero-lock atomic read for parallel sub-millisecond order dispatch
     if not force and not force_relogin:
@@ -360,11 +377,14 @@ def get_authenticated_client(force: bool = False, force_relogin: bool = False) -
             logger.warning(f"[Kotak Auth] {_LAST_AUTH_ERROR}")
             return None
 
-        # Check cooldown to prevent hammering on repeated failures (only if client is already valid or attempted < 3s ago)
+        # Check cooldown & failure backoff to prevent hammering on repeated failures / leaking sockets
         now_ts = time.time()
-        if (now_ts - _LAST_LOGIN_ATTEMPT) < 3.0 and not force:
-            logger.info("[Kotak Auth] In cooldown period. Skipping login attempt.")
-            return _ACTIVE_CLIENT if is_client_trading_ready(_ACTIVE_CLIENT) else None
+        if not force_relogin:
+            if now_ts < _NEXT_RETRY_ALLOWED_TS:
+                return _ACTIVE_CLIENT if is_client_trading_ready(_ACTIVE_CLIENT) else None
+            if (now_ts - _LAST_LOGIN_ATTEMPT) < 3.0 and not force:
+                logger.info("[Kotak Auth] In cooldown period. Skipping login attempt.")
+                return _ACTIVE_CLIENT if is_client_trading_ready(_ACTIVE_CLIENT) else None
 
         _LAST_LOGIN_ATTEMPT = now_ts
         _LAST_AUTH_ERROR = ""
@@ -382,6 +402,7 @@ def get_authenticated_client(force: bool = False, force_relogin: bool = False) -
 
         last_exc: Optional[Exception] = None
         for attempt in range(1, 3):
+            client = None
             try:
                 # 1. Initialize NeoAPI with HTTP/2 pooling, ultra-responsive socket timeouts, and 3600s keepalive
                 client = NeoAPI(
@@ -389,7 +410,7 @@ def get_authenticated_client(force: bool = False, force_relogin: bool = False) -
                     environment=env,
                     http2=True,
                     timeout=httpx.Timeout(connect=2.0, read=5.0, write=3.0, pool=2.0),
-                    limits=httpx.Limits(max_connections=100, max_keepalive_connections=50, keepalive_expiry=3600.0)
+                    limits=httpx.Limits(max_connections=40, max_keepalive_connections=20, keepalive_expiry=300.0)
                 )
 
                 # 2. Generate live TOTP code via pyotp with network time synchronization
@@ -435,8 +456,13 @@ def get_authenticated_client(force: bool = False, force_relogin: bool = False) -
                 if val_err or not edit_token or not edit_sid:
                     raise RuntimeError(f"MPIN 2FA Validation failed: {val_err or 'No trade authorization token received from Kotak Neo (2FA incomplete)'}")
 
+                old_cli_prev = _ACTIVE_CLIENT
                 _ACTIVE_CLIENT = client
+                if old_cli_prev is not None and old_cli_prev is not client:
+                    _close_neo_client(old_cli_prev)
                 _LAST_AUTH_ERROR = ""
+                _CONSECUTIVE_AUTH_FAILURES = 0
+                _NEXT_RETRY_ALLOWED_TS = 0.0
                 _LAST_LOGIN_SUCCESS_TS = time.time()
                 threading.Thread(target=warm_up_connection, args=(client,), daemon=True).start()
                 _start_connection_warmup_daemon()
@@ -460,6 +486,7 @@ def get_authenticated_client(force: bool = False, force_relogin: bool = False) -
                 return _ACTIVE_CLIENT
 
             except Exception as e:
+                _close_neo_client(client)
                 last_exc = e
                 _LAST_AUTH_ERROR = str(e)
                 logger.warning(f"[Kotak Auth] Auto-login attempt {attempt}/2 failed: {e}")
@@ -471,7 +498,10 @@ def get_authenticated_client(force: bool = False, force_relogin: bool = False) -
             logger.info("[Kotak Auth] Existing trading-ready session preserved; suppressing transient re-auth failure alert.")
             return _ACTIVE_CLIENT
 
-        logger.error(f"[Kotak Auth] Auto-login failed after retries: {last_exc}")
+        _CONSECUTIVE_AUTH_FAILURES += 1
+        backoff_s = min(120.0, 15.0 * (2 ** min(3, _CONSECUTIVE_AUTH_FAILURES - 1)))
+        _NEXT_RETRY_ALLOWED_TS = time.time() + backoff_s
+        logger.error(f"[Kotak Auth] Auto-login failed after retries (backoff {backoff_s:.0f}s): {last_exc}")
         now_err_ts = time.time()
         if (now_err_ts - _LAST_AUTH_ERROR_ALERT_TS) >= 60.0:
             _LAST_AUTH_ERROR_ALERT_TS = now_err_ts
