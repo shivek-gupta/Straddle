@@ -11646,6 +11646,53 @@ input[type="checkbox"]:checked + .tradeable-toggle-switch .toggle-circle {
     border-color: rgba(255, 255, 255, 0.22) !important;
 }
 
+#straddleLogsModal .straddle-modal-dialog {
+    display: flex !important;
+    flex-direction: column !important;
+    max-height: 92dvh !important;
+}
+
+#straddleLogsModal .straddle-modal-body {
+    flex: 1 1 auto !important;
+    min-height: 200px !important;
+    max-height: none !important;
+    overflow-y: auto !important;
+    -webkit-overflow-scrolling: touch !important;
+}
+
+@media (max-width: 768px) {
+    #straddleLogsModal .audit-logs-modal-header {
+        padding: 8px 10px !important;
+        gap: 6px !important;
+    }
+
+    #straddleLogsModal .audit-logs-modal-header h3 {
+        font-size: 13px !important;
+    }
+
+    #straddleLogsModal .audit-header-actions {
+        width: 100%;
+        justify-content: flex-start;
+        gap: 4px !important;
+    }
+
+    #straddleLogsModal .audit-header-actions .straddle-btn {
+        min-height: 28px !important;
+        padding: 3px 7px !important;
+        font-size: 10.5px !important;
+    }
+
+    #straddleLogsModal #auditControlsSection {
+        max-height: 44dvh;
+        overflow-y: auto;
+        -webkit-overflow-scrolling: touch;
+    }
+
+    #straddleLogsModal .straddle-modal-body {
+        padding: 8px !important;
+    }
+}
+
 /* ==========================================================
    MOBILE VIEW POLISH & PWA STANDALONE SAFE-AREA (<= 768px)
    Strictly scoped to mobile viewports; desktop (> 768px) untouched.

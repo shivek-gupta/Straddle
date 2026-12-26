@@ -1908,6 +1908,9 @@ class KotakNeoBrokerAdapter(BaseBrokerAdapter):
                 }
             if st_u in ("rejected", "cancelled"):
                 rej_m = wu.get("rej_reason") or f"Order {st_u}"
+                rej_m_low = str(rej_m).lower()
+                if any(k in rej_m_low for k in ("adapter has been logged off", "adapter is logged off", "adapter is down", "adapter down")):
+                    rej_m = f"{rej_m} (Market Closed: Exchange Gateway is offline outside trading hours / on holidays)"
                 return {
                     "filled": False,
                     "status": st_u.upper(),
@@ -2007,8 +2010,9 @@ class KotakNeoBrokerAdapter(BaseBrokerAdapter):
                                     st = str(canc_it.get("ordSt", "")).lower()
                                     rej_msg = canc_it.get("rejRsn") or canc_it.get("rejLongDesc") or canc_it.get("rejShortDesc") or f"Order {st}"
                                     logger.warning(f"[Kotak Neo] Order {oid_str} not filled: status='{st}', reason='{rej_msg}'")
-                                    if "adapter has been logged off" in rej_msg.lower() or "adapter is logged off" in rej_msg.lower():
-                                        rej_msg = "Adapter has been Logged off (Market Closed: Exchange Gateway is offline outside trading hours / on weekends. Orders will execute when market opens)."
+                                    rej_low = str(rej_msg).lower()
+                                    if any(k in rej_low for k in ("adapter has been logged off", "adapter is logged off", "adapter is down", "adapter down")):
+                                        rej_msg = f"{rej_msg} (Market Closed: Exchange Gateway is offline outside trading hours / on holidays)"
                                     return {
                                         "filled": False,
                                         "status": st.upper(),

@@ -93,6 +93,9 @@
             }
         }
         syncSec8MultiplierBar();
+        if (!window._isPopulatingStraddleForm && typeof markStraddleSettingsDirty === "function") {
+            markStraddleSettingsDirty();
+        }
     }
 
     function syncSec8MultiplierBar() {
@@ -143,6 +146,9 @@
             onFormManualMultiplierChange(num);
         }
         syncSec8MultiplierBar();
+        if (!window._isPopulatingStraddleForm && typeof markStraddleSettingsDirty === "function") {
+            markStraddleSettingsDirty();
+        }
     }
 
     function syncSec8CushionMargin(val) {

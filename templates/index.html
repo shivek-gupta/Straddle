@@ -1467,7 +1467,8 @@
                                 <input type="text" id="cfgStrategyName" class="straddle-input"
                                     style="flex:1 1 160px; min-width:0; max-width:320px; font-size:13px; font-weight:700; color:#60a5fa;"
                                     placeholder="e.g. NIFTY 9:20 Short Straddle">
-                                <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap; min-width:0; max-width:100%;">
+                                <div
+                                    style="display:flex; align-items:center; gap:6px; flex-wrap:wrap; min-width:0; max-width:100%;">
                                     <span
                                         style="font-size:12px; font-weight:800; color:#94a3b8; text-transform:uppercase; letter-spacing:0.5px;">Underlying:</span>
                                     <select id="cfgStrategyUnderlying" class="straddle-select"
@@ -2500,13 +2501,15 @@
                                         <div style="display:flex; align-items:center; gap:4px; margin-top:6px; flex-wrap:wrap; max-width:100%;"
                                             onclick="event.stopPropagation()">
                                             <input type="number" id="cfgPremRangeMin" class="straddle-input"
-                                                style="flex:1 1 70px; min-width:0; font-weight:700; padding:4px 6px;" placeholder="Min ₹"
-                                                min="0" step="1" oninput="syncPremiumMatchingFieldStates()">
+                                                style="flex:1 1 70px; min-width:0; font-weight:700; padding:4px 6px;"
+                                                placeholder="Min ₹" min="0" step="1"
+                                                oninput="syncPremiumMatchingFieldStates()">
                                             <span
                                                 style="font-size:10px; font-weight:800; color:#64748b; padding:0 2px; white-space:nowrap;">TO</span>
                                             <input type="number" id="cfgPremRangeMax" class="straddle-input"
-                                                style="flex:1 1 70px; min-width:0; font-weight:700; padding:4px 6px;" placeholder="Max ₹"
-                                                min="0" step="1" oninput="syncPremiumMatchingFieldStates()">
+                                                style="flex:1 1 70px; min-width:0; font-weight:700; padding:4px 6px;"
+                                                placeholder="Max ₹" min="0" step="1"
+                                                oninput="syncPremiumMatchingFieldStates()">
                                         </div>
                                         <div style="display:flex; align-items:center; gap:4px; margin-top:6px;"
                                             onclick="event.stopPropagation()">
@@ -2541,18 +2544,21 @@
                                             <span id="badgeCombinedPrem"
                                                 style="font-size:9.5px; font-weight:700; color:#64748b; background:rgba(255,255,255,0.05); padding:1px 6px; border-radius:3px;">Off</span>
                                         </div>
-                                        <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap; max-width:100%;">
+                                        <div
+                                            style="display:flex; align-items:center; gap:8px; flex-wrap:wrap; max-width:100%;">
                                             <select id="cfgCombinedPremType" class="straddle-select"
                                                 style="flex:1 1 130px; min-width:0; max-width:165px; font-weight:700;"
                                                 onchange="syncPremiumMatchingFieldStates()">
                                                 <option value="Lower than" selected>Lower than (≤)</option>
                                                 <option value="Higher than">Higher than (≥)</option>
                                             </select>
-                                            <div style="display:flex; align-items:center; gap:4px; flex:1 1 110px; min-width:0;">
+                                            <div
+                                                style="display:flex; align-items:center; gap:4px; flex:1 1 110px; min-width:0;">
                                                 <span style="font-size:12px; color:#94a3b8; font-weight:700;">₹</span>
                                                 <input type="number" id="cfgCombinedPremVal" class="straddle-input"
-                                                    style="flex:1; min-width:0; font-weight:700;" placeholder="Threshold ₹" min="0"
-                                                    step="5" oninput="syncPremiumMatchingFieldStates()">
+                                                    style="flex:1; min-width:0; font-weight:700;"
+                                                    placeholder="Threshold ₹" min="0" step="5"
+                                                    oninput="syncPremiumMatchingFieldStates()">
                                             </div>
                                         </div>
                                         <div style="display:flex; align-items:center; gap:5px; margin-top:8px;">
@@ -3565,8 +3571,7 @@
                             <div style="display:flex; align-items:center; gap:10px;" onclick="event.stopPropagation()">
                                 <span id="badge_latcher_section"
                                     class="section-status-badge badge-disabled">DISABLED</span>
-                                <label class="quantiply-switch"
-                                    title="Enable / Disable Straddle Latcher Auto-Recenter">
+                                <label class="quantiply-switch" title="Enable / Disable Straddle Latcher Auto-Recenter">
                                     <input type="checkbox" id="cfgToggleLatcherSection"
                                         onchange="onToggleLatcherSection(this.checked)">
                                     <span class="quantiply-slider"></span>
@@ -3591,7 +3596,8 @@
                                         </div>
                                         <div style="font-size:11px; color:#94a3b8; margin-top:2px;">
                                             Automatically checks how far live ATM is from your open straddle and rolls
-                                            Both CE &amp; PE (or only CE / only PE) when distance breaches your safe band.
+                                            Both CE &amp; PE (or only CE / only PE) when distance breaches your safe
+                                            band.
                                         </div>
                                     </div>
                                     <div id="latcherLiveRulePreview"
@@ -3605,7 +3611,8 @@
                                     <!-- Card 1: Roll Style & Check Timing -->
                                     <div
                                         style="background:#06080d; border:1px solid rgba(255,255,255,0.08); border-radius:8px; padding:13px; display:flex; flex-direction:column; gap:10px;">
-                                        <div style="font-size:11.5px; font-weight:800; color:#fbbf24; letter-spacing:0.3px;">
+                                        <div
+                                            style="font-size:11.5px; font-weight:800; color:#fbbf24; letter-spacing:0.3px;">
                                             1. ROLL STYLE &amp; CHECK FREQUENCY
                                         </div>
 
@@ -3613,10 +3620,12 @@
                                             <label style="font-size:11px;">Which Leg(s) to Move (Roll Style):</label>
                                             <select id="cfgLatcherRollStyle" class="straddle-select"
                                                 onchange="onLatcherFieldChange()">
-                                                <option value="BOTH" selected>Move Both CE &amp; PE (Full Straddle)</option>
+                                                <option value="BOTH" selected>Move Both CE &amp; PE (Full Straddle)
+                                                </option>
                                                 <option value="CE_ONLY">Move Only CE</option>
                                                 <option value="PE_ONLY">Move Only PE</option>
-                                                <option value="UNTESTED_ONLY">Move Untested Leg Only (Winning Side)</option>
+                                                <option value="UNTESTED_ONLY">Move Untested Leg Only (Winning Side)
+                                                </option>
                                                 <option value="TESTED_ONLY">Move Tested Leg Only (ITM Side)</option>
                                             </select>
                                         </div>
@@ -3626,34 +3635,57 @@
                                                 <label style="font-size:11px;">Monitoring Mode:</label>
                                                 <select id="cfgLatcherCheckMode" class="straddle-select"
                                                     onchange="onLatcherFieldChange()">
-                                                    <option value="CLOCK_MINUTES" selected>Clock-Aligned (Minutes)</option>
+                                                    <option value="CLOCK_MINUTES" selected>Clock-Aligned (Minutes)
+                                                    </option>
                                                     <option value="SECONDS">Fast Interval (Seconds)</option>
                                                     <option value="CONTINUOUS">Continuous (Every Tick ~1s)</option>
                                                     <option value="ELAPSED_MINUTES">Elapsed Timer (Minutes)</option>
                                                 </select>
                                             </div>
                                             <div class="straddle-form-group" style="margin-bottom:0;">
-                                                <label id="lblLatcherIntervalUnit" style="font-size:11px;">Interval (Min):</label>
+                                                <label id="lblLatcherIntervalUnit" style="font-size:11px;">Interval
+                                                    (Min):</label>
                                                 <input type="number" id="cfgLatcherIntervalVal" class="straddle-input"
                                                     value="5" min="1" max="240" onchange="onLatcherFieldChange()">
                                             </div>
                                         </div>
 
                                         <div>
-                                            <div id="latcherQuickPresetsLabel" style="font-size:10px; color:#64748b; font-weight:700; margin-bottom:4px; display:inline-flex; align-items:center; gap:4px;">
+                                            <div id="latcherQuickPresetsLabel"
+                                                style="font-size:10px; color:#64748b; font-weight:700; margin-bottom:4px; display:inline-flex; align-items:center; gap:4px;">
                                                 Quick Cadence Presets:
                                             </div>
                                             <div style="display:flex; gap:4px; flex-wrap:wrap;">
-                                                <button type="button" class="straddle-btn btn-outline" style="padding:2px 7px; font-size:10px;" onclick="setLatcherQuickInterval('CONTINUOUS', 1)">Live</button>
-                                                <button type="button" class="straddle-btn btn-outline" style="padding:2px 7px; font-size:10px;" onclick="setLatcherQuickInterval('SECONDS', 5)">5s</button>
-                                                <button type="button" class="straddle-btn btn-outline" style="padding:2px 7px; font-size:10px;" onclick="setLatcherQuickInterval('SECONDS', 15)">15s</button>
-                                                <button type="button" class="straddle-btn btn-outline" style="padding:2px 7px; font-size:10px;" onclick="setLatcherQuickInterval('SECONDS', 30)">30s</button>
-                                                <button type="button" class="straddle-btn btn-outline" style="padding:2px 7px; font-size:10px;" onclick="setLatcherQuickInterval('CLOCK_MINUTES', 1)">1m</button>
-                                                <button type="button" class="straddle-btn btn-outline" style="padding:2px 7px; font-size:10px;" onclick="setLatcherQuickInterval('CLOCK_MINUTES', 5)">5m</button>
-                                                <button type="button" class="straddle-btn btn-outline" style="padding:2px 7px; font-size:10px;" onclick="setLatcherQuickInterval('CLOCK_MINUTES', 10)">10m</button>
-                                                <button type="button" class="straddle-btn btn-outline" style="padding:2px 7px; font-size:10px;" onclick="setLatcherQuickInterval('CLOCK_MINUTES', 15)">15m</button>
-                                                <button type="button" class="straddle-btn btn-outline" style="padding:2px 7px; font-size:10px;" onclick="setLatcherQuickInterval('CLOCK_MINUTES', 20)">20m</button>
-                                                <button type="button" class="straddle-btn btn-outline" style="padding:2px 7px; font-size:10px;" onclick="setLatcherQuickInterval('CLOCK_MINUTES', 30)">30m</button>
+                                                <button type="button" class="straddle-btn btn-outline"
+                                                    style="padding:2px 7px; font-size:10px;"
+                                                    onclick="setLatcherQuickInterval('CONTINUOUS', 1)">Live</button>
+                                                <button type="button" class="straddle-btn btn-outline"
+                                                    style="padding:2px 7px; font-size:10px;"
+                                                    onclick="setLatcherQuickInterval('SECONDS', 5)">5s</button>
+                                                <button type="button" class="straddle-btn btn-outline"
+                                                    style="padding:2px 7px; font-size:10px;"
+                                                    onclick="setLatcherQuickInterval('SECONDS', 15)">15s</button>
+                                                <button type="button" class="straddle-btn btn-outline"
+                                                    style="padding:2px 7px; font-size:10px;"
+                                                    onclick="setLatcherQuickInterval('SECONDS', 30)">30s</button>
+                                                <button type="button" class="straddle-btn btn-outline"
+                                                    style="padding:2px 7px; font-size:10px;"
+                                                    onclick="setLatcherQuickInterval('CLOCK_MINUTES', 1)">1m</button>
+                                                <button type="button" class="straddle-btn btn-outline"
+                                                    style="padding:2px 7px; font-size:10px;"
+                                                    onclick="setLatcherQuickInterval('CLOCK_MINUTES', 5)">5m</button>
+                                                <button type="button" class="straddle-btn btn-outline"
+                                                    style="padding:2px 7px; font-size:10px;"
+                                                    onclick="setLatcherQuickInterval('CLOCK_MINUTES', 10)">10m</button>
+                                                <button type="button" class="straddle-btn btn-outline"
+                                                    style="padding:2px 7px; font-size:10px;"
+                                                    onclick="setLatcherQuickInterval('CLOCK_MINUTES', 15)">15m</button>
+                                                <button type="button" class="straddle-btn btn-outline"
+                                                    style="padding:2px 7px; font-size:10px;"
+                                                    onclick="setLatcherQuickInterval('CLOCK_MINUTES', 20)">20m</button>
+                                                <button type="button" class="straddle-btn btn-outline"
+                                                    style="padding:2px 7px; font-size:10px;"
+                                                    onclick="setLatcherQuickInterval('CLOCK_MINUTES', 30)">30m</button>
                                             </div>
                                         </div>
                                     </div>
@@ -3661,7 +3693,8 @@
                                     <!-- Card 2: Distance Trigger & Target Offset -->
                                     <div
                                         style="background:#06080d; border:1px solid rgba(56,189,248,0.22); border-radius:8px; padding:13px; display:flex; flex-direction:column; gap:10px;">
-                                        <div style="font-size:11.5px; font-weight:800; color:#38bdf8; letter-spacing:0.3px;">
+                                        <div
+                                            style="font-size:11.5px; font-weight:800; color:#38bdf8; letter-spacing:0.3px;">
                                             2. DISTANCE BAND &amp; TARGET OFFSET
                                         </div>
 
@@ -3670,7 +3703,8 @@
                                                 <label style="font-size:11px;">Shift Trigger Rule:</label>
                                                 <select id="cfgLatcherComparator" class="straddle-select"
                                                     onchange="onLatcherFieldChange()">
-                                                    <option value="MORE_THAN" selected>More than (&gt; N strikes)</option>
+                                                    <option value="MORE_THAN" selected>More than (&gt; N strikes)
+                                                    </option>
                                                     <option value="AT_LEAST">At least (&gt;= N strikes)</option>
                                                 </select>
                                             </div>
@@ -3702,23 +3736,28 @@
 
                                         <div id="latcherSafeBandExample"
                                             style="font-size:10.5px; color:#94a3b8; background:rgba(15,23,42,0.8); border:1px solid rgba(255,255,255,0.06); border-radius:6px; padding:7px 9px; line-height:1.45;">
-                                            Example: If straddle is at <strong>7200</strong> (step 50), safe band is <strong>7100 – 7300</strong>. No shift until ATM hits <strong>7350</strong> or <strong>7050</strong>.
+                                            Example: If straddle is at <strong>7200</strong> (step 50), safe band is
+                                            <strong>7100 – 7300</strong>. No shift until ATM hits <strong>7350</strong>
+                                            or <strong>7050</strong>.
                                         </div>
                                     </div>
 
                                     <!-- Card 3: Emergency Bypass, Shift Cap & Guardrails -->
                                     <div
                                         style="background:#06080d; border:1px solid rgba(16,185,129,0.22); border-radius:8px; padding:13px; display:flex; flex-direction:column; gap:9px;">
-                                        <div style="font-size:11.5px; font-weight:800; color:#10b981; letter-spacing:0.3px;">
+                                        <div
+                                            style="font-size:11.5px; font-weight:800; color:#10b981; letter-spacing:0.3px;">
                                             3. EMERGENCY BYPASS, CAP &amp; SAFETY
                                         </div>
 
-                                        <div style="display:grid; grid-template-columns:1.25fr 0.75fr; gap:8px; align-items:end;">
+                                        <div
+                                            style="display:grid; grid-template-columns:1.25fr 0.75fr; gap:8px; align-items:end;">
                                             <label class="straddle-checkbox-label"
                                                 style="display:flex; align-items:center; gap:7px; cursor:pointer; padding-bottom:6px;">
                                                 <input type="checkbox" id="cfgLatcherEmergencyBypass" checked
                                                     onchange="onLatcherFieldChange()">
-                                                <span style="font-size:11px; font-weight:700; color:#f8fafc;">⚡ Instant Emergency Bypass</span>
+                                                <span style="font-size:11px; font-weight:700; color:#f8fafc;">⚡ Instant
+                                                    Emergency Bypass</span>
                                             </label>
                                             <div class="straddle-form-group" style="margin-bottom:0;">
                                                 <label style="font-size:10.5px;">At Strikes (&gt;=):</label>
@@ -3729,17 +3768,20 @@
                                         </div>
 
                                         <div style="display:grid; grid-template-columns:1fr 1fr 1fr; gap:8px;">
-                                            <div class="straddle-form-group" style="margin-bottom:0;" title="0 = Unlimited shifts; e.g. 5 = max 5 shifts, then only SL/Target apply">
+                                            <div class="straddle-form-group" style="margin-bottom:0;"
+                                                title="0 = Unlimited shifts; e.g. 5 = max 5 shifts, then only SL/Target apply">
                                                 <label style="font-size:10.5px;">Max Shifts (0=∞):</label>
                                                 <input type="number" id="cfgLatcherMaxShifts" class="straddle-input"
                                                     value="5" min="0" max="500" onchange="onLatcherFieldChange()">
                                             </div>
-                                            <div class="straddle-form-group" style="margin-bottom:0;" title="Minimum wait between two shifts">
+                                            <div class="straddle-form-group" style="margin-bottom:0;"
+                                                title="Minimum wait between two shifts">
                                                 <label style="font-size:10.5px;">Cooldown (sec):</label>
                                                 <input type="number" id="cfgLatcherCooldownSec" class="straddle-input"
                                                     value="15" min="0" max="3600" onchange="onLatcherFieldChange()">
                                             </div>
-                                            <div class="straddle-form-group" style="margin-bottom:0;" title="Hold outside band for X sec before rolling (0 = immediate)">
+                                            <div class="straddle-form-group" style="margin-bottom:0;"
+                                                title="Hold outside band for X sec before rolling (0 = immediate)">
                                                 <label style="font-size:10.5px;">Wick Hold (sec):</label>
                                                 <input type="number" id="cfgLatcherConfirmSec" class="straddle-input"
                                                     value="0" min="0" max="600" onchange="onLatcherFieldChange()">
@@ -3776,14 +3818,16 @@
                                             style="display:flex; align-items:center; gap:7px; cursor:pointer;">
                                             <input type="checkbox" id="cfgLatcherPauseReentry" checked
                                                 onchange="onLatcherFieldChange()">
-                                            <span style="font-size:11px; font-weight:700; color:#cbd5e1;">⏸ Pause Latcher until SL/Target Re-Entry completes</span>
+                                            <span style="font-size:11px; font-weight:700; color:#cbd5e1;">⏸ Pause
+                                                Latcher until SL/Target Re-Entry completes</span>
                                         </label>
 
                                         <label class="straddle-checkbox-label"
                                             style="display:flex; align-items:center; gap:7px; cursor:pointer;">
                                             <input type="checkbox" id="cfgLatcherRealignHedges" checked
                                                 onchange="onLatcherFieldChange()">
-                                            <span style="font-size:11px; font-weight:700; color:#cbd5e1;">🛡️ Auto-realign Associated Hedges if threshold breached</span>
+                                            <span style="font-size:11px; font-weight:700; color:#cbd5e1;">🛡️
+                                                Auto-realign Associated Hedges if threshold breached</span>
                                         </label>
                                     </div>
 
@@ -4759,20 +4803,29 @@
         <div id="straddleLogsModal" class="straddle-modal-backdrop" style="display:none;"
             onclick="if(event.target === this) closeStraddleLogsModal()">
             <div class="straddle-modal-dialog"
-                style="max-width:980px; width:95%; background:#090d16; border:1px solid rgba(255,255,255,0.12); border-radius:12px; box-shadow:0 25px 60px rgba(0,0,0,0.9); overflow:hidden;">
-                <!-- Header with Live Controls & Export Options -->
-                <div class="straddle-modal-header"
-                    style="display:flex; justify-content:space-between; align-items:center; padding:10px 16px; background:#060911; border-bottom:1px solid rgba(255,255,255,0.08); flex-wrap:wrap; gap:8px;">
-                    <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
+                style="max-width:980px; width:95%; background:#090d16; border:1px solid rgba(255,255,255,0.12); border-radius:12px; box-shadow:0 25px 60px rgba(0,0,0,0.9); overflow:hidden; display:flex; flex-direction:column; max-height:92vh; max-height:92dvh;">
+                <!-- Header with Live Controls, Collapse Button & Export Options -->
+                <div class="straddle-modal-header audit-logs-modal-header"
+                    style="display:flex; justify-content:space-between; align-items:center; padding:10px 14px; background:#060911; border-bottom:1px solid rgba(255,255,255,0.08); flex-wrap:wrap; gap:6px; flex-shrink:0;">
+                    <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
                         <h3
-                            style="margin:0; font-size:15px; font-weight:800; color:#f8fafc; display:inline-flex; align-items:center; gap:6px;">
+                            style="margin:0; font-size:14.5px; font-weight:800; color:#f8fafc; display:inline-flex; align-items:center; gap:6px;">
                             <span>📜</span> Straddle Algorithmic Execution Audit Logs
                         </h3>
                         <span id="auditLogCountBadge"
                             style="font-size:11px; font-weight:800; background:rgba(56,189,248,0.15); color:#38bdf8; border:1px solid rgba(56,189,248,0.4); padding:2px 8px; border-radius:9999px; font-family:var(--font-mono);">0
                             Events</span>
                     </div>
-                    <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
+                    <div class="audit-header-actions" style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
+                        <button type="button" class="straddle-btn btn-outline" id="btnCollapseAuditHeader"
+                            onclick="toggleAuditHeaderControls()"
+                            aria-expanded="true"
+                            aria-controls="auditControlsSection"
+                            style="padding:4px 9px; font-size:11px; font-weight:800; border-radius:5px; color:#fbbf24; border-color:rgba(245,158,11,0.45); background:rgba(245,158,11,0.1); cursor:pointer;"
+                            title="Collapse or expand filter controls to view more logs">
+                            <span id="iconCollapseAuditHeader">🔼</span>
+                            <span id="textCollapseAuditHeader">Collapse</span>
+                        </button>
                         <button type="button" class="straddle-btn btn-outline" id="btnToggleAuditLiveStream"
                             onclick="toggleAuditLiveStream()"
                             style="padding:4px 9px; font-size:11px; font-weight:800; border-radius:5px; color:#34d399; border-color:#10b981; background:rgba(16,185,129,0.12); cursor:pointer;"
@@ -4804,7 +4857,7 @@
                 </div>
 
                 <!-- Compact & Collapsible Audit Filter Bar -->
-                <div style="background:#0b101b; border-bottom:1px solid rgba(255,255,255,0.08);">
+                <div id="auditControlsSection" style="background:#0b101b; border-bottom:1px solid rgba(255,255,255,0.08); flex-shrink:0;">
                     <!-- Compact Summary Row (Always Visible) -->
                     <div
                         style="display:flex; justify-content:space-between; align-items:center; padding:6px 14px; gap:8px; flex-wrap:wrap;">
@@ -4987,7 +5040,7 @@
 
                 <!-- Modal Body with Scrollable Container -->
                 <div class="straddle-modal-body"
-                    style="background:#090d15; max-height:68vh; overflow-y:auto; font-family:var(--font-mono); font-size:12px; padding:12px;">
+                    style="background:#090d15; flex:1 1 auto; min-height:200px; overflow-y:auto; font-family:var(--font-mono); font-size:12px; padding:12px;">
                     <div id="straddleAuditLogsContainer" style="display:flex; flex-direction:column; gap:6px;">
                         <!-- Logs rendered dynamically -->
                     </div>
@@ -5561,9 +5614,11 @@
                             Use your Oracle Cloud HTTPS domain (e.g. DuckDNS/Cloudflare/Nginx SSL) on mobile &amp;
                             desktop.</li>
                         <li><b>Desktop Chrome:</b> Open <code>chrome://settings/performance</code> → add this site under
-                            <b>Always keep these sites active</b>.</li>
+                            <b>Always keep these sites active</b>.
+                        </li>
                         <li><b>Android:</b> Long-press the <b>StraddlePro</b> app icon → <b>App info</b> →
-                            <b>Battery</b> → select <b>Unrestricted</b>.</li>
+                            <b>Battery</b> → select <b>Unrestricted</b>.
+                        </li>
                         <li><b>iPhone (iOS 16.4+):</b> Open in Safari → Share → <b>Add to Home Screen</b>, then open the
                             installed icon and tap <b>Enable Push</b>.</li>
                     </ul>

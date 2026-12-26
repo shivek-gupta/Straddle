@@ -442,6 +442,21 @@ def send_web_push_notification(
     }
 
 
+_PUSH_DEDUP_LOCK = threading.Lock()
+_PUSH_DEDUP_CACHE: Dict[str, float] = {}
+_PUSH_BURST_TIMESTAMPS: List[float] = []
+
+
+def _normalize_push_dedup_text(text: str) -> str:
+    import re
+    s = str(text or "")
+    s = re.sub(r"\b\d{10,20}\b", "<OID>", s)
+    s = re.sub(r"\((?:Attempt|attempt)\s*\d+(?:/\d+)?\)", "", s)
+    s = re.sub(r"\b\d{2}:\d{2}:\d{2}(?:\.\d+)?\b", "<TIME>", s)
+    s = re.sub(r"₹\s*\d+(?:\.\d+)?", "₹<PX>", s)
+    return re.sub(r"\s+", " ", s).strip()[:160]
+
+
 def dispatch_web_push_async(
     title: str,
     body: str,
@@ -449,7 +464,25 @@ def dispatch_web_push_async(
     url: str = "/",
     tag: Optional[str] = None,
 ) -> None:
-    """Fire-and-forget threaded Web Push dispatch so trading execution is never blocked."""
+    """Fire-and-forget threaded Web Push dispatch with anti-blast deduplication & burst cap."""
+    now_ts = time.time()
+    is_err_cat = category in ("errors", "unexpected_cancellations")
+    if is_err_cat:
+        norm_key = f"{category}|{title}|{_normalize_push_dedup_text(body)}"
+        with _PUSH_DEDUP_LOCK:
+            last_sent = _PUSH_DEDUP_CACHE.get(norm_key, 0.0)
+            if (now_ts - last_sent) < 120.0:
+                return
+            # Global error push burst cap: max 5 error pushes per 60s
+            _PUSH_BURST_TIMESTAMPS[:] = [t for t in _PUSH_BURST_TIMESTAMPS if (now_ts - t) < 60.0]
+            if len(_PUSH_BURST_TIMESTAMPS) >= 5:
+                return
+            _PUSH_DEDUP_CACHE[norm_key] = now_ts
+            _PUSH_BURST_TIMESTAMPS.append(now_ts)
+            if len(_PUSH_DEDUP_CACHE) > 250:
+                for k_old in [k for k, v in _PUSH_DEDUP_CACHE.items() if (now_ts - v) >= 300.0]:
+                    _PUSH_DEDUP_CACHE.pop(k_old, None)
+
     threading.Thread(
         target=send_web_push_notification,
         kwargs={"title": title, "body": body, "category": category, "url": url, "tag": tag},

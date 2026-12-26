@@ -2868,6 +2868,49 @@ class StraddleManager:
         except Exception as e_tg_t:
             logger.debug(f"Trade Telegram alert error: {e_tg_t}")
 
+    @staticmethod
+    def _is_exchange_closed_error(err_msg: str) -> bool:
+        """Return True when broker rejection indicates the exchange / adapter is closed or offline."""
+        low = str(err_msg or "").lower()
+        return any(k in low for k in (
+            "adapter is down",
+            "adapter down",
+            "adapter has been logged off",
+            "adapter is logged off",
+            "market closed",
+            "market is closed",
+            "exchange is closed",
+            "exchange closed",
+            "exchange gateway is offline",
+            "market not open",
+            "outside trading hours",
+        ))
+
+    @classmethod
+    def _is_permanent_order_rejection(cls, err_msg: str) -> bool:
+        """Return True for non-transient order rejections that must halt auto-retries immediately."""
+        if cls._is_exchange_closed_error(err_msg):
+            return True
+        low = str(err_msg or "").lower()
+        return any(k in low for k in (
+            "margin exceeds",
+            "insufficient",
+            "does not currently support",
+            "disconnected in settings",
+            "not enabled for",
+        ))
+
+    @staticmethod
+    def _normalize_error_dedup_message(message: str) -> str:
+        """Strip volatile order IDs, attempt counters, timestamps, and prices so identical bursts deduplicate."""
+        s = str(message or "")
+        s = re.sub(r"\b\d{10,20}\b", "<OID>", s)
+        s = re.sub(r"\b(?:ORD|PAPER)_[A-Za-z0-9_]+\b", "<OID>", s)
+        s = re.sub(r"\((?:Attempt|attempt)\s*\d+(?:/\d+)?\)", "", s)
+        s = re.sub(r"\b\d{2}:\d{2}:\d{2}(?:\.\d+)?\b", "<TIME>", s)
+        s = re.sub(r"₹\s*\d+(?:\.\d+)?", "₹<PX>", s)
+        return re.sub(r"\s+", " ", s).strip()[:120]
+
     def send_telegram_error_alert(
         self,
         title: str,
@@ -2877,19 +2920,37 @@ class StraddleManager:
         error_code: Optional[str] = None,
         details: Optional[Dict] = None
     ):
-        """Dispatches an instant Quantiply-parity error alert with a 30-second deduplication cache."""
+        """Dispatches an instant error alert with normalized 180s deduplication and burst rate-limiting."""
         now = time.time()
-        dedup_key = f"{title}_{strategy_name}_{symbol}_{message[:60]}"
+        norm_msg = self._normalize_error_dedup_message(message)
+        dedup_key = f"{title}_{strategy_name}_{symbol}_{norm_msg}"
         if not hasattr(self, "_telegram_alert_cache"):
             self._telegram_alert_cache = {}
-        last_sent = self._telegram_alert_cache.get(dedup_key, 0)
-        if now - last_sent < 30.0:
-            return  # Suppress duplicate alert bursts within 30 seconds
+        if not hasattr(self, "_telegram_error_burst_ts"):
+            self._telegram_error_burst_ts = []
+        last_sent = self._telegram_alert_cache.get(dedup_key, 0.0)
+        if now - last_sent < 180.0:
+            return  # Suppress duplicate alert bursts for the same root error within 3 minutes
+
+        # Global anti-blast burst cap: max 5 distinct error alerts per 60s
+        self._telegram_error_burst_ts = [t for t in self._telegram_error_burst_ts if (now - t) < 60.0]
+        if len(self._telegram_error_burst_ts) >= 5:
+            last_mute_notice = float(getattr(self, "_telegram_burst_mute_notice_ts", 0.0))
+            if (now - last_mute_notice) >= 60.0:
+                self._telegram_burst_mute_notice_ts = now
+                self._send_telegram_alert(
+                    "⚠️ *[STRADDLE PRO ALERT THROTTLED]*\n"
+                    "High error alert rate detected — suppressing burst error alerts for 60s. Please inspect Audit Logs on dashboard.",
+                    category="errors",
+                )
+            return
+
         self._telegram_alert_cache[dedup_key] = now
+        self._telegram_error_burst_ts.append(now)
 
         # Prune old cache entries
         if len(self._telegram_alert_cache) > 200:
-            self._telegram_alert_cache = {k: v for k, v in self._telegram_alert_cache.items() if now - v < 60.0}
+            self._telegram_alert_cache = {k: v for k, v in self._telegram_alert_cache.items() if now - v < 300.0}
 
         strat_str = f"• *Algo:* `{strategy_name}`\n" if strategy_name else ""
         sym_str = f"• *Symbol:* `{symbol}`\n" if symbol else ""
@@ -5220,6 +5281,9 @@ class StraddleManager:
                     or bool(existing.get("_latcher_in_progress"))
                     or any(p.get("status") in ("OPEN", "LIVE OPEN", "EXIT_PENDING") for p in existing.get("positions", []))
                 )
+                prev_latcher_cfg = dict(existing.get("straddle_latcher") or {})
+                prev_mtm_tgt_type = str((existing.get("mtm_target") or {}).get("type") or "")
+                prev_mtm_tgt_enabled = bool((existing.get("mtm_target") or {}).get("enabled", True)) and bool(existing.get("mtm_enabled", True))
                 for k, v in strat_dict.items():
                     if k in runtime_protected_keys or str(k).startswith("_"):
                         continue
@@ -5229,8 +5293,31 @@ class StraddleManager:
 
                 # Ensure strat_dict points to the authoritative in-place dict
                 strat_dict = existing
-                if isinstance(strat_dict.get("latcher_state"), dict) and isinstance(strat_dict.get("straddle_latcher"), dict):
-                    strat_dict["latcher_state"]["max_shifts"] = int(strat_dict["straddle_latcher"].get("max_shifts", 5))
+                new_latcher_cfg = strat_dict.get("straddle_latcher") if isinstance(strat_dict.get("straddle_latcher"), dict) else {}
+                if isinstance(strat_dict.get("latcher_state"), dict) and new_latcher_cfg:
+                    strat_dict["latcher_state"]["max_shifts"] = int(new_latcher_cfg.get("max_shifts", 5))
+                if new_latcher_cfg != prev_latcher_cfg:
+                    strat_dict.pop("_latcher_last_bucket", None)
+                    strat_dict.pop("_latcher_last_check_ts", None)
+                    strat_dict.pop("_latcher_breach_since_ts", None)
+                    if not new_latcher_cfg.get("enabled"):
+                        lstate = strat_dict.setdefault("latcher_state", {})
+                        lstate["status"] = "INACTIVE"
+                        lstate["status_reason"] = "Latcher disabled"
+                        lstate["next_check_in_sec"] = None
+                    elif isinstance(strat_dict.get("latcher_state"), dict):
+                        strat_dict["latcher_state"]["max_shifts"] = int(new_latcher_cfg.get("max_shifts", 5))
+                        if float(new_latcher_cfg.get("cooldown_sec") or 0) <= 0:
+                            strat_dict.pop("_last_latcher_ts", None)
+
+                cur_mtm_tgt_cfg = strat_dict.get("mtm_target") or {}
+                cur_mtm_tgt_type = str(cur_mtm_tgt_cfg.get("type") or "")
+                cur_mtm_tgt_enabled = bool(cur_mtm_tgt_cfg.get("enabled", True)) and bool(strat_dict.get("mtm_enabled", True))
+                if (not cur_mtm_tgt_enabled and prev_mtm_tgt_enabled) or (cur_mtm_tgt_type != prev_mtm_tgt_type):
+                    strat_dict["_mtm_lock_triggered"] = False
+                    strat_dict["_mtm_locked_profit"] = None
+                    strat_dict.pop("mtm_locked_floor", None)
+
                 strat_dict["config_updated_at"] = time.time()
                 if "positions" not in strat_dict:
                     strat_dict["positions"] = []
@@ -5240,7 +5327,7 @@ class StraddleManager:
                 # -------------------------------------------------------------
                 # LIVE SETTINGS SYNCHRONIZATION FOR RUNNING POSITIONS:
                 # If this strategy has open positions, apply any updated settings
-                # immediately (SL, Target, Re-execution, Strikes, Hedges, etc.)
+                # immediately (SL, Target, TSL, Re-execution, Latcher, Strikes, Hedges, etc.)
                 # -------------------------------------------------------------
                 running_positions = strat_dict.get("positions", [])
                 legs_cfg = strat_dict.get("legs", [])
@@ -5248,6 +5335,7 @@ class StraddleManager:
                 broker = get_broker_adapter(mode) if (self.is_broker_connected() or mode == "PAPER_TRADING") else None
                 toggles = strat_dict.get("toggles") or {}
                 dyn_hedging_active = bool(toggles.get("dynamic_hedging", strat_dict.get("dynamic_hedging", True)))
+                live_sync_summaries = []
 
                 for pos in running_positions:
                     if pos.get("status") not in ("OPEN", "LIVE OPEN") or pos.get("_exit_in_progress"):
@@ -5260,10 +5348,11 @@ class StraddleManager:
                         or bool(pos.get("parent_leg_id"))
                     )
 
-                    # Match to strategy leg configuration
+                    # Match to strategy leg configuration (check config_leg_id / leg_id first for re-entered & latched legs)
                     pos_opt = (pos.get("option_type") or ("CE" if "CE" in str(pos.get("symbol", "")).upper() else "PE")).upper()
                     pos_side = str(pos.get("side", "SELL")).upper()
-                    matching_leg = next((l for l in legs_cfg if l.get("id") and l.get("id") == pos.get("id")), None)
+                    pos_cfg_ids = {x for x in (pos.get("config_leg_id"), pos.get("leg_id"), pos.get("id")) if x}
+                    matching_leg = next((l for l in legs_cfg if l.get("id") and l.get("id") in pos_cfg_ids), None)
                     if not matching_leg:
                         matching_leg = next((l for l in legs_cfg if str(l.get("option_type", "")).upper() == pos_opt and str(l.get("side", "")).upper() == pos_side), None)
                     if not matching_leg:
@@ -5291,30 +5380,42 @@ class StraddleManager:
                         pos["target_re_execute_type"] = matching_leg.get("target_re_execute_type")
 
                     # 2. Update Trailing SL parameters
-                    pos["tsl_type"] = matching_leg.get("tsl_type", pos.get("tsl_type", "None"))
-                    pos["tsl_profit_pts"] = float(matching_leg.get("tsl_profit_pts") or 0.0)
-                    pos["tsl_trail_pts"] = float(matching_leg.get("tsl_trail_pts") or 0.0)
+                    tsl_type_new = matching_leg.get("tsl_type", pos.get("tsl_type", "None"))
+                    pos["tsl_type"] = tsl_type_new
+                    if str(tsl_type_new).upper() == "NONE":
+                        pos["tsl_profit_pts"] = 0.0
+                        pos["tsl_trail_pts"] = 0.0
+                    else:
+                        pos["tsl_profit_pts"] = float(matching_leg.get("tsl_profit_pts") or 0.0)
+                        pos["tsl_trail_pts"] = float(matching_leg.get("tsl_trail_pts") or 0.0)
 
                     # 3. Update Associated Hedge config on main leg
                     if "associated_hedge" in matching_leg:
                         pos["associated_hedge"] = dict(matching_leg["associated_hedge"])
 
-                    # 4. Immediate Target & Stoploss recalculation
+                    # 4. Immediate Target & Stoploss recalculation (including disabling/zeroing)
                     ref_p = float(pos.get("reference_price") or pos.get("avg_ent_price", 0.0) or 0.0)
                     side_u = pos.get("side", "SELL").upper()
                     sl_changed = False
                     tgt_changed = False
+                    pos_sym = pos.get("symbol", "")
+                    pos_ikey = pos.get("instrument_key", "")
+                    pos_tick = get_tick_size_for_symbol(pos_sym, pos_ikey)
 
                     # Target calculation
                     tgt_val = matching_leg.get("target_value")
                     tgt_type = matching_leg.get("target_type", pos.get("target_type", "TGT: %"))
                     pos["target_type"] = tgt_type
                     pos["target_value"] = float(tgt_val or 0.0)
-                    if ref_p > 0 and tgt_val is not None and float(tgt_val) > 0 and str(tgt_type).upper() != "NONE":
+                    if str(tgt_type).upper() == "NONE" or tgt_val is None or float(tgt_val) <= 0:
+                        old_tgt = float(pos.get("target_price") or 0.0)
+                        pos["target_price"] = 0.0
+                        pos["target_type_label"] = "-"
+                        if old_tgt > 0:
+                            tgt_changed = True
+                            live_sync_summaries.append(f"{pos_sym} TGT=OFF")
+                    elif ref_p > 0:
                         tv = float(tgt_val)
-                        pos_sym = pos.get("symbol", "")
-                        pos_ikey = pos.get("instrument_key", "")
-                        pos_tick = get_tick_size_for_symbol(pos_sym, pos_ikey)
                         if "%" in tgt_type:
                             new_tgt = round_to_tick(ref_p * (1.0 - tv / 100.0) if side_u == "SELL" else ref_p * (1.0 + tv / 100.0), pos_tick, pos_sym, pos_ikey)
                             pos["target_type_label"] = f"TGT: {tv:.0f}%" if tv.is_integer() else f"TGT: {tv:.1f}%"
@@ -5325,19 +5426,28 @@ class StraddleManager:
                         old_tgt = float(pos.get("target_price") or 0.0)
                         if abs(new_tgt - old_tgt) > 0.01:
                             pos["target_price"] = new_tgt
+                            pos["_adv_tgt_exhausted"] = False
+                            pos["_adv_tgt_retry_count"] = 0
                             tgt_changed = True
-                            logger.info(f"[{strat_dict.get('name')}] Target price updated for {pos.get('symbol')}: {old_tgt} -> {new_tgt}")
+                            live_sync_summaries.append(f"{pos_sym} TGT=₹{new_tgt:.2f}")
+                            logger.info(f"[{strat_dict.get('name')}] Target price updated for {pos_sym}: {old_tgt} -> {new_tgt}")
 
                     # Stoploss calculation
                     sl_val = matching_leg.get("sl_value")
                     sl_type = matching_leg.get("sl_type", pos.get("sl_type", "SL: -%"))
                     pos["sl_type"] = sl_type
                     pos["sl_value"] = float(sl_val or 0.0)
-                    if ref_p > 0 and sl_val is not None and float(sl_val) > 0 and str(sl_type).upper() != "NONE":
+                    if str(sl_type).upper() == "NONE" or sl_val is None or float(sl_val) <= 0:
+                        old_sl = float(pos.get("sl_price") or 0.0)
+                        pos["sl_price"] = 0.0
+                        pos["original_sl_price"] = 0.0
+                        pos["sl_type_label"] = "-"
+                        pos["original_sl_label"] = "-"
+                        if old_sl > 0:
+                            sl_changed = True
+                            live_sync_summaries.append(f"{pos_sym} SL=OFF")
+                    elif ref_p > 0:
                         sv = float(sl_val)
-                        pos_sym = pos.get("symbol", "")
-                        pos_ikey = pos.get("instrument_key", "")
-                        pos_tick = get_tick_size_for_symbol(pos_sym, pos_ikey)
                         if "%" in sl_type:
                             new_sl = round_to_tick(ref_p * (1.0 + sv / 100.0) if side_u == "SELL" else ref_p * (1.0 - sv / 100.0), pos_tick, pos_sym, pos_ikey)
                             pos["sl_type_label"] = f"SL: -{sv:.0f}%" if sv.is_integer() else f"SL: -{sv:.1f}%"
@@ -5350,21 +5460,107 @@ class StraddleManager:
                             pos["sl_price"] = new_sl
                             pos["original_sl_price"] = new_sl
                             pos["original_sl_label"] = pos["sl_type_label"]
+                            pos["_adv_sl_exhausted"] = False
+                            pos["_adv_sl_retry_count"] = 0
                             sl_changed = True
-                            logger.info(f"[{strat_dict.get('name')}] SL price updated for {pos.get('symbol')}: {old_sl} -> {new_sl}")
+                            live_sync_summaries.append(f"{pos_sym} SL=₹{new_sl:.2f}")
+                            logger.info(f"[{strat_dict.get('name')}] SL price updated for {pos_sym}: {old_sl} -> {new_sl}")
 
-                    # 5. Advance Orders Synchronization on Broker
-                    target_placement = matching_leg.get("target_order_placement") or pos.get("target_order_placement")
-                    sl_placement = matching_leg.get("sl_order_placement") or pos.get("sl_order_placement")
+                    # 5. Advance Orders Synchronization on Broker (handles modify, place, disable, and placement switch)
+                    prev_tgt_placement = pos.get("target_order_placement")
+                    prev_sl_placement = pos.get("sl_order_placement")
+                    target_placement = matching_leg.get("target_order_placement") or prev_tgt_placement or "Keep with self"
+                    sl_placement = matching_leg.get("sl_order_placement") or prev_sl_placement or "Keep with self"
                     pos["target_order_placement"] = target_placement
                     pos["sl_order_placement"] = sl_placement
+                    if sl_placement in ("Place in advance", "With Broker", "BROKER") and prev_sl_placement not in ("Place in advance", "With Broker", "BROKER"):
+                        pos["_adv_sl_exhausted"] = False
+                        pos["_adv_sl_retry_count"] = 0
+                    if target_placement in ("Place in advance", "With Broker", "BROKER") and prev_tgt_placement not in ("Place in advance", "With Broker", "BROKER"):
+                        pos["_adv_tgt_exhausted"] = False
+                        pos["_adv_tgt_retry_count"] = 0
 
                     if broker and not pos.get("_margin_relief_in_progress") and not pos.get("_exit_in_progress"):
-                        if (pos.get("sl_broker_order_id") and sl_changed) or (sl_placement in ("Place in advance", "With Broker", "BROKER") and not pos.get("sl_broker_order_id") and not pos.get("_adv_sl_exhausted")):
-                            threading.Thread(target=self._place_advance_sl_order, args=(broker, pos, 0, True), daemon=True).start()
+                        adv_cfg_s = strat_dict.get("advanced_settings") or strat_dict.get("advanced") or {}
+                        sl_buf_pct = float(adv_cfg_s.get("exit_buffer_val") or adv_cfg_s.get("exit_buffer_value") or 5.0)
+                        if sl_buf_pct <= 0:
+                            sl_buf_pct = 5.0
 
-                        if (pos.get("target_broker_order_id") and tgt_changed) or (target_placement in ("Place in advance", "With Broker", "BROKER") and not pos.get("target_broker_order_id") and not pos.get("_adv_tgt_exhausted")):
-                            threading.Thread(target=self._place_advance_target_order, args=(broker, pos, 0, True), daemon=True).start()
+                        def _sync_live_broker_orders_bg(
+                            p_ref=pos,
+                            b_ref=broker,
+                            do_sl=sl_changed or (sl_placement != prev_sl_placement),
+                            do_tgt=tgt_changed or (target_placement != prev_tgt_placement),
+                            sl_pl=sl_placement,
+                            tgt_pl=target_placement,
+                            p_sym_s=pos_sym,
+                            p_ikey_s=pos_ikey,
+                            p_tick_s=pos_tick,
+                            s_u=side_u,
+                            buf_p=sl_buf_pct,
+                        ):
+                            try:
+                                if do_sl:
+                                    sl_is_adv = sl_pl in ("Place in advance", "With Broker", "BROKER")
+                                    cur_sl_px = float(p_ref.get("sl_price") or 0.0)
+                                    adv_sl_oid = str(p_ref.get("sl_broker_order_id") or "").strip()
+                                    if not sl_is_adv or cur_sl_px <= 0:
+                                        if adv_sl_oid:
+                                            self._cancel_leg_broker_orders(p_ref, b_ref, cancel_sl=True, cancel_target=False)
+                                        p_ref["sl_cancelled_unexpectedly"] = False
+                                        p_ref.pop("sl_placement_error", None)
+                                        p_ref.pop("sl_cancel_notice", None)
+                                    elif adv_sl_oid and not adv_sl_oid.startswith(("ORD_", "PAPER_")):
+                                        sl_side_b = "BUY" if s_u == "SELL" else "SELL"
+                                        lim_p = round_to_tick(
+                                            max(cur_sl_px + p_tick_s, cur_sl_px * (1.0 + buf_p / 100.0))
+                                            if sl_side_b == "BUY"
+                                            else min(max(p_tick_s, cur_sl_px - p_tick_s), cur_sl_px * (1.0 - buf_p / 100.0)),
+                                            p_tick_s, p_sym_s, p_ikey_s
+                                        )
+                                        m_res = b_ref.modify_order(
+                                            order_id=adv_sl_oid,
+                                            trigger_price=cur_sl_px,
+                                            price=lim_p,
+                                            order_type="SL",
+                                            quantity=None if "," in adv_sl_oid else p_ref.get("quantity"),
+                                            symbol=p_sym_s,
+                                            instrument_key=p_ikey_s,
+                                        )
+                                        if not (isinstance(m_res, dict) and m_res.get("all_success", m_res.get("success"))):
+                                            self._place_advance_sl_order(b_ref, p_ref, 0, True)
+                                    elif not p_ref.get("_adv_sl_exhausted"):
+                                        self._place_advance_sl_order(b_ref, p_ref, 0, True)
+
+                                if do_tgt:
+                                    tgt_is_adv = tgt_pl in ("Place in advance", "With Broker", "BROKER")
+                                    cur_tgt_px = float(p_ref.get("target_price") or 0.0)
+                                    adv_tgt_oid = str(p_ref.get("target_broker_order_id") or "").strip()
+                                    if not tgt_is_adv or cur_tgt_px <= 0:
+                                        if adv_tgt_oid:
+                                            self._cancel_leg_broker_orders(p_ref, b_ref, cancel_sl=False, cancel_target=True)
+                                        p_ref["target_cancelled_unexpectedly"] = False
+                                        p_ref.pop("target_placement_error", None)
+                                        p_ref.pop("target_cancel_notice", None)
+                                    elif adv_tgt_oid and not adv_tgt_oid.startswith(("ORD_", "PAPER_")):
+                                        m_res_t = b_ref.modify_order(
+                                            order_id=adv_tgt_oid,
+                                            price=cur_tgt_px,
+                                            quantity=None if "," in adv_tgt_oid else p_ref.get("quantity"),
+                                            symbol=p_sym_s,
+                                            instrument_key=p_ikey_s,
+                                        )
+                                        if not (isinstance(m_res_t, dict) and m_res_t.get("all_success", m_res_t.get("success"))):
+                                            self._place_advance_target_order(b_ref, p_ref, 0, True)
+                                    elif not p_ref.get("_adv_tgt_exhausted"):
+                                        self._place_advance_target_order(b_ref, p_ref, 0, True)
+                            except Exception as e_sync_bg:
+                                logger.warning(f"[Live Settings Sync] Broker order sync warning for {p_sym_s}: {e_sync_bg}")
+
+                        need_sl_sync = (sl_changed and sl_placement in ("Place in advance", "With Broker", "BROKER")) or (sl_changed and pos.get("sl_broker_order_id")) or (sl_placement != prev_sl_placement) or (sl_placement in ("Place in advance", "With Broker", "BROKER") and not pos.get("sl_broker_order_id") and not pos.get("_adv_sl_exhausted"))
+                        need_tgt_sync = (tgt_changed and target_placement in ("Place in advance", "With Broker", "BROKER")) or (tgt_changed and pos.get("target_broker_order_id")) or (target_placement != prev_tgt_placement) or (target_placement in ("Place in advance", "With Broker", "BROKER") and not pos.get("target_broker_order_id") and not pos.get("_adv_tgt_exhausted"))
+                        if need_sl_sync or need_tgt_sync:
+                            threading.Thread(target=_sync_live_broker_orders_bg, daemon=True).start()
 
                     # 6. Check Dynamic Hedging Realignment
                     if broker and dyn_hedging_active and "associated_hedge" in matching_leg:
@@ -5395,6 +5591,18 @@ class StraddleManager:
                                             args=(strat_dict, pos, h_pos, broker, reset_otm),
                                             daemon=True
                                         ).start()
+
+                if is_actively_trading and (live_sync_summaries or new_latcher_cfg != prev_latcher_cfg):
+                    extra_parts = list(live_sync_summaries)
+                    if new_latcher_cfg != prev_latcher_cfg:
+                        extra_parts.append(f"Latcher={'ON' if new_latcher_cfg.get('enabled') else 'OFF'}")
+                    self._log_event(
+                        f"[{strat_dict.get('name')}] ⚡ [Live Settings Sync] Applied immediately: {', '.join(extra_parts)}",
+                        level="INFO",
+                        strategy_name=strat_dict.get("name"),
+                        strategy_id=strat_dict.get("strategy_id"),
+                        underlying=und,
+                    )
 
                 # If user updated schedule / times:
                 chk = self.get_strategy_schedule_status(strat_dict)
@@ -7436,10 +7644,17 @@ class StraddleManager:
         now_sec = ist_now_dt.hour * 3600 + ist_now_dt.minute * 60 + ist_now_dt.second
         now_str = ist_now_dt.strftime("%H:%M:%S")
 
+        exec_mode = str(strat.get("execution_mode") or self._state.get("execution_mode", "LIVE_BROKER")).upper()
+        holiday_name = ""
+        if exec_mode == "LIVE_BROKER" and hasattr(config, "get_market_holiday_name"):
+            holiday_name = config.get_market_holiday_name(dt=ist_now_dt, underlying=und)
+        is_holiday = bool(holiday_name)
+
         is_positional = (str(strat.get("trade_type") or "Intraday").strip().upper() == "POSITIONAL")
         is_before_start = (now_sec < st_sec)
-        is_after_end = False if is_positional else (now_sec >= et_sec)
-        is_time_window = (now_sec >= st_sec) if is_positional else (st_sec <= now_sec < et_sec)
+        # Never fire AUTO END TIME exits on a live market holiday (exchange is closed; avoids ADAPTER-down loops)
+        is_after_end = False if (is_positional or is_holiday) else (now_sec >= et_sec)
+        is_time_window = False if is_holiday else ((now_sec >= st_sec) if is_positional else (st_sec <= now_sec < et_sec))
 
         # Check No Re-Entry After Cutoff (avoids taking entries / re-executions in last few minutes of algo)
         no_re_cfg = strat.get("no_reentry_after") or {}
@@ -7456,11 +7671,13 @@ class StraddleManager:
                     is_after_reentry_cutoff = True
 
         # Can this strategy initiate a new trade right now?
-        can_enter = is_enabled and is_day_scheduled and is_time_window and not is_after_reentry_cutoff
+        can_enter = is_enabled and is_day_scheduled and is_time_window and not is_after_reentry_cutoff and not is_holiday
 
         reason = "OK"
         if not is_enabled:
             reason = "Strategy is disabled"
+        elif is_holiday:
+            reason = f"Market Holiday ({holiday_name})"
         elif not is_day_scheduled:
             reason = f"Not scheduled for {today_name}"
         elif is_before_start:
@@ -7473,6 +7690,8 @@ class StraddleManager:
         return {
             "is_enabled": is_enabled,
             "is_day_scheduled": is_day_scheduled,
+            "is_market_holiday": is_holiday,
+            "holiday_name": holiday_name,
             "is_time_window": is_time_window,
             "is_before_start": is_before_start,
             "is_after_end": is_after_end,
@@ -10982,10 +11201,15 @@ class StraddleManager:
 
             legs_cfg = strat.get("legs", [])
             leg_cfg = None
-            if leg_id:
-                leg_cfg = next((l for l in legs_cfg if l.get("id") == leg_id), None)
+            pos_cfg_ids = {x for x in (pos.get("config_leg_id"), pos.get("leg_id"), pos.get("id"), leg_id) if x}
+            if pos_cfg_ids:
+                leg_cfg = next((l for l in legs_cfg if l.get("id") and l.get("id") in pos_cfg_ids), None)
             if not leg_cfg and pos_idx is not None and 0 <= pos_idx < len(legs_cfg):
                 leg_cfg = legs_cfg[pos_idx]
+            if not leg_cfg:
+                pos_opt_m = (pos.get("option_type") or ("CE" if "CE" in str(pos.get("symbol", "")).upper() else "PE")).upper()
+                pos_side_m = str(pos.get("side", "SELL")).upper()
+                leg_cfg = next((l for l in legs_cfg if str(l.get("option_type", "")).upper() == pos_opt_m and str(l.get("side", "")).upper() == pos_side_m), None)
 
             mode = strat.get("execution_mode") or self._state.get("execution_mode", "LIVE_BROKER")
             broker = get_broker_adapter(mode)
@@ -11353,6 +11577,8 @@ class StraddleManager:
 
             if pos.get("status") == "ERROR" and int(pos.get("quantity", 0)) > 0:
                 pos["status"] = "OPEN"
+                pos["_exit_retry_count"] = 0
+                pos["_last_exit_attempt_time"] = 0.0
                 pos.pop("error", None)
                 pos.pop("error_message", None)
                 pos["repair_needed"] = False
@@ -11363,6 +11589,7 @@ class StraddleManager:
                     strat["repair_needed"] = False
                 self._log_event(f"Restored error position {pos.get('symbol')} to OPEN status with updated parameters.", level="SUCCESS")
 
+            strat["config_updated_at"] = time.time()
             self._save_strategies()
             self._save_state()
             self._log_event(f"Updated live trade parameters for {pos['symbol']}: Lots={pos.get('lots')}, TGT={pos.get('target_price')}, SL={pos.get('sl_price')}")
@@ -12978,10 +13205,15 @@ class StraddleManager:
 
             legs_cfg = strat.get("legs", [])
             leg_cfg = None
-            if leg_id:
-                leg_cfg = next((l for l in legs_cfg if l.get("id") == leg_id), None)
+            pos_cfg_ids = {x for x in (pos.get("config_leg_id"), pos.get("leg_id"), pos.get("id"), leg_id) if x}
+            if pos_cfg_ids:
+                leg_cfg = next((l for l in legs_cfg if l.get("id") and l.get("id") in pos_cfg_ids), None)
             if not leg_cfg and pos_idx is not None and 0 <= pos_idx < len(legs_cfg):
                 leg_cfg = legs_cfg[pos_idx]
+            if not leg_cfg:
+                pos_opt_m = (pos.get("option_type") or ("CE" if "CE" in str(pos.get("symbol", "")).upper() else "PE")).upper()
+                pos_side_m = str(pos.get("side", "SELL")).upper()
+                leg_cfg = next((l for l in legs_cfg if str(l.get("option_type", "")).upper() == pos_opt_m and str(l.get("side", "")).upper() == pos_side_m), None)
 
             mode = strat.get("execution_mode") or self._state.get("execution_mode", "LIVE_BROKER")
             broker = get_broker_adapter(mode)
@@ -14498,21 +14730,35 @@ class StraddleManager:
                     return {"success": False, "error": pos["error"], "order_id": order_id, "remaining_qty": final_rem_qty}
 
             if fill_res and fill_res.get("status") in ("REJECTED", "CANCELLED", "FAILED"):
+                err_rej = str(fill_res.get("error") or "Exit order rejected by broker")
+                is_perm_rej = self._is_permanent_order_rejection(err_rej)
                 pos["status"] = "ERROR"
-                pos["error"] = fill_res.get("error") or "Exit order rejected by broker"
-                pos["error_message"] = f"[EXIT REJECTED] {pos['error']}"
+                pos["error"] = err_rej
+                pos["error_message"] = f"[EXIT REJECTED] {err_rej}"
                 pos["repair_needed"] = True
                 pos["_last_exit_attempt_time"] = time.time()
-                pos["_exit_retry_count"] = int(pos.get("_exit_retry_count") or 0) + 1
+                pos["_exit_retry_count"] = max(3, int(pos.get("_exit_retry_count") or 0) + 1) if is_perm_rej else (int(pos.get("_exit_retry_count") or 0) + 1)
                 pos["_exit_in_progress"] = False
-                self._log_event(f"Exit order {order_id} for {pos.get('symbol')} was REJECTED: {pos['error']} (Attempt {pos['_exit_retry_count']})", level="ERROR")
-                if "Margin Exceeds" in str(pos["error"]) or pos["_exit_retry_count"] >= 3:
-                    if strat:
-                        strat["status"] = "EXIT_FAILED"
-                        strat["enabled"] = False
-                        strat["_manual_reset"] = True
+                self._log_event(
+                    f"Exit order {order_id} for {pos.get('symbol')} was REJECTED: {err_rej} (Attempt {pos['_exit_retry_count']})",
+                    level="ERROR",
+                    strategy_name=strat_name,
+                    strategy_id=strat_id,
+                    underlying=pos.get("underlying") or (strat.get("underlying") if strat else None),
+                    details={"strategy_name": strat_name, "symbol": pos.get("symbol"), "order_id": order_id, "error": err_rej},
+                )
+                if is_perm_rej or pos["_exit_retry_count"] >= 3:
+                    sid_halt = pos.get("strategy_id") or strat_id or self._active_strategy_id
+                    strat_halt = strat or self.get_strategy(sid_halt)
+                    if strat_halt:
+                        strat_halt["status"] = "EXIT_FAILED"
+                        strat_halt["entry_error"] = f"[EXIT FAILED] {err_rej}"
+                        strat_halt["last_error"] = err_rej
+                        strat_halt["enabled"] = False
+                        strat_halt["_manual_reset"] = True
+                        strat_halt["repair_needed"] = True
                         self._save_strategies()
-                return {"success": False, "error": pos["error"], "order_id": order_id}
+                return {"success": False, "error": err_rej, "order_id": order_id}
 
             if mode == "LIVE_BROKER" and not is_urgent_exit and order_id and not order_id.startswith("ORD_") and not order_id.startswith("PAPER_") and not fill_res.get("filled"):
                 # Do NOT mark COMPLETE or trigger re-entry if broker exit is still unconfirmed!
@@ -14603,10 +14849,11 @@ class StraddleManager:
         else:
             err = str(order_res.get("error") or order_res.get("status_message") or "Broker order rejected")
             failed_oid = str(order_res.get("order_id") or ("261008000" + str(int(time.time()*1000))[-6:]))
+            is_perm_fail = self._is_permanent_order_rejection(err)
             pos["status"] = "ERROR"
             pos["_exit_in_progress"] = False
             pos["_last_exit_attempt_time"] = time.time()
-            pos["_exit_retry_count"] = int(pos.get("_exit_retry_count") or 0) + 1
+            pos["_exit_retry_count"] = max(3, int(pos.get("_exit_retry_count") or 0) + 1) if is_perm_fail else (int(pos.get("_exit_retry_count") or 0) + 1)
             pos["error"] = err
             pos["error_message"] = f"[EXIT FAILED] {err}"
             pos["avg_exit_price"] = 0.0
@@ -14615,7 +14862,7 @@ class StraddleManager:
             pos["repair_needed"] = True
             pos["order_id"] = failed_oid
             pos["exit_order_id"] = failed_oid
-            if "Margin Exceeds" in err or pos["_exit_retry_count"] >= 3:
+            if is_perm_fail or pos["_exit_retry_count"] >= 3:
                 if strat:
                     strat["status"] = "EXIT_FAILED"
                     strat["enabled"] = False
@@ -14661,12 +14908,17 @@ class StraddleManager:
                 strat["entry_error"] = f"[EXIT FAILED] {err}"
                 strat["last_error"] = err
                 strat["enabled"] = False
+                strat["_manual_reset"] = True
                 strat["repair_needed"] = True
+                self._save_strategies()
 
             self._log_event(
                 f"FAILED to exit {pos['symbol']} ({exit_side} {qty} Qty): {err}. Algo marked EXIT_FAILED.",
                 level="ERROR",
-                details=order_res,
+                strategy_name=strat_name,
+                strategy_id=strat_id,
+                underlying=pos.get("underlying") or (strat.get("underlying") if strat else None),
+                details={"strategy_name": strat_name, "symbol": pos.get("symbol"), "order_id": failed_oid, "error": err},
             )
             return {"success": False, "order_id": failed_oid, "error": err, "pos": pos}
 
@@ -14763,10 +15015,12 @@ class StraddleManager:
             cur_count = max(int(strat_counts.get(key_name, 0)), int(pos.get("target_re_count", 0)))
 
         re_type_u = str(re_type or "").upper()
-        is_re_enabled = any(k in re_type_u for k in ("RE EXECUTE", "RE ENTRY", "RE COST", "RE-EXECUTE", "RE-ENTRY"))
+        strat_toggles = authoritative_strat.get("toggles") or {}
+        strat_re_toggle = bool(strat_toggles.get("re_entry_active", authoritative_strat.get("re_entry_enabled", True)))
+        is_re_enabled = strat_re_toggle and any(k in re_type_u for k in ("RE EXECUTE", "RE ENTRY", "RE COST", "RE-EXECUTE", "RE-ENTRY"))
 
         self._log_event(
-            f"[{strat.get('name')}] Re-Execution evaluation for {pos.get('symbol')} ({trigger} hit): re_type='{re_type_u}', {opt_type} {trigger} count={cur_count}/{re_max}, enabled={is_re_enabled}"
+            f"[{strat.get('name')}] Re-Execution evaluation for {pos.get('symbol')} ({trigger} hit): re_type='{re_type_u}', toggle={strat_re_toggle}, {opt_type} {trigger} count={cur_count}/{re_max}, enabled={is_re_enabled}"
         )
 
         # Check 'No Re-Entry After' cutoff condition (AlgoTest Parity)
@@ -15058,10 +15312,54 @@ class StraddleManager:
                     )
 
                 chk_w2 = self.get_strategy_schedule_status(strat)
+                # Re-read authoritative live strategy settings right before placing re-entry order
+                # so any changes made during wait (re-entry toggle, count, trigger filter, strike, no_reentry_after) apply immediately!
+                live_auth_strat = (self.get_strategy(strat_id) if strat_id else None) or strat
+                live_toggles_w2 = live_auth_strat.get("toggles") or {}
+                live_re_toggle_w2 = bool(live_toggles_w2.get("re_entry_active", live_auth_strat.get("re_entry_enabled", True)))
+                live_legs_w2 = live_auth_strat.get("legs") or []
+                live_leg_w2 = next((l for l in live_legs_w2 if l.get("id") and l.get("id") in (pos.get("leg_id"), pos.get("id"), pos.get("config_leg_id"))), None)
+                if not live_leg_w2:
+                    live_leg_w2 = next((l for l in live_legs_w2 if str(l.get("option_type", "")).upper() == opt_type.upper() and str(l.get("side", "")).upper() == str(pos.get("side", "SELL")).upper()), None)
+                if live_leg_w2:
+                    leg_cfg = live_leg_w2
+                    if leg_cfg.get("strike_selection"):
+                        strike_sel = str(leg_cfg.get("strike_selection"))
+                    live_re_type_w2 = str((leg_cfg.get("sl_re_execute_type") if trigger.upper() == "STOPLOSS" else leg_cfg.get("target_re_execute_type")) or re_type_u).upper()
+                    live_re_max_raw = leg_cfg.get("sl_re_execute_count") if trigger.upper() == "STOPLOSS" else leg_cfg.get("target_re_execute_count")
+                    try:
+                        live_re_max_w2 = int(live_re_max_raw) if (live_re_max_raw is not None and live_re_max_raw != "") else re_max
+                    except Exception:
+                        live_re_max_w2 = re_max
+                    live_re_type_enabled = any(k in live_re_type_w2 for k in ("RE EXECUTE", "RE ENTRY", "RE COST", "RE-EXECUTE", "RE-ENTRY"))
+                    if not live_re_toggle_w2 or not live_re_type_enabled or cur_count >= live_re_max_w2:
+                        self._log_event(
+                            f"[{strat.get('name')}] ⛔ Re-entry cancelled by live settings update (toggle={live_re_toggle_w2}, type={live_re_type_w2}, count={cur_count}/{live_re_max_w2}).",
+                            level="INFO"
+                        )
+                        self._auto_square_off_associated_hedge(strat, pos, broker, reason="Re-entry disabled by live settings update")
+                        return
+                elif not live_re_toggle_w2:
+                    self._log_event(f"[{strat.get('name')}] ⛔ Re-entry cancelled: Re-entry toggle turned OFF.", level="INFO")
+                    self._auto_square_off_associated_hedge(strat, pos, broker, reason="Re-entry toggle turned OFF")
+                    return
+
+                live_no_re_w2 = live_auth_strat.get("no_reentry_after") or {}
+                live_adv_w2 = live_auth_strat.get("advanced_settings") or live_auth_strat.get("advanced") or {}
+                live_no_re_en_w2 = bool(live_no_re_w2.get("enabled", live_adv_w2.get("no_reentry_after_enabled", False)))
+                live_no_re_t_w2 = str(live_no_re_w2.get("time") or live_adv_w2.get("no_reentry_after_time") or live_adv_w2.get("re_entry_before_time") or "").strip()
+                if live_no_re_en_w2 and live_no_re_t_w2:
+                    c_sec_w2 = parse_time_to_seconds(live_no_re_t_w2, -1)
+                    now_s_w2 = now_ist().hour * 3600 + now_ist().minute * 60 + now_ist().second
+                    if c_sec_w2 > 0 and now_s_w2 >= c_sec_w2:
+                        self._log_event(f"[{strat.get('name')}] ⛔ Re-entry blocked by updated No Re-Entry After cutoff ({live_no_re_t_w2}).", level="INFO")
+                        self._auto_square_off_associated_hedge(strat, pos, broker, reason=f"No Re-Entry After cutoff ({live_no_re_t_w2})")
+                        return
+
                 et_w2_sec = chk_w2.get("et_sec", 15 * 3600 + 29 * 60 + 50)
                 now_sec_w2 = now_ist().hour * 3600 + now_ist().minute * 60 + now_ist().second
                 strat_active_w2 = (strat.get("status") == "TRADE_ACTIVE") or bool(strat.get("enabled", False))
-                can_enter_w2 = (chk_w2.get("can_enter", False) or (strat_active_w2 and not chk_w2.get("is_after_end", False) and chk_w2.get("is_day_scheduled", True)))
+                can_enter_w2 = (chk_w2.get("can_enter", False) or (strat_active_w2 and not chk_w2.get("is_after_end", False) and chk_w2.get("is_day_scheduled", True) and not chk_w2.get("is_market_holiday", False)))
                 if (
                     not can_enter_w2 
                     or now_sec_w2 >= (et_w2_sec - 10) 
@@ -20776,11 +21074,18 @@ class StraddleManager:
         # Auto-Heal Partially Executed Strategies (e.g. 1+ open legs with remaining error legs)
         if mode == "LIVE_BROKER" and not self._stop_event.is_set():
             for s in self._strategies:
-                if s.get("_entry_in_progress") or s.get("_retry_in_progress") or s.get("_exit_in_progress") or s.get("_manual_reset"):
+                if s.get("_entry_in_progress") or s.get("_retry_in_progress") or s.get("_exit_in_progress") or s.get("_manual_reset") or s.get("status") == "EXIT_FAILED":
+                    continue
+                s_und_h = str(s.get("underlying") or "NIFTY").upper()
+                if getattr(config, "is_market_holiday", lambda **_: False)(underlying=s_und_h):
                     continue
                 s_pos = s.get("positions", [])
                 has_open_leg = any(p.get("status") == "OPEN" and int(p.get("quantity", 0) or 0) > 0 for p in s_pos)
-                has_err_leg = any(p.get("status") == "ERROR" for p in s_pos)
+                has_err_leg = any(
+                    p.get("status") == "ERROR"
+                    and not self._is_permanent_order_rejection(str(p.get("error") or p.get("error_message") or ""))
+                    for p in s_pos
+                )
                 if has_open_leg and has_err_leg:
                     # First purge any stale ERROR leg if an OPEN leg already exists for the same option_type + side
                     open_sigs = {
@@ -20952,7 +21257,21 @@ class StraddleManager:
                         strat.pop("_latcher_last_bucket", None)
                         strat.pop("_latcher_breach_since_ts", None)
 
-                has_open_positions = any(p.get("status") in ("OPEN", "EXIT_PENDING", "ERROR") and int(p.get("quantity") or 0) > 0 for p in strat_positions)
+                has_live_open_positions = any(p.get("status") in ("OPEN", "LIVE OPEN", "EXIT_PENDING") and int(p.get("quantity") or 0) > 0 for p in strat_positions)
+                has_retryable_error_positions = (
+                    strat_status != "EXIT_FAILED"
+                    and not strat.get("_manual_reset")
+                    and any(
+                        p.get("status") == "ERROR"
+                        and int(p.get("quantity") or 0) > 0
+                        and not p.get("_exit_in_progress")
+                        and int(p.get("_exit_retry_count") or 0) < 3
+                        and not self._is_permanent_order_rejection(str(p.get("error") or p.get("error_message") or ""))
+                        and (now_ts - float(p.get("_last_exit_attempt_time") or 0.0)) >= 15.0
+                        for p in strat_positions
+                    )
+                )
+                has_open_positions = has_live_open_positions or any(p.get("status") == "ERROR" and int(p.get("quantity") or 0) > 0 for p in strat_positions)
                 has_completed_positions = any(p.get("status") in ("COMPLETE", "CLOSED", "EXITED") for p in strat_positions)
 
                 # If all legs completed and no open positions, mark strategy as STOPPED for the day
@@ -20963,9 +21282,9 @@ class StraddleManager:
                         strat["entry_error"] = "-"
                         self._save_strategies()
 
-                # UNCONDITIONAL SAFETY RULE 1: If Strategy has OPEN positions and End Time is reached (now_sec >= et_sec),
-                # square off immediately without delay, regardless of enable toggle or schedule state!
-                if has_open_positions and is_after_end:
+                # UNCONDITIONAL SAFETY RULE 1: If Strategy has active/retryable OPEN positions and End Time is reached (now_sec >= et_sec),
+                # square off immediately without delay — but NEVER retry exhausted/EXIT_FAILED/permanent-error legs or run on market holidays!
+                if (has_live_open_positions or has_retryable_error_positions) and is_after_end and not chk.get("is_market_holiday", False):
                     if not strat.get("_exit_in_progress"):
                         strat["_exit_in_progress"] = True
                         strat["entry_error"] = f"Trading hours ended ({et})"
@@ -21033,6 +21352,10 @@ class StraddleManager:
                         strat["exit_error"] = "-"
                         strat["last_error"] = None
                         strat["repair_needed"] = False
+                elif chk.get("is_market_holiday"):
+                    if strat_status not in ("READY", "ENTRY_FAILED", "EXIT_FAILED") and not has_open_positions:
+                        strat["status"] = "READY"
+                    strat["entry_error"] = chk.get("reason") or "Market Holiday"
                 elif not is_day_scheduled:
                     if strat_status not in ("READY", "ENTRY_FAILED") and not has_open_positions:
                         strat["status"] = "READY"
@@ -21838,7 +22161,13 @@ class StraddleManager:
                     now_ts_pos = time.time()
                     last_exit_ts = float(pos.get("_last_exit_attempt_time") or 0.0)
                     retry_cnt = int(pos.get("_exit_retry_count") or 0)
-                    exit_blocked = pos.get("_exit_in_progress") or (retry_cnt >= 3) or ((now_ts_pos - last_exit_ts) < 15.0)
+                    exit_blocked = (
+                        pos.get("_exit_in_progress")
+                        or (strat.get("status") == "EXIT_FAILED")
+                        or (retry_cnt >= 3)
+                        or self._is_permanent_order_rejection(str(pos.get("error") or ""))
+                        or ((now_ts_pos - last_exit_ts) < 15.0)
+                    )
 
                     # HEDGE SAFETY GUARD: Never exit long hedge legs while short positions are still open!
                     is_hedge_leg = bool(
@@ -22223,8 +22552,10 @@ class StraddleManager:
             mode_sweep = self._state.get("execution_mode", "LIVE_BROKER")
             mcx_ch, mcx_cm = getattr(config, "get_mcx_close_hm", lambda: (23, 30))()
             mcx_close_sec = mcx_ch * 3600 + mcx_cm * 60
-            is_nse_eod_time = (15 * 3600 + 29 * 60 + 55) <= now_sec_sweep <= (15 * 3600 + 32 * 60 + 0)
-            is_mcx_eod_time = (mcx_close_sec - 5) <= now_sec_sweep <= (mcx_close_sec + 120)
+            is_nse_holiday_sw = bool(getattr(config, "is_market_holiday", lambda **_: False)(dt=now_dt_sweep, underlying="NIFTY"))
+            is_mcx_holiday_sw = bool(getattr(config, "is_market_holiday", lambda **_: False)(dt=now_dt_sweep, underlying="CRUDEOIL"))
+            is_nse_eod_time = (not is_nse_holiday_sw) and ((15 * 3600 + 29 * 60 + 55) <= now_sec_sweep <= (15 * 3600 + 32 * 60 + 0))
+            is_mcx_eod_time = (not is_mcx_holiday_sw) and ((mcx_close_sec - 5) <= now_sec_sweep <= (mcx_close_sec + 120))
             any_strat_exiting = any(
                 s.get("_exit_in_progress") or any(p.get("_exit_in_progress") or p.get("_single_exit_running") for p in s.get("positions", []))
                 for s in self._strategies
@@ -22255,8 +22586,21 @@ class StraddleManager:
         adv = strat.get("advanced_settings") or strat.get("advanced") or {}
         exit_delay_sec = int(adv.get("exit_delay_sec") or adv.get("exit_order_delay_sec") or 0)
 
-        sells = [p for p in positions if p.get("status") in ("OPEN", "EXIT_PENDING", "ERROR") and int(p.get("quantity") or 0) > 0 and p.get("side", "").upper() == "SELL"]
-        buys = [p for p in positions if p.get("status") in ("OPEN", "EXIT_PENDING", "ERROR") and int(p.get("quantity") or 0) > 0 and p.get("side", "").upper() == "BUY"]
+        is_manual_sq = "MANUAL" in str(reason or "").upper()
+        def _eligible_for_strat_sq(p):
+            if p.get("status") in ("OPEN", "LIVE OPEN", "EXIT_PENDING") and int(p.get("quantity") or 0) > 0:
+                return True
+            if p.get("status") == "ERROR" and int(p.get("quantity") or 0) > 0:
+                if is_manual_sq:
+                    return True
+                return (
+                    int(p.get("_exit_retry_count") or 0) < 3
+                    and not self._is_permanent_order_rejection(str(p.get("error") or p.get("error_message") or ""))
+                )
+            return False
+
+        sells = [p for p in positions if _eligible_for_strat_sq(p) and p.get("side", "").upper() == "SELL"]
+        buys = [p for p in positions if _eligible_for_strat_sq(p) and p.get("side", "").upper() == "BUY"]
 
         # INVIOLABLE SAFETY DIRECTIVE:
         # Strictly under no conditions are Buy (Hedge) positions exited before Short Sell positions!
@@ -22486,13 +22830,17 @@ class StraddleManager:
                                 f_entry["count"] += 1
                                 f_entry["last_ts"] = time.time()
                                 err_u = err_msg.upper()
-                                permanent_err = any(k in err_u for k in (
-                                    "MARKET CLOSED", "MARKET IS CLOSED", "EXCHANGE IS CLOSED", "EXCHANGE CLOSED",
-                                    "NOT TRADING", "DISCONNECTED", "DOES NOT CURRENTLY SUPPORT", "INVALID",
-                                    "INSUFFICIENT", "RMS",
+                                permanent_err = self._is_permanent_order_rejection(err_msg) or any(k in err_u for k in (
+                                    "NOT TRADING", "DISCONNECTED", "DOES NOT CURRENTLY SUPPORT", "INVALID", "RMS",
                                 ))
                                 if permanent_err or f_entry["count"] >= 3:
                                     f_entry["aborted"] = True
+                                    if self._is_exchange_closed_error(err_msg):
+                                        # Mark all open positions in this sweep aborted today so we don't spam other legs when adapter is down
+                                        for rem_bp in open_b_pos:
+                                            rem_sym = str(rem_bp.get("trading_symbol") or rem_bp.get("symbol") or "").strip()
+                                            if rem_sym:
+                                                failures[(today_str, rem_sym)] = {"count": 3, "last_ts": time.time(), "aborted": True}
                                     self._log_event(
                                         f"🛑 [FAIL-SAFE SWEEP ABORTED] Could not square off '{sym_b}' (Qty: {sq_qty}): {err_msg}. Halting further retries to prevent log spam.",
                                         level="ERROR",

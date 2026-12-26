@@ -727,6 +727,156 @@ def get_mcx_close_hm(dt=None) -> tuple:
     return (23, 55)
 
 
+# Official Indian Exchange Market Holidays (YYYY-MM-DD -> Holiday Name)
+# Covers full-day closures for NSE/BSE and MCX, plus optional override file data/market_holidays.json.
+NSE_BSE_HOLIDAYS = {
+    # 2025
+    "2025-02-26": "Mahashivratri",
+    "2025-03-14": "Holi",
+    "2025-03-31": "Id-Ul-Fitr (Ramzan Id)",
+    "2025-04-10": "Shri Mahavir Jayanti",
+    "2025-04-14": "Dr. Baba Saheb Ambedkar Jayanti",
+    "2025-04-18": "Good Friday",
+    "2025-05-01": "Maharashtra Day",
+    "2025-08-15": "Independence Day",
+    "2025-08-27": "Ganesh Chaturthi",
+    "2025-10-02": "Mahatma Gandhi Jayanti / Dussehra",
+    "2025-10-21": "Diwali Laxmi Pujan (Muhurat Session Only)",
+    "2025-10-22": "Diwali Balipratipada",
+    "2025-11-05": "Prakash Gurpurb Sri Guru Nanak Dev",
+    "2025-12-25": "Christmas",
+    # 2026
+    "2026-01-15": "Municipal Corporation Election (Maharashtra)",
+    "2026-01-26": "Republic Day",
+    "2026-03-03": "Holi",
+    "2026-03-26": "Shri Ram Navami",
+    "2026-03-31": "Shri Mahavir Jayanti",
+    "2026-04-03": "Good Friday",
+    "2026-04-14": "Dr. Baba Saheb Ambedkar Jayanti",
+    "2026-05-01": "Maharashtra Day",
+    "2026-05-28": "Bakri Id",
+    "2026-06-26": "Muharram",
+    "2026-09-14": "Ganesh Chaturthi",
+    "2026-10-02": "Mahatma Gandhi Jayanti",
+    "2026-10-20": "Dussehra",
+    "2026-11-10": "Diwali Balipratipada",
+    "2026-11-24": "Prakash Gurpurb Sri Guru Nanak Dev",
+    "2026-12-25": "Christmas",
+    # 2027 (fixed national/major exchange holidays; extend via data/market_holidays.json)
+    "2027-01-26": "Republic Day",
+    "2027-03-26": "Good Friday",
+    "2027-04-14": "Dr. Baba Saheb Ambedkar Jayanti",
+    "2027-05-01": "Maharashtra Day",
+    "2027-08-15": "Independence Day",
+    "2027-10-02": "Mahatma Gandhi Jayanti",
+    "2027-12-25": "Christmas",
+}
+
+# MCX full-day holidays (MCX stays open for evening session on some morning-only equity holidays)
+MCX_FULL_DAY_HOLIDAYS = {
+    "2025-02-26": "Mahashivratri",
+    "2025-03-31": "Id-Ul-Fitr (Ramzan Id)",
+    "2025-04-18": "Good Friday",
+    "2025-08-15": "Independence Day",
+    "2025-10-02": "Mahatma Gandhi Jayanti / Dussehra",
+    "2025-12-25": "Christmas",
+    "2026-01-26": "Republic Day",
+    "2026-04-03": "Good Friday",
+    "2026-10-02": "Mahatma Gandhi Jayanti",
+    "2026-12-25": "Christmas",
+    "2027-01-26": "Republic Day",
+    "2027-03-26": "Good Friday",
+    "2027-08-15": "Independence Day",
+    "2027-10-02": "Mahatma Gandhi Jayanti",
+    "2027-12-25": "Christmas",
+}
+
+# MCX morning-closed holidays (evening session 17:00 - 23:30/23:55 IST is open)
+MCX_MORNING_ONLY_HOLIDAYS = {
+    "2026-03-03": "Holi (MCX Morning Closed, Evening Open)",
+    "2026-03-26": "Shri Ram Navami (MCX Morning Closed, Evening Open)",
+    "2026-03-31": "Shri Mahavir Jayanti (MCX Morning Closed, Evening Open)",
+    "2026-04-14": "Dr. Baba Saheb Ambedkar Jayanti (MCX Morning Closed, Evening Open)",
+    "2026-05-01": "Maharashtra Day (MCX Morning Closed, Evening Open)",
+    "2026-05-28": "Bakri Id (MCX Morning Closed, Evening Open)",
+    "2026-06-26": "Muharram (MCX Morning Closed, Evening Open)",
+    "2026-09-14": "Ganesh Chaturthi (MCX Morning Closed, Evening Open)",
+    "2026-10-20": "Dussehra (MCX Morning Closed, Evening Open)",
+    "2026-11-10": "Diwali Balipratipada (MCX Morning Closed, Evening Open)",
+    "2026-11-24": "Guru Nanak Jayanti (MCX Morning Closed, Evening Open)",
+}
+
+MARKET_HOLIDAYS_FILE = DATA_DIR / "market_holidays.json"
+_CUSTOM_HOLIDAYS_CACHE = {"mtime": 0.0, "data": {}}
+
+
+def _load_custom_market_holidays() -> dict:
+    """Optionally load extra/overridden exchange holidays from data/market_holidays.json."""
+    global _CUSTOM_HOLIDAYS_CACHE
+    try:
+        if MARKET_HOLIDAYS_FILE.exists():
+            mt = MARKET_HOLIDAYS_FILE.stat().st_mtime
+            if mt != _CUSTOM_HOLIDAYS_CACHE["mtime"]:
+                with open(MARKET_HOLIDAYS_FILE, "r", encoding="utf-8") as f:
+                    d = json.load(f)
+                if isinstance(d, dict):
+                    _CUSTOM_HOLIDAYS_CACHE = {"mtime": mt, "data": d}
+        return _CUSTOM_HOLIDAYS_CACHE["data"]
+    except Exception:
+        return {}
+
+
+def get_market_holiday_name(dt=None, underlying: str = "NIFTY") -> str:
+    """
+    Return the exchange holiday name if the market for `underlying` is closed at `dt` (IST),
+    or "" if the exchange session is open/normal.
+    Respects weekend closures (Saturday/Sunday) and MCX morning-only vs full-day holidays.
+    """
+    import datetime as _dt
+    if dt is None:
+        dt = _dt.datetime.now(_dt.timezone(_dt.timedelta(hours=5, minutes=30)))
+    date_s = dt.strftime("%Y-%m-%d")
+    wd = dt.weekday()  # Mon=0 .. Sun=6
+    if wd >= 5:
+        return "Weekend (Exchange Closed)"
+
+    key = normalize_underlying_key(underlying)
+    is_mcx = key in (
+        "CRUDEOIL", "CRUDEOILM", "NATURALGAS", "NATGASMINI",
+        "GOLD", "GOLDM", "SILVER", "SILVERM", "COPPER",
+    )
+    is_nse_com = key in ("CRUDEOIL_NSE", "CRUDEOILM_NSE")
+    custom = _load_custom_market_holidays()
+
+    if is_mcx:
+        custom_mcx = custom.get("mcx_full") if isinstance(custom.get("mcx_full"), dict) else {}
+        if date_s in custom_mcx:
+            return str(custom_mcx[date_s])
+        if date_s in MCX_FULL_DAY_HOLIDAYS:
+            return MCX_FULL_DAY_HOLIDAYS[date_s]
+        custom_mcx_morn = custom.get("mcx_morning") if isinstance(custom.get("mcx_morning"), dict) else {}
+        morn_name = custom_mcx_morn.get(date_s) or MCX_MORNING_ONLY_HOLIDAYS.get(date_s)
+        if morn_name and dt.hour < 17:
+            return str(morn_name)
+        return ""
+
+    # NSE / BSE / NSE_COM
+    custom_nse = custom.get("nse_bse") if isinstance(custom.get("nse_bse"), dict) else {}
+    if date_s in custom_nse:
+        return str(custom_nse[date_s])
+    if date_s in NSE_BSE_HOLIDAYS:
+        # On NSE_COM, evening session behaves like NSE commodity; full holiday still closes it
+        return NSE_BSE_HOLIDAYS[date_s]
+    if is_nse_com and date_s in MCX_FULL_DAY_HOLIDAYS:
+        return MCX_FULL_DAY_HOLIDAYS[date_s]
+    return ""
+
+
+def is_market_holiday(dt=None, underlying: str = "NIFTY") -> bool:
+    """Return True if the exchange for `underlying` is closed due to a market holiday or weekend."""
+    return bool(get_market_holiday_name(dt=dt, underlying=underlying))
+
+
 def get_kotak_credentials() -> dict:
     """Retrieve Kotak Neo credentials from file or environment variables."""
     creds = {

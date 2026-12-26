@@ -510,10 +510,11 @@ async function initStraddlePlatform() {
             window._straddleSettingsDirty = true;
             if (window._straddleAutoSaveTimer) clearTimeout(window._straddleAutoSaveTimer);
             window._straddleAutoSaveTimer = setTimeout(() => {
+                window._straddleAutoSaveTimer = null;
                 if (window._straddleSettingsDirty && !window._isPopulatingStraddleForm && typeof saveStraddleStrategySettings === "function") {
                     saveStraddleStrategySettings({ silent: true });
                 }
-            }, 1200);
+            }, 450);
         };
         settingsPanel.addEventListener("input", onSettingsInputChanged);
         settingsPanel.addEventListener("change", onSettingsInputChanged);
@@ -906,7 +907,7 @@ async function fetchStraddleState() {
                 const serverCfgTs = Number(active.config_updated_at || 0);
                 const lastCfgTs = Number((window._lastSyncedConfigTs && window._lastSyncedConfigTs[active.strategy_id]) || 0);
                 const hasNewerCloudConfig = serverCfgTs > 0 && serverCfgTs > lastCfgTs;
-                if (!isUserTyping && !window._straddleSettingsDirty && (needsPopulate || hasNewerCloudConfig || window._straddleState.currentSubView === "terminal")) {
+                if (!isUserTyping && !window._straddleSettingsDirty && !window._straddleAutoSaveTimer && (needsPopulate || hasNewerCloudConfig || window._straddleState.currentSubView === "terminal")) {
                     populateStraddleSettingsForm(active);
                 }
             }
@@ -2065,6 +2066,9 @@ async function bulkDeleteSelectedAlgos() {
             showStraddleToast(`🗑️ ${ids.length} algo(s) deleted successfully`, "success", 2000);
             await fetchStraddleState();
             renderStraddleAlgosTable(true);
+            if (typeof updateStraddleLatcherBadge === "function") {
+                updateStraddleLatcherBadge();
+            }
             if (typeof renderStraddlePositions === "function") {
                 renderStraddlePositions();
             }
@@ -2072,6 +2076,9 @@ async function bulkDeleteSelectedAlgos() {
             showStraddleToast("Error deleting: " + (res.error || "Failed"), "error", 3500);
             await fetchStraddleState();
             renderStraddleAlgosTable(true);
+            if (typeof updateStraddleLatcherBadge === "function") {
+                updateStraddleLatcherBadge();
+            }
             if (typeof renderStraddlePositions === "function") {
                 renderStraddlePositions();
             }
@@ -2582,6 +2589,9 @@ async function restartOrRetryStraddleAlgo(strategyId) {
             }
             await fetchStraddleState();
             renderStraddleAlgosTable(true);
+            if (typeof updateStraddleLatcherBadge === "function") {
+                updateStraddleLatcherBadge();
+            }
             if (typeof renderStraddlePositions === "function") {
                 renderStraddlePositions();
             }
@@ -2773,6 +2783,9 @@ async function onToggleAlgoEnable(strategyId, isChecked) {
         if (res.success) {
             await fetchStraddleState();
             renderStraddleAlgosTable(true);
+            if (typeof updateStraddleLatcherBadge === "function") {
+                updateStraddleLatcherBadge();
+            }
             if (typeof renderStraddlePositions === "function") {
                 renderStraddlePositions();
             }
@@ -3018,6 +3031,9 @@ async function startStraddleAlgoDirect(strategyId) {
             showStraddleToast("Notice: " + (res.error || "Order execution triggered"), "warning", 3500);
             await fetchStraddleState();
             renderStraddleAlgosTable(true);
+            if (typeof updateStraddleLatcherBadge === "function") {
+                updateStraddleLatcherBadge();
+            }
             if (typeof renderStraddlePositions === "function") {
                 renderStraddlePositions();
             }
@@ -3208,6 +3224,9 @@ async function duplicateStraddleAlgo(strategyId) {
             showStraddleToast("✅ Strategy duplicated successfully!", "success", 2000);
             await fetchStraddleState();
             renderStraddleAlgosTable(true);
+            if (typeof updateStraddleLatcherBadge === "function") {
+                updateStraddleLatcherBadge();
+            }
             if (typeof renderStraddlePositions === "function") {
                 renderStraddlePositions();
             }
@@ -3238,6 +3257,9 @@ async function deleteStraddleAlgo(strategyId) {
             showStraddleToast("Strategy deleted successfully", "success", 2000);
             await fetchStraddleState();
             renderStraddleAlgosTable(true);
+            if (typeof updateStraddleLatcherBadge === "function") {
+                updateStraddleLatcherBadge();
+            }
             if (typeof renderStraddlePositions === "function") {
                 renderStraddlePositions();
             }
@@ -3245,6 +3267,9 @@ async function deleteStraddleAlgo(strategyId) {
             showStraddleToast("Error deleting: " + (res.error || "Failed"), "error", 3500);
             await fetchStraddleState();
             renderStraddleAlgosTable(true);
+            if (typeof updateStraddleLatcherBadge === "function") {
+                updateStraddleLatcherBadge();
+            }
             if (typeof renderStraddlePositions === "function") {
                 renderStraddlePositions();
             }
@@ -5175,10 +5200,11 @@ function markStraddleSettingsDirty() {
         clearTimeout(window._straddleAutoSaveTimer);
     }
     window._straddleAutoSaveTimer = setTimeout(() => {
+        window._straddleAutoSaveTimer = null;
         if (window._straddleSettingsDirty && typeof saveStraddleStrategySettings === "function") {
             saveStraddleStrategySettings({ silent: true });
         }
-    }, 1200);
+    }, 450);
 }
 window.markStraddleSettingsDirty = markStraddleSettingsDirty;
 
@@ -8748,10 +8774,11 @@ function populateStraddleSettingsForm(s) {
                 clearTimeout(window._straddleAutoSaveTimer);
             }
             window._straddleAutoSaveTimer = setTimeout(() => {
+                window._straddleAutoSaveTimer = null;
                 if (window._straddleSettingsDirty && !window._isPopulatingStraddleForm && typeof saveStraddleStrategySettings === "function") {
                     saveStraddleStrategySettings({ silent: true });
                 }
-            }, 1200);
+            }, 450);
         };
         panel.addEventListener("input", onSettingChanged);
         panel.addEventListener("change", onSettingChanged);
@@ -11450,6 +11477,10 @@ function serializeCurrentStrategySettings() {
 
 async function saveStraddleStrategySettings(options = {}) {
     const isSilent = !!(options && options.silent);
+    if (window._straddleAutoSaveTimer) {
+        clearTimeout(window._straddleAutoSaveTimer);
+        window._straddleAutoSaveTimer = null;
+    }
     const strat = serializeCurrentStrategySettings();
     if (!isSilent) {
         showStraddleToast(`💾 Saving strategy '${strat.name}'...`, "info", 1500);
@@ -11519,6 +11550,10 @@ async function saveStraddleStrategySettings(options = {}) {
             }
             if (res.strategy) {
                 const saved = res.strategy;
+                if (!window._lastSyncedConfigTs) window._lastSyncedConfigTs = {};
+                if (saved.strategy_id) {
+                    window._lastSyncedConfigTs[saved.strategy_id] = Number(saved.config_updated_at || Date.now());
+                }
                 if (window._straddleState) {
                     window._straddleState.activeStrategy = saved;
                     window._straddleState.activeStrategyId = saved.strategy_id;
@@ -11542,6 +11577,9 @@ async function saveStraddleStrategySettings(options = {}) {
             }
             await fetchStraddleState();
             renderStraddleAlgosTable(true);
+            if (typeof updateStraddleLatcherBadge === "function") {
+                updateStraddleLatcherBadge();
+            }
             if (typeof renderStraddlePositions === "function") {
                 renderStraddlePositions();
             }
@@ -11879,6 +11917,9 @@ async function straddleTerminateAlgo() {
             showStraddleToast("⏹ Algorithm terminated successfully.", "success", 2000);
             await fetchStraddleState();
             renderStraddleAlgosTable(true);
+            if (typeof updateStraddleLatcherBadge === "function") {
+                updateStraddleLatcherBadge();
+            }
             if (typeof renderStraddlePositions === "function") {
                 renderStraddlePositions();
             }
@@ -14225,14 +14266,43 @@ window._straddleAuditAssetFilter = "ALL"; // "ALL" | asset_name
 window._straddleAuditSearchTerm = "";
 window._straddleAuditQuickMode = "all";
 window._straddleAuditFilterCollapsed = false;
+window._straddleAuditHeaderCollapsed = false;
 window._straddleAuditLiveStreamActive = true;
 window._auditLogsPollTimer = null;
 window._cachedAuditLogsList = [];
+
+function toggleAuditHeaderControls(forceCollapsed = null) {
+    const sec = document.getElementById("auditControlsSection");
+    const btn = document.getElementById("btnCollapseAuditHeader");
+    const icon = document.getElementById("iconCollapseAuditHeader");
+    const txt = document.getElementById("textCollapseAuditHeader");
+    if (!sec) return;
+    const nextCollapsed = (forceCollapsed !== null) ? !!forceCollapsed : (sec.style.display !== "none");
+    sec.style.display = nextCollapsed ? "none" : "block";
+    window._straddleAuditHeaderCollapsed = nextCollapsed;
+    if (btn) btn.setAttribute("aria-expanded", nextCollapsed ? "false" : "true");
+    if (icon) icon.textContent = nextCollapsed ? "🔽" : "🔼";
+    if (txt) txt.textContent = nextCollapsed ? "Expand" : "Collapse";
+    if (forceCollapsed === null) {
+        try {
+            localStorage.setItem("straddle_audit_header_collapsed", nextCollapsed ? "1" : "0");
+        } catch (_) {}
+    }
+}
+window.toggleAuditHeaderControls = toggleAuditHeaderControls;
 
 function openStraddleLogsModal() {
     const modal = document.getElementById("straddleLogsModal");
     if (!modal) return;
     modal.style.display = "flex";
+    let savedCollapsed = null;
+    try {
+        const raw = localStorage.getItem("straddle_audit_header_collapsed");
+        if (raw === "1") savedCollapsed = true;
+        else if (raw === "0") savedCollapsed = false;
+    } catch (_) {}
+    const isMobileViewport = window.innerWidth <= 768;
+    toggleAuditHeaderControls(savedCollapsed !== null ? savedCollapsed : isMobileViewport);
     _populateAuditStrategyOptions();
     renderStraddleAuditLogs();
     startAuditLiveStreamTimer();
