@@ -2613,17 +2613,20 @@ def api_system_git_pull():
 
         def _deferred_restart():
             time.sleep(1.5)
+            restarted = False
             try:
-                subprocess.run(["sudo", "systemctl", "restart", "straddle"], timeout=10)
+                r_svc = subprocess.run(["sudo", "-n", "systemctl", "restart", "straddle"], timeout=10)
+                restarted = (r_svc.returncode == 0)
             except Exception:
                 pass
-            try:
-                os.execv(sys.executable, [sys.executable] + sys.argv)
-            except Exception:
+            if not restarted:
                 try:
-                    os._exit(0)
+                    os.execv(sys.executable, [sys.executable] + sys.argv)
                 except Exception:
-                    pass
+                    try:
+                        os._exit(0)
+                    except Exception:
+                        pass
 
         Thread(target=_deferred_restart, daemon=True).start()
 
@@ -2641,14 +2644,17 @@ def api_system_restart():
     try:
         def _deferred_restart():
             time.sleep(1.2)
+            restarted = False
             try:
-                subprocess.run(["sudo", "systemctl", "restart", "straddle"], timeout=10)
+                r_svc = subprocess.run(["sudo", "-n", "systemctl", "restart", "straddle"], timeout=10)
+                restarted = (r_svc.returncode == 0)
             except Exception:
                 pass
-            try:
-                os.execv(sys.executable, [sys.executable] + sys.argv)
-            except Exception:
-                os._exit(0)
+            if not restarted:
+                try:
+                    os.execv(sys.executable, [sys.executable] + sys.argv)
+                except Exception:
+                    os._exit(0)
 
         Thread(target=_deferred_restart, daemon=True).start()
         return jsonify({"success": True, "message": "Server restarting gracefully..."})
@@ -2693,11 +2699,14 @@ def _auto_git_sync_worker():
                     if success:
                         logger.info("[Auto-Updater] Update applied cleanly. Reloading server process...")
                         time.sleep(2)
+                        restarted = False
                         try:
-                            subprocess.run(["sudo", "systemctl", "restart", "straddle"], timeout=10)
+                            r_svc = subprocess.run(["sudo", "-n", "systemctl", "restart", "straddle"], timeout=10)
+                            restarted = (r_svc.returncode == 0)
                         except Exception:
                             pass
-                        os.execv(sys.executable, [sys.executable] + sys.argv)
+                        if not restarted:
+                            os.execv(sys.executable, [sys.executable] + sys.argv)
         except Exception as e:
             logger.debug(f"[Auto-Updater] Check notice: {e}")
         time.sleep(45)

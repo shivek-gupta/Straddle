@@ -42,7 +42,7 @@ def today_ist_str() -> str:
     return now_ist().strftime("%Y-%m-%d")
 
 
-_AUTH_LOCK = threading.Lock()
+_AUTH_LOCK = threading.RLock()
 _ACTIVE_CLIENT: Optional[NeoAPI] = None
 _LAST_LOGIN_ATTEMPT: float = 0.0
 _LAST_LOGIN_SUCCESS_TS: float = 0.0
@@ -513,7 +513,13 @@ def get_authenticated_client(force: bool = False, force_relogin: bool = False, m
 
     # Polling / read-only callers (force=False) must ONLY restore from disk, never initiate TOTP logins!
     if not force and not force_relogin:
-        return restore_session_from_disk(verify_with_broker=True)
+        # Avoid blocking read-only status/adapter checks if another thread is mid-login
+        if not _AUTH_LOCK.acquire(blocking=False):
+            return _ACTIVE_CLIENT if is_client_trading_ready(_ACTIVE_CLIENT) else None
+        try:
+            return restore_session_from_disk(verify_with_broker=True)
+        finally:
+            _AUTH_LOCK.release()
 
     with _AUTH_LOCK:
         # Even if force=True (e.g. concurrent startup threads or morning scheduler),

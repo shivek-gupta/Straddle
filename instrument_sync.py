@@ -48,7 +48,11 @@ def _get_kotak_scripmaster_urls() -> List[tuple]:
     try:
         from kotak_broker_adapter import get_broker_adapter
         adapter = get_broker_adapter()
-        client = getattr(adapter, "_get_client", lambda: None)() if adapter else None
+        get_cli = getattr(adapter, "_get_client", None) if adapter else None
+        try:
+            client = get_cli(allow_force=False) if get_cli else None
+        except TypeError:
+            client = get_cli() if get_cli else None
         if client and hasattr(client, "scrip_master"):
             report = client.scrip_master()
             if isinstance(report, dict) and "filesPaths" in report:
