@@ -12,6 +12,8 @@ import os
 import sys
 import time
 import json
+import base64
+import hashlib
 import logging
 import threading
 import datetime
@@ -50,6 +52,7 @@ _COOLDOWN_SECONDS: float = 10.0
 _LAST_AUTH_ERROR: str = ""
 _CONSECUTIVE_AUTH_FAILURES: int = 0
 _NEXT_RETRY_ALLOWED_TS: float = 0.0
+_LAST_RESTORE_ATTEMPT_TS: float = 0.0
 
 
 def _close_neo_client(client: Optional[NeoAPI]) -> None:
@@ -290,10 +293,86 @@ def _extract_neo_error(res: Any) -> str:
     return ""
 
 
-def invalidate_session():
-    """Clear memory client and cached session state on 401, 2FA, or token expiration."""
+def _get_session_cipher():
+    try:
+        from cryptography.fernet import Fernet
+        secret = str(getattr(config, "SECRET_KEY", "kotak-straddle-secret-key-2026")).encode("utf-8")
+        key = base64.urlsafe_b64encode(hashlib.sha256(secret).digest())
+        return Fernet(key)
+    except Exception:
+        return None
+
+
+def _encrypt_session_tokens(tokens: Dict[str, Any]) -> str:
+    raw = json.dumps(tokens).encode("utf-8")
+    cipher = _get_session_cipher()
+    if cipher is not None:
+        return "fernet:" + cipher.encrypt(raw).decode("utf-8")
+    return "b64:" + base64.urlsafe_b64encode(raw).decode("utf-8")
+
+
+def _decrypt_session_tokens(blob: Any) -> Dict[str, Any]:
+    if not isinstance(blob, str) or not blob:
+        return {}
+    try:
+        if blob.startswith("fernet:"):
+            cipher = _get_session_cipher()
+            if cipher is None:
+                return {}
+            raw = cipher.decrypt(blob[len("fernet:"):].encode("utf-8"))
+            data = json.loads(raw.decode("utf-8"))
+            return data if isinstance(data, dict) else {}
+        if blob.startswith("b64:"):
+            raw = base64.urlsafe_b64decode(blob[len("b64:"):].encode("utf-8"))
+            data = json.loads(raw.decode("utf-8"))
+            return data if isinstance(data, dict) else {}
+    except Exception:
+        pass
+    return {}
+
+
+def _extract_jwt_exp(token: Any) -> float:
+    try:
+        parts = str(token or "").split(".")
+        if len(parts) < 2:
+            return 0.0
+        b64 = parts[1] + "=" * (-len(parts[1]) % 4)
+        payload = json.loads(base64.urlsafe_b64decode(b64).decode("utf-8"))
+        return float(payload.get("exp") or 0.0)
+    except Exception:
+        return 0.0
+
+
+def _is_trading_day_today() -> bool:
+    """True on Monday-Friday when at least one exchange (NSE or MCX) is open."""
+    now = now_ist()
+    if now.weekday() >= 5:
+        return False
+    try:
+        return not (config.is_market_holiday(now, exchange="NSE") and config.is_market_holiday(now, exchange="MCX"))
+    except Exception:
+        return True
+
+
+def _get_persisted_retry_until() -> float:
+    sess = get_cached_session()
+    try:
+        val = float(sess.get("rate_limit_until") or 0.0)
+    except Exception:
+        val = 0.0
+    return max(_NEXT_RETRY_ALLOWED_TS, val)
+
+
+def invalidate_session(expected_client: Optional[NeoAPI] = None, clear_tokens: bool = False):
+    """Clear memory client and cached session state on genuine 401/2FA expiration without racing fresh logins."""
     global _ACTIVE_CLIENT, _LAST_AUTH_ERROR, _LAST_LOGIN_SUCCESS_TS
     with _AUTH_LOCK:
+        if expected_client is not None and _ACTIVE_CLIENT is not None and _ACTIVE_CLIENT is not expected_client:
+            logger.info("[Kotak Auth] Skipping invalidate_session: a newer active client is already established.")
+            return
+        if not clear_tokens and expected_client is None and _ACTIVE_CLIENT is not None and (time.time() - _LAST_LOGIN_SUCCESS_TS) < 20.0:
+            logger.info("[Kotak Auth] Preserving newly created trading session during 20s grace window.")
+            return
         old_cli = _ACTIVE_CLIENT
         _ACTIVE_CLIENT = None
         _LAST_LOGIN_SUCCESS_TS = 0.0
@@ -303,12 +382,105 @@ def invalidate_session():
         session["is_authenticated"] = False
         session["has_edit_token"] = False
         session["has_edit_sid"] = False
+        session.pop("tokens_enc", None)
+        if clear_tokens:
+            session.pop("rate_limit_until", None)
         save_cached_session(session)
         logger.info("[Kotak Auth] Session invalidated. Ready for re-authentication.")
 
 
+def restore_session_from_disk(verify_with_broker: bool = True) -> Optional[NeoAPI]:
+    """Restore today's already-authenticated Kotak Neo session from disk across restarts without re-running TOTP."""
+    global _ACTIVE_CLIENT, _LAST_AUTH_ERROR, _LAST_LOGIN_SUCCESS_TS, _CONSECUTIVE_AUTH_FAILURES, _NEXT_RETRY_ALLOWED_TS, _LAST_RESTORE_ATTEMPT_TS
+    with _AUTH_LOCK:
+        if _ACTIVE_CLIENT is not None and is_client_trading_ready(_ACTIVE_CLIENT):
+            return _ACTIVE_CLIENT
+
+        now_ts = time.time()
+        if (now_ts - _LAST_RESTORE_ATTEMPT_TS) < 10.0:
+            return None
+        _LAST_RESTORE_ATTEMPT_TS = now_ts
+
+        session = get_cached_session()
+        if not session.get("is_authenticated") or session.get("date") != today_ist_str():
+            return None
+        tokens = _decrypt_session_tokens(session.get("tokens_enc"))
+        if not tokens:
+            return None
+
+        creds = config.get_kotak_credentials()
+        consumer_key = creds.get("consumer_key", "").strip()
+        ucc = creds.get("ucc", "").strip()
+        env = creds.get("environment", "prod").strip() or "prod"
+        if not consumer_key or not ucc:
+            return None
+        if tokens.get("consumer_key") != consumer_key or str(tokens.get("ucc") or "").upper() != ucc.upper():
+            return None
+
+        edit_token = tokens.get("edit_token")
+        edit_sid = tokens.get("edit_sid")
+        base_url = tokens.get("base_url")
+        if not (edit_token and edit_sid and base_url):
+            return None
+
+        exp_ts = float(tokens.get("exp_ts") or _extract_jwt_exp(edit_token) or 0.0)
+        if exp_ts and now_ts >= (exp_ts - 120.0):
+            logger.info("[Kotak Auth] Persisted session JWT expired; clearing cached tokens.")
+            session["is_authenticated"] = False
+            session.pop("tokens_enc", None)
+            save_cached_session(session)
+            return None
+
+        client = None
+        try:
+            client = NeoAPI(
+                consumer_key=consumer_key,
+                environment=env,
+                http2=True,
+                timeout=httpx.Timeout(connect=2.0, read=5.0, write=3.0, pool=2.0),
+                limits=httpx.Limits(max_connections=40, max_keepalive_connections=20, keepalive_expiry=300.0),
+            )
+            cfg = getattr(client, "configuration", None)
+            if cfg is None:
+                _close_neo_client(client)
+                return None
+            for field in (
+                "consumer_key", "view_token", "sid", "ucc",
+                "edit_token", "edit_sid", "edit_rid",
+                "data_center", "base_url", "feed_url", "rt_url",
+                "sfeed_websocket_url", "order_feed_url", "neo_fin_key",
+            ):
+                if tokens.get(field) is not None and hasattr(cfg, field):
+                    setattr(cfg, field, tokens.get(field))
+
+            if verify_with_broker:
+                lim_res = client.limits()
+                lim_err = _extract_neo_error(lim_res).lower()
+                if any(k in lim_err for k in ("unauthorized", "401", "expired", "invalid token", "invalid jwt", "2fa", "not authenticated")):
+                    logger.info(f"[Kotak Auth] Persisted disk session rejected by broker ({lim_err}); will require fresh login.")
+                    _close_neo_client(client)
+                    session["is_authenticated"] = False
+                    session.pop("tokens_enc", None)
+                    save_cached_session(session)
+                    return None
+
+            _ACTIVE_CLIENT = client
+            _LAST_AUTH_ERROR = ""
+            _CONSECUTIVE_AUTH_FAILURES = 0
+            _NEXT_RETRY_ALLOWED_TS = 0.0
+            _LAST_LOGIN_SUCCESS_TS = float(session.get("last_success_ts") or now_ts)
+            threading.Thread(target=warm_up_connection, args=(client,), daemon=True).start()
+            _start_connection_warmup_daemon()
+            logger.info(f"[Kotak Auth] Restored existing verified 2FA session for {ucc} from disk (zero TOTP calls).")
+            return _ACTIVE_CLIENT
+        except Exception as e:
+            _close_neo_client(client)
+            logger.debug(f"[Kotak Auth] Could not restore disk session: {e}")
+            return None
+
+
 def is_session_active_for_today() -> bool:
-    """Check if we already have an active verified 2FA trading session for today."""
+    """Check if we already have an active verified 2FA trading session for today (memory or disk)."""
     session = get_cached_session()
     if not session.get("is_authenticated"):
         return False
@@ -316,34 +488,42 @@ def is_session_active_for_today() -> bool:
     if session_date != today_ist_str():
         return False
     global _ACTIVE_CLIENT
-    return is_client_trading_ready(_ACTIVE_CLIENT)
+    if is_client_trading_ready(_ACTIVE_CLIENT):
+        return True
+    restored = restore_session_from_disk(verify_with_broker=True)
+    return is_client_trading_ready(restored)
 
 
-def get_authenticated_client(force: bool = False, force_relogin: bool = False) -> Optional[NeoAPI]:
+def get_authenticated_client(force: bool = False, force_relogin: bool = False, manual_trigger: bool = False) -> Optional[NeoAPI]:
     """
     Retrieve authenticated NeoAPI client instance with verified 2FA trading permissions.
-    If session is missing, unauthenticated, or missing trade tokens, performs automated TOTP login + MPIN validation.
-    Guards against concurrent duplicate TOTP logins within the same 30s TOTP window (which caused false Telegram failure alerts).
+    - force=False (default for polling/status/reads): returns active/disk-restored client ONLY; NEVER triggers network TOTP login.
+    - force=True: restores from disk first, and only runs TOTP+MPIN login if no valid session exists and cooldown allows.
+    - force_relogin=True: used when user explicitly clicks Login / Save Credentials.
     """
     global _ACTIVE_CLIENT, _LAST_LOGIN_ATTEMPT, _LAST_LOGIN_SUCCESS_TS, _LAST_USED_TOTP_STEP, _LAST_AUTH_ERROR_ALERT_TS, _LAST_AUTH_ERROR, _CONSECUTIVE_AUTH_FAILURES, _NEXT_RETRY_ALLOWED_TS
 
     # Fast path: Zero-lock atomic read for parallel sub-millisecond order dispatch
-    if not force and not force_relogin:
+    if not force_relogin:
         cached = _ACTIVE_CLIENT
         if cached is not None and is_client_trading_ready(cached):
             if not _WARMUP_THREAD_STARTED:
                 _start_connection_warmup_daemon()
             return cached
 
+    # Polling / read-only callers (force=False) must ONLY restore from disk, never initiate TOTP logins!
+    if not force and not force_relogin:
+        return restore_session_from_disk(verify_with_broker=True)
+
     with _AUTH_LOCK:
         # Even if force=True (e.g. concurrent startup threads or morning scheduler),
-        # never burn the same TOTP window twice if an active trading-ready client was just authenticated!
-        if not force_relogin and _ACTIVE_CLIENT is not None and is_client_trading_ready(_ACTIVE_CLIENT):
-            if (not force) or (time.time() - _LAST_LOGIN_SUCCESS_TS) < 45.0:
+        # never burn the same TOTP window twice if an active trading-ready client already exists!
+        if not force_relogin:
+            if _ACTIVE_CLIENT is not None and is_client_trading_ready(_ACTIVE_CLIENT):
                 return _ACTIVE_CLIENT
-            # If caller passed force=True on an already trading-ready session from today, reuse it unless invalidated
-            if is_session_active_for_today():
-                return _ACTIVE_CLIENT
+            restored = restore_session_from_disk(verify_with_broker=True)
+            if restored is not None and is_client_trading_ready(restored):
+                return restored
 
         creds = config.get_kotak_credentials()
         consumer_key = creds.get("consumer_key", "").strip()
@@ -378,14 +558,17 @@ def get_authenticated_client(force: bool = False, force_relogin: bool = False) -
             logger.warning(f"[Kotak Auth] {_LAST_AUTH_ERROR}")
             return None
 
-        # Check cooldown & failure backoff to prevent hammering on repeated failures / leaking sockets
+        # Check persisted & in-memory cooldown / rate-limit backoff before calling Kotak TOTP
         now_ts = time.time()
-        if not force_relogin:
-            if now_ts < _NEXT_RETRY_ALLOWED_TS:
+        retry_until = _get_persisted_retry_until()
+        if not manual_trigger:
+            if now_ts < retry_until:
+                wait_rem = int(retry_until - now_ts)
+                logger.info(f"[Kotak Auth] Skipping automatic login during cooldown ({wait_rem}s remaining).")
                 return _ACTIVE_CLIENT if is_client_trading_ready(_ACTIVE_CLIENT) else None
-            if (now_ts - _LAST_LOGIN_ATTEMPT) < 3.0 and not force:
-                logger.info("[Kotak Auth] In cooldown period. Skipping login attempt.")
-                return _ACTIVE_CLIENT if is_client_trading_ready(_ACTIVE_CLIENT) else None
+        elif (now_ts - _LAST_LOGIN_ATTEMPT) < 15.0 and now_ts < retry_until:
+            _LAST_AUTH_ERROR = f"Rate-limit cooldown active ({int(retry_until - now_ts)}s remaining); avoid rapid manual retries."
+            return _ACTIVE_CLIENT if is_client_trading_ready(_ACTIVE_CLIENT) else None
 
         _LAST_LOGIN_ATTEMPT = now_ts
         _LAST_AUTH_ERROR = ""
@@ -468,6 +651,25 @@ def get_authenticated_client(force: bool = False, force_relogin: bool = False) -
                 threading.Thread(target=warm_up_connection, args=(client,), daemon=True).start()
                 _start_connection_warmup_daemon()
 
+                cfg_obj = getattr(client, "configuration", None)
+                token_bundle = {
+                    "consumer_key": consumer_key,
+                    "environment": env,
+                    "ucc": getattr(cfg_obj, "ucc", None) or ucc,
+                    "view_token": getattr(cfg_obj, "view_token", None),
+                    "sid": getattr(cfg_obj, "sid", None),
+                    "edit_token": edit_token,
+                    "edit_sid": edit_sid,
+                    "edit_rid": getattr(cfg_obj, "edit_rid", None),
+                    "data_center": getattr(cfg_obj, "data_center", None),
+                    "base_url": getattr(cfg_obj, "base_url", None),
+                    "feed_url": getattr(cfg_obj, "feed_url", None),
+                    "rt_url": getattr(cfg_obj, "rt_url", None),
+                    "sfeed_websocket_url": getattr(cfg_obj, "sfeed_websocket_url", None),
+                    "order_feed_url": getattr(cfg_obj, "order_feed_url", None),
+                    "neo_fin_key": getattr(cfg_obj, "neo_fin_key", None),
+                    "exp_ts": _extract_jwt_exp(edit_token),
+                }
                 session_data = {
                     "is_authenticated": True,
                     "has_edit_token": bool(edit_token),
@@ -477,7 +679,8 @@ def get_authenticated_client(force: bool = False, force_relogin: bool = False) -
                     "ucc": ucc,
                     "mobile": mobile[-4:] if len(mobile) >= 4 else mobile,
                     "environment": env,
-                    "last_success_ts": _LAST_LOGIN_SUCCESS_TS
+                    "last_success_ts": _LAST_LOGIN_SUCCESS_TS,
+                    "tokens_enc": _encrypt_session_tokens(token_bundle),
                 }
                 save_cached_session(session_data)
 
@@ -491,20 +694,36 @@ def get_authenticated_client(force: bool = False, force_relogin: bool = False) -
                 last_exc = e
                 _LAST_AUTH_ERROR = str(e)
                 logger.warning(f"[Kotak Auth] Auto-login attempt {attempt}/2 failed: {e}")
+                err_low = _LAST_AUTH_ERROR.lower()
+                # Never hammer a 2nd attempt 1.5s later when Kotak rejected due to rate limits or invalid credentials!
+                if any(k in err_low for k in ("too many request", "rate limit", "429", "invalid mpin", "invalid totp", "blocked")):
+                    break
                 if attempt == 1:
                     time.sleep(1.5)
 
-        # Only reach here if BOTH attempts failed; never emit false failure if another active client is already ready
+        # Only reach here if attempts failed; never emit false failure if another active client is already ready
         if _ACTIVE_CLIENT is not None and is_client_trading_ready(_ACTIVE_CLIENT):
             logger.info("[Kotak Auth] Existing trading-ready session preserved; suppressing transient re-auth failure alert.")
             return _ACTIVE_CLIENT
 
         _CONSECUTIVE_AUTH_FAILURES += 1
-        backoff_s = min(120.0, 15.0 * (2 ** min(3, _CONSECUTIVE_AUTH_FAILURES - 1)))
+        err_lower = str(last_exc or "").lower()
+        if any(k in err_lower for k in ("too many request", "rate limit", "429")):
+            backoff_s = 900.0  # 15 minutes cooldown so Kotak's API gateway clears rate limiting cleanly
+        else:
+            backoff_s = min(300.0, 30.0 * (2 ** min(3, _CONSECUTIVE_AUTH_FAILURES - 1)))
         _NEXT_RETRY_ALLOWED_TS = time.time() + backoff_s
-        logger.error(f"[Kotak Auth] Auto-login failed after retries (backoff {backoff_s:.0f}s): {last_exc}")
+        try:
+            sess_err = get_cached_session()
+            sess_err["rate_limit_until"] = _NEXT_RETRY_ALLOWED_TS
+            sess_err["last_error"] = str(last_exc or "")
+            save_cached_session(sess_err)
+        except Exception:
+            pass
+        logger.error(f"[Kotak Auth] Auto-login failed (backoff {backoff_s:.0f}s): {last_exc}")
         now_err_ts = time.time()
-        if (now_err_ts - _LAST_AUTH_ERROR_ALERT_TS) >= 60.0:
+        alert_min_gap = 600.0 if any(k in err_lower for k in ("too many request", "rate limit", "429")) else 120.0
+        if (now_err_ts - _LAST_AUTH_ERROR_ALERT_TS) >= alert_min_gap:
             _LAST_AUTH_ERROR_ALERT_TS = now_err_ts
             err_msg = "🚨 Kotak Neo Auto-Login Failed\nError: " + str(last_exc) + "\nTime: " + now_ist().strftime("%d-%b-%Y %H:%M:%S IST")
             send_telegram_notification(err_msg, category="errors")
@@ -553,7 +772,8 @@ def get_auth_status() -> Dict[str, Any]:
         "has_mpin": bool(creds.get("mpin")),
         "environment": creds.get("environment", "prod"),
         "sdk_version": get_kotak_sdk_version(),
-        "last_error": _LAST_AUTH_ERROR
+        "rate_limit_remaining_sec": max(0, int(_get_persisted_retry_until() - time.time())),
+        "last_error": _LAST_AUTH_ERROR or session.get("last_error", "")
     }
 
 
@@ -564,7 +784,7 @@ def start_morning_scheduler():
         while True:
             try:
                 now = now_ist()
-                if now.weekday() < 5:  # Monday to Friday
+                if _is_trading_day_today():
                     # Active market window: 08:15 to 15:35 IST
                     start_window = now.replace(hour=8, minute=15, second=0, microsecond=0)
                     end_window = now.replace(hour=15, minute=35, second=0, microsecond=0)
@@ -574,8 +794,9 @@ def start_morning_scheduler():
                     elif start_window <= now <= end_window:
                         # Intraday market hours: Ensure valid 2FA trading session is perpetually active
                         if not is_session_active_for_today():
-                            logger.info("[Scheduler] Intraday session check: Kotak Neo session missing or missing 2FA. Re-authenticating...")
-                            get_authenticated_client(force=True)
+                            if time.time() >= _get_persisted_retry_until():
+                                logger.info("[Scheduler] Intraday session check: Kotak Neo session missing or incomplete. Re-authenticating...")
+                                get_authenticated_client(force=True)
                         sleep_seconds = 180  # Check session health every 3 minutes during market hours
                     else:
                         tomorrow = now + datetime.timedelta(days=1)
@@ -584,7 +805,7 @@ def start_morning_scheduler():
 
                     time.sleep(sleep_seconds)
                 else:
-                    time.sleep(3600)  # Weekend check every hour
+                    time.sleep(3600)  # Weekend / full market holiday check every hour
             except Exception as e:
                 logger.error(f"[Scheduler] Exception in morning scheduler: {e}")
                 time.sleep(60)

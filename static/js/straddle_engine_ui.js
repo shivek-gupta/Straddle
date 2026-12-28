@@ -1034,13 +1034,19 @@ function getAlgoDisplayState(s) {
             endTime,
         };
     }
-    if (hasOpen) {
+    const isReEntryPending = Boolean(
+        s.re_execution_pending
+        || s._re_entry_in_progress
+        || (Array.isArray(s._active_re_entries) && s._active_re_entries.length > 0)
+        || posList.some(p => p && (p.re_execution_pending || p._re_entry_in_progress || p._re_entry_evaluating))
+    );
+    if (hasOpen || (isReEntryPending && rawStatus !== "TERMINATED" && rawStatus !== "STOPPED")) {
         return {
             code: "TRADE_ACTIVE",
-            displayStatus: "Trade Active",
+            displayStatus: hasOpen ? "Trade Active" : "Re-Entry Pending",
             statusClass: "straddle-badge-active",
             dotColor: "#10b981",
-            subText: entryErr !== "-" ? entryErr : "Active Positions Running",
+            subText: hasOpen ? (entryErr !== "-" ? entryErr : "Active Positions Running") : "Re-Execution Pending...",
             isArmedWaiting: false,
             isRunning: true,
             isFailedOrTerminated: false,

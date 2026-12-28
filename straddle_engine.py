@@ -9445,7 +9445,7 @@ class StraddleManager:
                                 fill_res = {"filled": True, "price": order_res["price"], "status": "COMPLETE"}
                                 race_filled = True
                         if not race_filled and hasattr(broker, "_get_client"):
-                            client_h = broker._get_client()
+                            client_h = broker._get_client(allow_force=False)
                             if client_h and hasattr(client_h, "order_history"):
                                 chk_list = open_oids or [str(x).strip() for x in placed_oid.split(",") if str(x).strip()]
                                 all_chk_filled = bool(chk_list)
@@ -10336,7 +10336,7 @@ class StraddleManager:
                 )
                 force_login = has_auth_fail or not kotak_auth.is_client_trading_ready()
                 cli = kotak_auth.get_authenticated_client(force=force_login)
-                if cli is None or not kotak_auth.is_client_trading_ready(cli):
+                if not force_login and (cli is None or not kotak_auth.is_client_trading_ready(cli)):
                     cli = kotak_auth.get_authenticated_client(force=True)
                 if cli is None or not kotak_auth.is_client_trading_ready(cli):
                     auth_err = kotak_auth.get_last_auth_error() or "Kotak Neo authentication failed (2FA incomplete). Please check credentials in Settings."
@@ -14037,7 +14037,7 @@ class StraddleManager:
             if not matched_orders:
                 # If single order and not found in orderbook list, try direct order_history if supported
                 if len(target_ids) == 1 and hasattr(broker, "_get_client"):
-                    client = broker._get_client()
+                    client = broker._get_client(allow_force=False)
                     if client and hasattr(client, "order_history"):
                         single_id = next(iter(target_ids))
                         hist = client.order_history(order_id=single_id)
@@ -14066,7 +14066,7 @@ class StraddleManager:
 
             # Cached order_book may still show OPEN/TRIGGER PENDING during single-flight window; query authoritative order_history
             if len(target_ids) == 1 and hasattr(broker, "_get_client"):
-                client = broker._get_client()
+                client = broker._get_client(allow_force=False)
                 if client and hasattr(client, "order_history"):
                     single_id = next(iter(target_ids))
                     hist = client.order_history(order_id=single_id)
@@ -15127,6 +15127,9 @@ class StraddleManager:
             target_exit_order_id = exit_order_id or pos.get("exit_order_id")
 
             def _re_entry_worker():
+                # Bind worker-local copies of outer variables so inner live-settings refreshes never shadow outer names (prevents UnboundLocalError)
+                worker_leg_cfg = dict(leg_cfg) if isinstance(leg_cfg, dict) else {}
+                active_re_type_u = re_type_u
                 if no_re_enabled and no_re_time:
                     c_sec = parse_time_to_seconds(no_re_time, -1)
                     now_d = now_ist()
@@ -15256,14 +15259,17 @@ class StraddleManager:
 
                 und = strat.get("underlying", pos.get("underlying", "NIFTY"))
                 mult = self.get_effective_multiplier(strat, is_re_entry=True)
-                opt_type = leg_cfg.get("option_type") or pos.get("option_type") or ("CE" if "CE" in str(pos.get("symbol", "")).upper() else "PE")
+                opt_type = worker_leg_cfg.get("option_type") or pos.get("option_type") or ("CE" if "CE" in str(pos.get("symbol", "")).upper() else "PE")
 
-                # Strike selection: Prioritize newly configured strike selection (e.g. user changed ATM to OTM 1 in settings)
-                configured_strike_sel = leg_cfg.get("strike_selection")
-                if configured_strike_sel:
+                # Strike selection: RE ENTRY / RE COST re-enter the same exited strike; RE EXECUTE resolves configured strike selection
+                configured_strike_sel = worker_leg_cfg.get("strike_selection")
+                is_same_strike_mode = ("RE ENTRY" in active_re_type_u or "RE COST" in active_re_type_u) and ("RE EXECUTE" not in active_re_type_u)
+                if is_same_strike_mode and pos.get("strike_price"):
+                    strike_sel = str(int(float(pos.get("strike_price"))))
+                elif configured_strike_sel:
                     strike_sel = str(configured_strike_sel)
-                elif pos.get("strike_price") and ("RE ENTRY" in re_type_u or "RE COST" in re_type_u):
-                    strike_sel = str(int(pos.get("strike_price")))
+                elif pos.get("strike_price"):
+                    strike_sel = str(int(float(pos.get("strike_price"))))
                 else:
                     strike_sel = pos.get("strike_selection") or "ATM"
 
@@ -15279,9 +15285,11 @@ class StraddleManager:
                 pos["re_execution_pending"] = True
                 pos["re_execution_target_time"] = target_dt.strftime("%H:%M:%S")
                 pos["re_execution_wait_sec"] = total_wait
-                strat["re_execution_pending"] = True
-                strat["status"] = "TRADE_ACTIVE"
-                strat["enabled"] = True
+                for s_p in (strat, authoritative_strat):
+                    if isinstance(s_p, dict):
+                        s_p["re_execution_pending"] = True
+                        if s_p.get("status") not in ("TERMINATED", "SQUARED_OFF"):
+                            s_p["status"] = "TRADE_ACTIVE"
 
                 PRE_SHIFT_LEAD_SEC = 2.5
                 should_pre_shift = (total_wait > 3.0)
@@ -15343,11 +15351,15 @@ class StraddleManager:
                 if not live_leg_w2:
                     live_leg_w2 = next((l for l in live_legs_w2 if str(l.get("option_type", "")).upper() == opt_type.upper() and str(l.get("side", "")).upper() == str(pos.get("side", "SELL")).upper()), None)
                 if live_leg_w2:
-                    leg_cfg = live_leg_w2
-                    if leg_cfg.get("strike_selection"):
-                        strike_sel = str(leg_cfg.get("strike_selection"))
-                    live_re_type_w2 = str((leg_cfg.get("sl_re_execute_type") if trigger.upper() == "STOPLOSS" else leg_cfg.get("target_re_execute_type")) or re_type_u).upper()
-                    live_re_max_raw = leg_cfg.get("sl_re_execute_count") if trigger.upper() == "STOPLOSS" else leg_cfg.get("target_re_execute_count")
+                    worker_leg_cfg = dict(live_leg_w2)
+                    live_re_type_w2 = str((worker_leg_cfg.get("sl_re_execute_type") if trigger.upper() == "STOPLOSS" else worker_leg_cfg.get("target_re_execute_type")) or active_re_type_u).upper()
+                    active_re_type_u = live_re_type_w2
+                    is_same_strike_w2 = ("RE ENTRY" in live_re_type_w2 or "RE COST" in live_re_type_w2) and ("RE EXECUTE" not in live_re_type_w2)
+                    if is_same_strike_w2 and pos.get("strike_price"):
+                        strike_sel = str(int(float(pos.get("strike_price"))))
+                    elif worker_leg_cfg.get("strike_selection"):
+                        strike_sel = str(worker_leg_cfg.get("strike_selection"))
+                    live_re_max_raw = worker_leg_cfg.get("sl_re_execute_count") if trigger.upper() == "STOPLOSS" else worker_leg_cfg.get("target_re_execute_count")
                     try:
                         live_re_max_w2 = int(live_re_max_raw) if (live_re_max_raw is not None and live_re_max_raw != "") else re_max
                     except Exception:
@@ -15366,7 +15378,22 @@ class StraddleManager:
                     return
 
                 live_no_re_w2 = live_auth_strat.get("no_reentry_after") or {}
-                live_adv_w2 = live_auth_strat.get("advanced_settings") or live_auth_strat.get("advanced") or {}
+                live_adv_w2 = {}
+                if isinstance(live_auth_strat.get("advanced"), dict):
+                    live_adv_w2.update(live_auth_strat["advanced"])
+                if isinstance(live_auth_strat.get("advanced_settings"), dict):
+                    live_adv_w2.update(live_auth_strat["advanced_settings"])
+                if live_adv_w2:
+                    adv = live_adv_w2
+                    live_re_filter_w2 = str(adv.get("re_execute_trigger_filter", "BOTH")).strip().upper()
+                    if live_re_filter_w2 == "STOPLOSS_ONLY" and ("TARGET" in clean_trig or "TGT" in clean_trig):
+                        self._log_event(f"[{strat.get('name')}] Re-Execution cancelled by live settings update: Trigger filter set to Stoploss Only.", level="INFO")
+                        self._auto_square_off_associated_hedge(strat, pos, broker, reason="Re-entry skipped (Trigger filter: Stoploss Only)")
+                        return
+                    if live_re_filter_w2 == "TARGET_ONLY" and ("SL" in clean_trig or "STOPLOSS" in clean_trig):
+                        self._log_event(f"[{strat.get('name')}] Re-Execution cancelled by live settings update: Trigger filter set to Target Only.", level="INFO")
+                        self._auto_square_off_associated_hedge(strat, pos, broker, reason="Re-entry skipped (Trigger filter: Target Only)")
+                        return
                 live_no_re_en_w2 = bool(live_no_re_w2.get("enabled", live_adv_w2.get("no_reentry_after_enabled", False)))
                 live_no_re_t_w2 = str(live_no_re_w2.get("time") or live_adv_w2.get("no_reentry_after_time") or live_adv_w2.get("re_entry_before_time") or "").strip()
                 if live_no_re_en_w2 and live_no_re_t_w2:
@@ -15400,7 +15427,7 @@ class StraddleManager:
                     underlying=und,
                     strike_selection=strike_sel,
                     option_type=opt_type,
-                    expiry_type=leg_cfg.get("expiry", "Weekly"),
+                    expiry_type=worker_leg_cfg.get("expiry", "Weekly"),
                     spot_override=ref_spot_re if ref_spot_re > 0 else None,
                 )
                 if not contract:
@@ -15411,9 +15438,9 @@ class StraddleManager:
                 # -----------------------------------------------------------------
                 # Associated Dynamic Hedge Logic (Ultra-Low Latency & Margin Guard)
                 # -----------------------------------------------------------------
-                h_cfg = leg_cfg.get("associated_hedge") or pos.get("associated_hedge") or {}
+                h_cfg = worker_leg_cfg.get("associated_hedge") or pos.get("associated_hedge") or {}
                 hedge_enabled = bool(h_cfg.get("enabled", False)) or bool(pos.get("has_associated_hedge"))
-                parent_id = pos.get("id") or leg_cfg.get("id")
+                parent_id = pos.get("id") or worker_leg_cfg.get("id")
 
                 active_hedge = None
                 with _ENGINE_LOCK:
@@ -15452,7 +15479,7 @@ class StraddleManager:
                                         break
                                 active_hedge = {
                                     "id": f"hedge_adopted_{int(time.time()*1000)}",
-                                    "leg_id": f"hedge_{leg_cfg.get('id', 'leg')}",
+                                    "leg_id": f"hedge_{worker_leg_cfg.get('id', 'leg')}",
                                     "status": "OPEN",
                                     "side": "BUY",
                                     "product": bp.get("product", "NRML"),
@@ -15528,8 +15555,8 @@ class StraddleManager:
                             short_strike=new_short_strike,
                             init_otm=reset_otm,
                             option_type=opt_type,
-                            expiry_type=leg_cfg.get("expiry", "Weekly"),
-                            custom_expiry_ms=contract.get("expiry_ms") or contract.get("expiry") or leg_cfg.get("custom_expiry_ms"),
+                            expiry_type=worker_leg_cfg.get("expiry", "Weekly"),
+                            custom_expiry_ms=contract.get("expiry_ms") or contract.get("expiry") or worker_leg_cfg.get("custom_expiry_ms"),
                         )
 
                         if new_h_contract:
@@ -15541,17 +15568,17 @@ class StraddleManager:
                                 dummy_h_cfg = {
                                     "id": f"hedge_{parent_id}_{new_count}",
                                     "side": "Buy",
-                                    "product": leg_cfg.get("product", "NRML"),
+                                    "product": worker_leg_cfg.get("product", "NRML"),
                                     "strike_selection": f"OTM {reset_otm}",
                                     "option_type": opt_type,
-                                    "lots": leg_cfg.get("lots", 1),
+                                    "lots": worker_leg_cfg.get("lots", 1),
                                     "target_type": "None",
                                     "target_value": 0.0,
                                     "sl_type": "None",
                                     "sl_value": 0.0,
                                     "action": "Square off leg",
                                     "underlying": und,
-                                    "expiry": leg_cfg.get("expiry", "Weekly"),
+                                    "expiry": worker_leg_cfg.get("expiry", "Weekly"),
                                     "is_associated_hedge": True,
                                     "parent_leg_id": parent_id,
                                     "hedge_parent_type": opt_type,
@@ -15621,8 +15648,8 @@ class StraddleManager:
                         short_strike=new_short_strike,
                         init_otm=init_otm,
                         option_type=opt_type,
-                        expiry_type=leg_cfg.get("expiry", "Weekly"),
-                        custom_expiry_ms=contract.get("expiry_ms") or contract.get("expiry") or leg_cfg.get("custom_expiry_ms"),
+                        expiry_type=worker_leg_cfg.get("expiry", "Weekly"),
+                        custom_expiry_ms=contract.get("expiry_ms") or contract.get("expiry") or worker_leg_cfg.get("custom_expiry_ms"),
                     )
 
                     # INVIOLABLE SAFETY CHECK: Hedge must never match short leg or violate OTM direction
@@ -15637,8 +15664,8 @@ class StraddleManager:
                             short_strike=new_short_strike,
                             init_otm=max(10, init_otm),
                             option_type=opt_type,
-                            expiry_type=leg_cfg.get("expiry", "Weekly"),
-                            custom_expiry_ms=contract.get("expiry_ms") or contract.get("expiry") or leg_cfg.get("custom_expiry_ms"),
+                            expiry_type=worker_leg_cfg.get("expiry", "Weekly"),
+                            custom_expiry_ms=contract.get("expiry_ms") or contract.get("expiry") or worker_leg_cfg.get("custom_expiry_ms"),
                         )
                         if new_h_contract and float(new_h_contract.get("strike_price", 0.0)) == float(new_short_strike):
                             new_h_contract = None
@@ -15650,17 +15677,17 @@ class StraddleManager:
                         dummy_h_cfg = {
                             "id": f"hedge_{parent_id}_{new_count}",
                             "side": "Buy",
-                            "product": leg_cfg.get("product", "NRML"),
+                            "product": worker_leg_cfg.get("product", "NRML"),
                             "strike_selection": f"OTM {init_otm}",
                             "option_type": opt_type,
-                            "lots": leg_cfg.get("lots", 1),
+                            "lots": worker_leg_cfg.get("lots", 1),
                             "target_type": "None",
                             "target_value": 0.0,
                             "sl_type": "None",
                             "sl_value": 0.0,
                             "action": "Square off leg",
                             "underlying": und,
-                            "expiry": leg_cfg.get("expiry", "Weekly"),
+                            "expiry": worker_leg_cfg.get("expiry", "Weekly"),
                             "is_associated_hedge": True,
                             "parent_leg_id": parent_id,
                             "hedge_parent_type": opt_type,
@@ -15700,13 +15727,13 @@ class StraddleManager:
                         return
 
                 # Pre-fetch margin & quotes during T-2.5s pre-shift window so T-0s dispatches with zero REST lag
-                incoming_re_side = str(leg_cfg.get("side") or pos.get("side") or "SELL").upper()
+                incoming_re_side = str(worker_leg_cfg.get("side") or pos.get("side") or "SELL").upper()
                 auto_release_margin = bool(adv.get("auto_release_margin_reentry", True)) and (incoming_re_side == "SELL")
                 prefetched_avail_m = None
                 prefetched_req_m = None
                 if should_pre_shift and auto_release_margin and mode == "LIVE_BROKER" and self.is_broker_connected():
                     try:
-                        total_lots_pre = int(leg_cfg.get("lots", 1))
+                        total_lots_pre = int(worker_leg_cfg.get("lots", 1))
                         total_qty_pre = total_lots_pre * mult
                         f_pre = broker.get_funds(force_refresh=True) if hasattr(broker, "get_funds") else {}
                         prefetched_avail_m = float((f_pre or {}).get("available_margin") or 0.0)
@@ -15815,7 +15842,7 @@ class StraddleManager:
                     need_release = True
                     reason_tag = ""
                     try:
-                        total_lots = int(leg_cfg.get("lots", 1))
+                        total_lots = int(worker_leg_cfg.get("lots", 1))
                         total_qty_chk = total_lots * mult
                         if prefetched_avail_m is not None:
                             avail_m = prefetched_avail_m
@@ -15866,7 +15893,7 @@ class StraddleManager:
                 strat["_last_re_entry_ts"] = time.time()
                 try:
                     new_pos = self._place_leg_entry_order(
-                        leg_cfg,
+                        worker_leg_cfg,
                         contract,
                         mult,
                         broker,
@@ -15888,7 +15915,7 @@ class StraddleManager:
                             unblocked_items = (unblocked_items or []) + more_unblocked
                             re_p, re_q = self._fetch_live_quotes([contract["instrument_key"]])
                             new_pos = self._place_leg_entry_order(
-                                leg_cfg,
+                                worker_leg_cfg,
                                 contract,
                                 mult,
                                 broker,
@@ -15985,15 +16012,15 @@ class StraddleManager:
                     new_pos["re_execute_leg_type"] = clean_opt
                     new_pos["re_execute_trigger"] = clean_trig
                     # Preserve re-execute configurations on the new position
-                    new_pos["sl_re_execute_type"] = leg_cfg.get("sl_re_execute_type") or pos.get("sl_re_execute_type", "RE EXECUTE")
-                    new_pos["sl_re_execute_count"] = int(leg_cfg.get("sl_re_execute_count") if leg_cfg.get("sl_re_execute_count") is not None else pos.get("sl_re_execute_count", 1))
-                    new_pos["target_re_execute_type"] = leg_cfg.get("target_re_execute_type") or pos.get("target_re_execute_type", "RE EXECUTE")
-                    new_pos["target_re_execute_count"] = int(leg_cfg.get("target_re_execute_count") if leg_cfg.get("target_re_execute_count") is not None else pos.get("target_re_execute_count", 2))
+                    new_pos["sl_re_execute_type"] = worker_leg_cfg.get("sl_re_execute_type") or pos.get("sl_re_execute_type", "RE EXECUTE")
+                    new_pos["sl_re_execute_count"] = int(worker_leg_cfg.get("sl_re_execute_count") if worker_leg_cfg.get("sl_re_execute_count") is not None else pos.get("sl_re_execute_count", 1))
+                    new_pos["target_re_execute_type"] = worker_leg_cfg.get("target_re_execute_type") or pos.get("target_re_execute_type", "RE EXECUTE")
+                    new_pos["target_re_execute_count"] = int(worker_leg_cfg.get("target_re_execute_count") if worker_leg_cfg.get("target_re_execute_count") is not None else pos.get("target_re_execute_count", 2))
                     if active_hedge:
                         new_pos["has_associated_hedge"] = True
                         new_pos["associated_hedge_id"] = active_hedge.get("id")
                         new_pos["associated_hedge"] = h_cfg
-                        active_hedge["parent_leg_id"] = new_pos.get("id") or leg_cfg.get("id")
+                        active_hedge["parent_leg_id"] = new_pos.get("id") or worker_leg_cfg.get("id")
 
                     target_sid = strat.get("strategy_id") or strat.get("id") or self._active_strategy_id
                     auth_strat = self.get_strategy(target_sid) or self.get_strategy(strat.get("name")) or strat
@@ -16070,6 +16097,15 @@ class StraddleManager:
                             self._trigger_margin_auto_exit(strat, broker, source=f"Re-Execute #{new_count}")
                         else:
                             self._auto_square_off_associated_hedge(strat, pos, broker, reason=f"Re-entry order rejected ({err_msg})")
+                else:
+                    self._log_event(
+                        f"Re-Execute #{new_count} returned empty result for {contract.get('trading_symbol', pos.get('symbol'))}. Auto squaring off associated hedge.",
+                        level="ERROR",
+                        strategy_name=strat.get("name"),
+                        strategy_id=strat.get("strategy_id"),
+                        underlying=und,
+                    )
+                    self._auto_square_off_associated_hedge(strat, pos, broker, reason="Re-entry order returned empty result")
 
             def _runner_wrapper():
                 try:
@@ -16077,6 +16113,15 @@ class StraddleManager:
                 except Exception as e_run:
                     logger.exception(f"[RE-ENTRY WORKER CRASH] Unexpected error in re-entry worker for {pos.get('symbol')}: {e_run}")
                     self._log_event(f"[RE-ENTRY WORKER ERROR] Failed executing re-entry for {pos.get('symbol')}: {e_run}", level="ERROR")
+                    try:
+                        self.send_telegram_error_alert(
+                            title="Re-Entry Execution Failed",
+                            strategy_name=strat.get("name") or "",
+                            symbol=pos.get("symbol") or "",
+                            message=f"Re-entry worker error for {pos.get('symbol')}: {e_run}",
+                        )
+                    except Exception:
+                        pass
                 finally:
                     with _ENGINE_LOCK:
                         pos["_re_entry_in_progress"] = False
@@ -16482,7 +16527,10 @@ class StraddleManager:
                     has_remaining_re_entries = False
                     chk_sched = self.get_strategy_schedule_status(strat)
                     if not has_pending_re_entry and (chk_sched.get("can_enter") or (strat.get("status") == "TRADE_ACTIVE" and not chk_sched.get("is_after_end") and not chk_sched.get("is_after_reentry_cutoff"))):
-                        latest_short = matching_all_shorts[-1] if matching_all_shorts else None
+                        latest_short = max(
+                            matching_all_shorts,
+                            key=lambda p: (float(p.get("_exit_epoch_ts") or 0.0), float(p.get("_entry_epoch_ts") or 0.0))
+                        ) if matching_all_shorts else None
                         if latest_short and not latest_short.get("_re_entry_dispatched"):
                             exit_r_u = str(latest_short.get("exit_reason", "")).upper()
                             if not exit_r_u:
@@ -21193,7 +21241,20 @@ class StraddleManager:
         with _ENGINE_LOCK:
             und = self.get_active_underlying()
             is_terminated = (self._state.get("status") == "TERMINATED")
-            any_enabled = any(s.get("enabled", False) or any(p.get("status") == "OPEN" for p in s.get("positions", [])) for s in self._strategies)
+            any_enabled = any(
+                s.get("enabled", False)
+                or s.get("_re_entry_in_progress")
+                or s.get("re_execution_pending")
+                or bool(s.get("_active_re_entries"))
+                or any(
+                    p.get("status") == "OPEN"
+                    or p.get("_re_entry_evaluating")
+                    or p.get("_re_entry_in_progress")
+                    or p.get("re_execution_pending")
+                    for p in s.get("positions", [])
+                )
+                for s in self._strategies
+            )
             self._state["algo_running"] = (not is_terminated and any_enabled)
             self._state["live_feed_running"] = True
             self._state["order_api_running"] = True
@@ -21269,9 +21330,18 @@ class StraddleManager:
             today_name = current_day_name()
             today_s = today_ist_str()
 
-            # Check if any strategy has open positions
+            # Check if any strategy has open positions or active re-entry / evaluation in flight
             has_any_open = any(
-                any(p.get("status") in ("OPEN", "EXIT_PENDING", "ERROR") and int(p.get("quantity") or 0) > 0 for p in s.get("positions", []))
+                s.get("_re_entry_in_progress")
+                or s.get("re_execution_pending")
+                or bool(s.get("_active_re_entries"))
+                or any(
+                    (p.get("status") in ("OPEN", "EXIT_PENDING", "ERROR") and int(p.get("quantity") or 0) > 0)
+                    or p.get("_re_entry_evaluating")
+                    or p.get("_re_entry_in_progress")
+                    or p.get("re_execution_pending")
+                    for p in s.get("positions", [])
+                )
                 for s in self._strategies
             )
 
@@ -21329,6 +21399,12 @@ class StraddleManager:
                     and any(
                         p.get("status") == "ERROR"
                         and int(p.get("quantity") or 0) > 0
+                        and (
+                            float(p.get("avg_ent_price") or 0.0) > 0.0
+                            or (str(p.get("entry_qty") or "").isdigit() and int(p.get("entry_qty")) > 0)
+                            or bool(p.get("_exit_in_progress"))
+                            or "[EXIT" in str(p.get("error_message") or "").upper()
+                        )
                         and not p.get("_exit_in_progress")
                         and int(p.get("_exit_retry_count") or 0) < 3
                         and not self._is_permanent_order_rejection(str(p.get("error") or p.get("error_message") or ""))
@@ -21338,9 +21414,25 @@ class StraddleManager:
                 )
                 has_open_positions = has_live_open_positions or any(p.get("status") == "ERROR" and int(p.get("quantity") or 0) > 0 for p in strat_positions)
                 has_completed_positions = any(p.get("status") in ("COMPLETE", "CLOSED", "EXITED") for p in strat_positions)
+                re_or_shift_busy = (
+                    bool(strat.get("_re_entry_in_progress"))
+                    or bool(strat.get("_latcher_in_progress"))
+                    or bool(strat.get("_entry_in_progress"))
+                    or bool(strat.get("_exit_in_progress"))
+                    or bool(strat.get("re_execution_pending"))
+                    or bool(strat.get("_active_re_entries"))
+                    or any(
+                        p.get("re_execution_pending")
+                        or p.get("_re_entry_evaluating")
+                        or p.get("_re_entry_in_progress")
+                        or p.get("_exit_in_progress")
+                        or p.get("_single_exit_running")
+                        for p in strat_positions
+                    )
+                )
 
                 # If all legs completed and no open positions, mark strategy as STOPPED for the day
-                if has_completed_positions and not has_open_positions and not strat.get("_re_entry_in_progress") and not strat.get("_latcher_in_progress") and not strat.get("_manual_reset") and not strat.get("re_execution_pending") and not any(p.get("re_execution_pending") for p in strat_positions):
+                if has_completed_positions and not has_open_positions and not re_or_shift_busy and not strat.get("_manual_reset"):
                     if strat.get("status") not in ("STOPPED", "TERMINATED"):
                         strat["status"] = "STOPPED"
                         strat["has_traded_today"] = True
@@ -21518,7 +21610,7 @@ class StraddleManager:
                         strat["entry_error"] = f"Trading hours ended ({et})"
                         if strat_status not in ("TERMINATED", "ENTRY_FAILED"):
                             strat["status"] = "TERMINATED"
-                elif has_completed_positions and not has_open_positions and not strat.get("_re_entry_in_progress") and not strat.get("_latcher_in_progress") and not strat.get("_manual_reset") and not strat.get("re_execution_pending") and not any(p.get("re_execution_pending") for p in strat_positions):
+                elif has_completed_positions and not has_open_positions and not re_or_shift_busy and not strat.get("_manual_reset"):
                     if strat_status not in ("STOPPED", "TERMINATED", "ENTRY_FAILED"):
                         strat["status"] = "STOPPED"
                     strat["entry_error"] = "All legs completed for today"

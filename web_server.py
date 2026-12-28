@@ -265,7 +265,7 @@ def api_kotak_status():
 @app.route("/api/kotak/login", methods=["POST"])
 def api_kotak_login():
     try:
-        client = kotak_auth.get_authenticated_client(force=True, force_relogin=True)
+        client = kotak_auth.get_authenticated_client(force=True, force_relogin=True, manual_trigger=True)
         if client:
             return jsonify({"success": True, "message": "Authenticated with Kotak Neo successfully!"})
         err = kotak_auth.get_last_auth_error() or "Login failed. Please verify credentials and whitelist IP."
@@ -280,7 +280,7 @@ def api_kotak_save_credentials():
         data = request.get_json(silent=True) or {}
         ok = config.save_kotak_credentials(data)
         if ok:
-            kotak_auth.invalidate_session()
+            kotak_auth.invalidate_session(clear_tokens=True)
             return jsonify({"success": True, "message": "Kotak Neo credentials saved successfully."})
         return jsonify({"success": False, "error": "Failed to save credentials."}), 500
     except Exception as e:
@@ -2825,9 +2825,16 @@ fi
         # Check authentication on startup in background so web server starts immediately
         def _bg_auth_check():
             try:
-                if not kotak_auth.is_session_active_for_today():
+                # 1. Restore today's existing verified session from disk (zero TOTP calls, works 24/7)
+                if kotak_auth.is_session_active_for_today():
+                    logger.info("[StartupAuth] Existing Kotak Neo session active/restored cleanly without re-login.")
+                    return
+                # 2. Only auto-login on active trading days (Mon-Fri, non-holiday) and outside rate-limit cooldown
+                if kotak_auth._is_trading_day_today():
                     logger.info("Attempting startup authentication with Kotak Neo (automated TOTP + 2FA MPIN)...")
                     kotak_auth.get_authenticated_client(force=True)
+                else:
+                    logger.info("[StartupAuth] Weekend/holiday detected; skipping automatic TOTP login on startup.")
             except Exception as ex:
                 logger.warning(f"Startup auth check notice: {ex}")
         Thread(target=_bg_auth_check, daemon=True, name="StartupAuthWorker").start()

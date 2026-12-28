@@ -861,9 +861,9 @@ class KotakNeoBrokerAdapter(BaseBrokerAdapter):
                 if is_auth_err and retry_depth < 2:
                     logger.warning(
                         f"[Kotak Neo] Broker reported session/2FA auth error: '{err_msg}'. "
-                        f"Auto-invalidating session and re-authenticating with fresh TOTP + MPIN (attempt {retry_depth + 1}/2)..."
+                        f"Auto-invalidating stale session and re-authenticating with fresh TOTP + MPIN (attempt {retry_depth + 1}/2)..."
                     )
-                    kotak_auth.invalidate_session()
+                    kotak_auth.invalidate_session(expected_client=client)
                     fresh_client = kotak_auth.get_authenticated_client(force=True)
                     if fresh_client is not None and kotak_auth.is_client_trading_ready(fresh_client):
                         logger.info("[Kotak Neo] Fresh verified 2FA trading session established. Re-attempting order slice dispatch immediately...")
@@ -951,7 +951,7 @@ class KotakNeoBrokerAdapter(BaseBrokerAdapter):
                     retry_cli = client
                     if retry_depth == 2:
                         try:
-                            fresh_client = kotak_auth.get_authenticated_client(force=True)
+                            fresh_client = kotak_auth.get_authenticated_client(force=False)
                             if fresh_client:
                                 retry_cli = fresh_client
                         except Exception:
@@ -1072,7 +1072,7 @@ class KotakNeoBrokerAdapter(BaseBrokerAdapter):
             is_auth_err = any(k in err_str.lower() for k in KOTAK_AUTH_ERROR_PATTERNS)
             if is_auth_err and retry_depth < 2:
                 logger.warning(f"[Kotak Neo] Exception indicates session/2FA auth error: '{err_str}'. Auto-reauthenticating and retrying...")
-                kotak_auth.invalidate_session()
+                kotak_auth.invalidate_session(expected_client=client)
                 fresh_client = kotak_auth.get_authenticated_client(force=True)
                 if fresh_client is not None and kotak_auth.is_client_trading_ready(fresh_client):
                     return self._place_single_order(
@@ -1126,7 +1126,8 @@ class KotakNeoBrokerAdapter(BaseBrokerAdapter):
                 retry_cli = client
                 if is_conn_drop or retry_depth == 2:
                     try:
-                        fresh_client = kotak_auth.get_authenticated_client(force=True)
+                        kotak_auth.warm_up_connection(client, force=True)
+                        fresh_client = kotak_auth.get_authenticated_client(force=False)
                         if fresh_client:
                             retry_cli = fresh_client
                     except Exception:
@@ -1735,7 +1736,7 @@ class KotakNeoBrokerAdapter(BaseBrokerAdapter):
         eliminating concurrent position margin spikes.
         Default poll interval is 5ms (0.005s) for ultra-low latency execution.
         """
-        client = self._get_client()
+        client = self._get_client(allow_force=False)
         if client is None:
             return {"filled": False, "status": "NO_CLIENT", "error": "Kotak Neo client not authenticated."}
 
@@ -2535,10 +2536,10 @@ class KotakNeoBrokerAdapter(BaseBrokerAdapter):
                         if "429" in eb_str or "too many request" in eb_str:
                             self._last_429_ts = time.time()
                             logger.debug("[Kotak Neo] Rate limited (429) during quotes. Throttling.")
-                        elif "401" in eb_str or "unauthorized" in eb_str:
+                        elif "401" in eb_str or "unauthorized" in eb_str or "session expired" in eb_str:
                             logger.warning("[Kotak Neo] 401 Unauthorized during quotes. Triggering session refresh...")
                             try:
-                                kotak_auth.invalidate_session()
+                                kotak_auth.invalidate_session(expected_client=client)
                                 kotak_auth.get_authenticated_client(force=True)
                             except Exception:
                                 pass
@@ -2563,10 +2564,10 @@ class KotakNeoBrokerAdapter(BaseBrokerAdapter):
                         if sc == 429 or "too many request" in res_err or "rate limit" in res_err:
                             self._last_429_ts = time.time()
                             continue
-                        if sc in (401, 403) or "unauthorized" in res_err or "session" in res_err or "invalid jwt" in res_err:
+                        if sc in (401, 403) or any(tok_err in res_err for tok_err in ("unauthorized", "session expired", "session invalid", "invalid session", "session not found", "invalid jwt")):
                             logger.warning(f"[Kotak Neo] Auth/session error in quotes response ({sc}: {res_err}). Refreshing session...")
                             try:
-                                kotak_auth.invalidate_session()
+                                kotak_auth.invalidate_session(expected_client=client)
                                 fresh_cli = kotak_auth.get_authenticated_client(force=True)
                                 if fresh_cli is not None and batches:
                                     retry_res = fresh_cli.quotes(instrument_tokens=batches[0], quote_type="all")
