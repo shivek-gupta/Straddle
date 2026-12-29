@@ -1251,10 +1251,12 @@ class StraddleManager:
                     elif not has_open and has_err and s_pos:
                         # Strategy whose entry orders previously failed purely due to 2FA / session auth before login was complete
                         all_auth_err = all(
-                            any(k in str(p.get("error_message") or p.get("error") or "").lower() for k in ("2fa", "complete the 2fa", "session", "unauthorized", "token"))
+                            kotak_auth.is_auth_error_text(str(p.get("error_message") or p.get("error") or ""))
                             for p in s_pos
                         )
                         chk = self.get_strategy_schedule_status(s)
+                        if all_auth_err and chk.get("can_enter"):
+                            kotak_auth.ensure_live_trading_session(min_verify_interval_sec=5.0)
                         if all_auth_err and chk.get("can_enter") and kotak_auth.is_client_trading_ready():
                             logger.info(f"[Startup Auto-Heal] Strategy '{s.get('name')}' ({sid}) previously failed due to 2FA. Broker is now fully authenticated. Auto-recovering strategy entry...")
                             self._log_event(
@@ -5178,6 +5180,7 @@ class StraddleManager:
                 }
                 # BUY NEW HEDGE FIRST!
                 self._log_event(f"[Dynamic Hedge Realignment] Buying new hedge {new_h_contract['trading_symbol']} FIRST before squaring off old hedge '{old_h_pos.get('symbol')}'...")
+                realign_gen = int(strat.get("_reset_generation") or 0)
                 new_h_pos = self._place_leg_entry_order(
                     dummy_h_cfg,
                     new_h_contract,
@@ -5185,6 +5188,7 @@ class StraddleManager:
                     broker,
                     adv,
                     strategy=strat,
+                    entry_generation=realign_gen,
                     is_re_entry=False,
                     entry_reason=f"Realigned Hedge ({opt_type}) [OTM +{reset_otm} • Replaced {old_h_pos.get('symbol')}]"
                 )
@@ -8068,13 +8072,15 @@ class StraddleManager:
             if isinstance(strat.get("advanced_settings"), dict):
                 adv.update(strat["advanced_settings"])
 
-            # Pre-warm Kotak broker session & verify 2FA readiness ahead of start_time
+            # Pre-warm Kotak broker session & verify LIVE 2FA readiness ahead of start_time
             try:
                 kotak_auth.warm_up_connection()
                 self._last_warm_ts = time.time()
-                cli_pw = kotak_auth.get_authenticated_client(force=False)
+                cli_pw = kotak_auth.ensure_live_trading_session(min_verify_interval_sec=20.0)
                 if cli_pw is not None and kotak_auth.is_client_trading_ready(cli_pw):
                     self._last_auth_ready_ts = time.time()
+                else:
+                    self._last_auth_ready_ts = 0.0
             except Exception:
                 pass
 
@@ -8228,21 +8234,23 @@ class StraddleManager:
                     return
 
                 # Pre-flight check: ensure active, verified 2FA trading session before dispatching orders
-                # Skip synchronous re-verification if pre-warming confirmed readiness within last 15s
-                cli = kotak_auth.get_authenticated_client(force=False)
+                # Skip synchronous re-verification if pre-warming confirmed live readiness within last 15s
                 recently_verified = (time.time() - getattr(self, "_last_auth_ready_ts", 0.0)) < 15.0
-                if cli is None or (not recently_verified and not kotak_auth.is_client_trading_ready(cli)):
+                if recently_verified:
+                    cli = kotak_auth.get_authenticated_client(force=False)
                     if cli is None or not kotak_auth.is_client_trading_ready(cli):
-                        cli = kotak_auth.get_authenticated_client(force=True)
-                    if cli is None or not kotak_auth.is_client_trading_ready(cli):
-                        auth_err = kotak_auth.get_last_auth_error() or "Kotak Neo authentication failed (2FA incomplete). Please check credentials in Settings."
-                        self._log_event(f"[{strat.get('name')}] Strategy entry aborted: {auth_err}", level="ERROR")
-                        strat["entry_error"] = auth_err
-                        strat["status"] = "ENTRY_FAILED"
-                        strat["_entry_in_progress"] = False
-                        self._save_strategies()
-                        return
-                    self._last_auth_ready_ts = time.time()
+                        recently_verified = False
+                if not recently_verified:
+                    cli = kotak_auth.ensure_live_trading_session(min_verify_interval_sec=15.0)
+                if cli is None or not kotak_auth.is_client_trading_ready(cli):
+                    auth_err = kotak_auth.get_last_auth_error() or "Kotak Neo authentication failed (2FA incomplete). Please check credentials in Settings."
+                    self._log_event(f"[{strat.get('name')}] Strategy entry aborted: {auth_err}", level="ERROR")
+                    strat["entry_error"] = auth_err
+                    strat["status"] = "ENTRY_FAILED"
+                    strat["_entry_in_progress"] = False
+                    self._save_strategies()
+                    return
+                self._last_auth_ready_ts = time.time()
                 if hasattr(broker, "_ensure_order_feed_started"):
                     broker._ensure_order_feed_started(cli)
 
@@ -8851,11 +8859,13 @@ class StraddleManager:
         adv: Dict[str, Any],
         strategy: Optional[Dict[str, Any]] = None,
         prefetched_quotes: Optional[Tuple[Dict, Dict]] = None,
-        entry_generation: int = 0,
+        entry_generation: Optional[int] = None,
         is_re_entry: bool = False,
         entry_reason: Optional[str] = None,
         exit_candle_time: Optional[str] = None,
     ) -> Optional[Dict[str, Any]]:
+        if entry_generation is None:
+            entry_generation = int(strategy.get("_reset_generation") or 0) if strategy is not None else 0
         side = leg_cfg.get("side", "Sell").upper()
         prod = leg_cfg.get("product", "NRML")
         lots = int(leg_cfg.get("lots", 1))
@@ -10314,6 +10324,7 @@ class StraddleManager:
                     return self.start_algo(sid, force_fresh=False)
 
             strat["_retry_in_progress"] = True
+            retry_gen = int(strat.get("_reset_generation") or 0)
             mode = strat.get("execution_mode") or self._state.get("execution_mode", "LIVE_BROKER")
             adv = {}
             if isinstance(strat.get("advanced"), dict):
@@ -10331,13 +10342,13 @@ class StraddleManager:
                 if not self.is_broker_connected():
                     return {"success": False, "error": "Kotak Neo is DISCONNECTED in Settings"}
                 has_auth_fail = any(
-                    any(k in str(p.get("error_message") or p.get("error") or "").lower() for k in ("2fa", "complete the 2fa", "session", "unauthorized", "token"))
+                    kotak_auth.is_auth_error_text(str(p.get("error_message") or p.get("error") or ""))
                     for _, p in error_targets
                 )
-                force_login = has_auth_fail or not kotak_auth.is_client_trading_ready()
-                cli = kotak_auth.get_authenticated_client(force=force_login)
-                if not force_login and (cli is None or not kotak_auth.is_client_trading_ready(cli)):
-                    cli = kotak_auth.get_authenticated_client(force=True)
+                cli = kotak_auth.ensure_live_trading_session(
+                    min_verify_interval_sec=0.0 if has_auth_fail else 10.0,
+                    force_reauth=has_auth_fail,
+                )
                 if cli is None or not kotak_auth.is_client_trading_ready(cli):
                     auth_err = kotak_auth.get_last_auth_error() or "Kotak Neo authentication failed (2FA incomplete). Please check credentials in Settings."
                     return {"success": False, "error": auth_err}
@@ -10615,7 +10626,7 @@ class StraddleManager:
                     }
 
                     self._log_event(f"[{strat.get('name')}] Re-placing hedge order ({h_contract['trading_symbol']})...")
-                    new_h_pos = self._place_leg_entry_order(h_leg_cfg, h_contract, mult, broker, adv, strategy=strat, entry_reason=f"HEDGE RETRY ({h_contract['trading_symbol']})")
+                    new_h_pos = self._place_leg_entry_order(h_leg_cfg, h_contract, mult, broker, adv, strategy=strat, entry_generation=retry_gen, entry_reason=f"HEDGE RETRY ({h_contract['trading_symbol']})")
                     if new_h_pos and new_h_pos.get("status") == "OPEN":
                         # Replace error position with active hedge position
                         positions[idx] = new_h_pos
@@ -10631,6 +10642,8 @@ class StraddleManager:
                             broker.wait_for_order_fill(str(new_h_pos["order_id"]), 6.0, 0.025)
 
                         pending_short_tasks = []
+                        queued_short_indices = set()
+                        queued_short_cfg_ids = set()
                         if parent_cfg:
                             p_pos_idx = next(
                                 (i for i, p in enumerate(positions) 
@@ -10644,13 +10657,21 @@ class StraddleManager:
                                     level="INFO"
                                 )
                                 pending_short_tasks.append((p_pos_idx, parent_cfg, p_contract, "Parent Short Entry (Hedge Secured)"))
+                                if p_pos_idx is not None:
+                                    queued_short_indices.add(p_pos_idx)
+                                if parent_cfg.get("id"):
+                                    queued_short_cfg_ids.add(parent_cfg.get("id"))
 
                         # Also check if any OTHER sell legs in this strategy were waiting on prerequisite hedges
                         for other_idx, other_pos in enumerate(positions):
+                            if other_idx in queued_short_indices:
+                                continue
                             if other_pos.get("status") == "ERROR" and "prerequisite hedge" in str(other_pos.get("error_message", "")).lower():
                                 other_cfg = next((l for l in legs_cfg if l.get("id") == other_pos.get("id")), None)
                                 if not other_cfg and 0 <= other_idx < len(legs_cfg):
                                     other_cfg = legs_cfg[other_idx]
+                                if other_cfg and other_cfg.get("id") in queued_short_cfg_ids:
+                                    continue
                                 if other_cfg and str(other_cfg.get("side", "Sell")).upper() == "SELL":
                                     o_opt = other_cfg.get("option_type", "CE")
                                     o_h_open = any(
@@ -10678,6 +10699,9 @@ class StraddleManager:
                                         if o_contract:
                                             self._log_event(f"[{strat.get('name')}] Prerequisite hedge active for {other_pos.get('symbol')}! Placing short sell leg...", level="INFO")
                                             pending_short_tasks.append((other_idx, other_cfg, o_contract, "Short Entry (Prerequisite Hedge Secured)"))
+                                            queued_short_indices.add(other_idx)
+                                            if other_cfg.get("id"):
+                                                queued_short_cfg_ids.add(other_cfg.get("id"))
 
                         if pending_short_tasks:
                             def _place_waiting_short(task_idx, task_item):
@@ -10686,7 +10710,7 @@ class StraddleManager:
                                 t_idx, t_cfg, t_con, t_reason = task_item
                                 t_pos = self._place_leg_entry_order(
                                     t_cfg, t_con, mult, broker, adv,
-                                    strategy=strat, entry_reason=t_reason
+                                    strategy=strat, entry_generation=retry_gen, entry_reason=t_reason
                                 )
                                 return t_idx, t_pos
 
@@ -10917,7 +10941,7 @@ class StraddleManager:
                                     "hedge_parent_type": h_opt_type,
                                 }
                                 self._log_event(f"[{strat.get('name')}] Buying prerequisite hedge ({h_contract['trading_symbol']}) before retrying sell leg...")
-                                h_pos = self._place_leg_entry_order(h_leg_cfg, h_contract, mult, broker, adv, strategy=strat, entry_reason=f"HEDGE PREREQUISITE ({h_contract['trading_symbol']})")
+                                h_pos = self._place_leg_entry_order(h_leg_cfg, h_contract, mult, broker, adv, strategy=strat, entry_generation=retry_gen, entry_reason=f"HEDGE PREREQUISITE ({h_contract['trading_symbol']})")
                                 if h_pos and h_pos.get("status") == "OPEN":
                                     # Check if an existing error position for this hedge is already in positions
                                     existing_h_err_idx = next(
@@ -10938,7 +10962,7 @@ class StraddleManager:
                                     leg_cfg["associated_hedge_id"] = h_pos.get("id")
                                     leg_cfg["has_associated_hedge"] = True
 
-                new_pos = self._place_leg_entry_order(leg_cfg, contract, mult, broker, adv, strategy=strat, entry_reason="RETRY ENTRY (Error Recovery)")
+                new_pos = self._place_leg_entry_order(leg_cfg, contract, mult, broker, adv, strategy=strat, entry_generation=retry_gen, entry_reason="RETRY ENTRY (Error Recovery)")
                 if new_pos and new_pos.get("status") == "OPEN":
                     if pos.get("status") == "OPEN" and pos.get("remaining_lots", 0) > 0:
                         # Existing partially filled position: increment filled quantity!
@@ -10969,7 +10993,8 @@ class StraddleManager:
                         retried_failed.append((new_pos.get("symbol", "Leg"), new_pos.get("error", "Order rejected")))
 
             # FINAL SWEEP: Check if any configured leg from strat["legs"] is missing from positions!
-            for l_cfg in legs_cfg:
+            # When user filtered to specific leg(s), only sweep if not filtered so dismissed legs stay dismissed.
+            for l_cfg in ([] if has_filter else legs_cfg):
                 l_id = l_cfg.get("id")
                 has_active = any(
                     (p.get("id") == l_id or p.get("leg_id") == l_id) 
@@ -11003,7 +11028,7 @@ class StraddleManager:
                         self._log_event(f"[{strat.get('name')}] Placing missing leg '{c_missing['trading_symbol']}' ({l_cfg.get('side', 'Sell')})...", level="INFO")
                         m_pos = self._place_leg_entry_order(
                             l_cfg, c_missing, mult, broker, adv,
-                            strategy=strat, entry_reason=f"Missing Leg Entry ({l_cfg.get('side', 'Sell')})"
+                            strategy=strat, entry_generation=retry_gen, entry_reason=f"Missing Leg Entry ({l_cfg.get('side', 'Sell')})"
                         )
                         if m_pos:
                             m_idx = next((i for i, p in enumerate(positions) if p.get("id") == l_id and not p.get("is_associated_hedge")), None)
@@ -11044,13 +11069,17 @@ class StraddleManager:
                 self._save_strategies()
                 self._save_state()
 
-            return {
+            err_summary = "; ".join(f"{sym}: {err}" for sym, err in retried_failed if err)
+            res_payload = {
                 "success": len(retried_success) > 0,
                 "retried_success_count": len(retried_success),
                 "retried_failed_count": len(retried_failed),
                 "has_error_left": has_error_left,
                 "strategy": strat
             }
+            if len(retried_success) == 0 and err_summary:
+                res_payload["error"] = err_summary
+            return res_payload
         finally:
             with _ENGINE_LOCK:
                 strat["_retry_in_progress"] = False
@@ -11290,6 +11319,7 @@ class StraddleManager:
                 })
 
                 # INVIOLABLE HEDGE RULE: If this is a BUY (Hedge) leg, BUY new leg FIRST, then SELL old leg!
+                shift_gen = int(strat.get("_reset_generation") or 0)
                 if pos_side == "BUY":
                     self._log_event(f"[Hedge Shift] Buying new hedge leg {new_contract['trading_symbol']} FIRST before squaring off old hedge {curr_sym}...")
                     new_pos = self._place_leg_entry_order(
@@ -11299,6 +11329,7 @@ class StraddleManager:
                         broker=broker,
                         adv=adv,
                         strategy=strat,
+                        entry_generation=shift_gen,
                         is_re_entry=True,
                         entry_reason=f"HEDGE SHIFT (Replaced {curr_sym})"
                     )
@@ -11342,6 +11373,7 @@ class StraddleManager:
                         broker=broker,
                         adv=adv,
                         strategy=strat,
+                        entry_generation=shift_gen,
                         is_re_entry=True,
                         entry_reason=f"SHIFT STRIKE (From {curr_sym})"
                     )
@@ -14618,6 +14650,24 @@ class StraddleManager:
                     def _bg_reconcile_fill(b_obj, o_id, p_obj, q_val, side_str):
                         try:
                             f = b_obj.wait_for_order_fill(o_id, timeout_sec=5.0, poll_interval_sec=0.05)
+                            if f and f.get("status") in ("REJECTED", "CANCELLED", "FAILED"):
+                                rej_msg = str(f.get("error") or f"Urgent exit order {o_id} {f.get('status')}")
+                                with _ENGINE_LOCK:
+                                    p_obj["status"] = "ERROR"
+                                    p_obj["repair_needed"] = True
+                                    p_obj["error"] = rej_msg
+                                    p_obj["error_message"] = f"[EXIT REJECTED] {rej_msg}"
+                                    p_obj["_exit_in_progress"] = False
+                                self._log_event(
+                                    f"🚨 Urgent exit order {o_id} for {p_obj.get('symbol')} was {f.get('status')}: {rej_msg}",
+                                    level="ERROR",
+                                    strategy_name=p_obj.get("strategy_name"),
+                                    strategy_id=p_obj.get("strategy_id"),
+                                    underlying=p_obj.get("underlying"),
+                                )
+                                self._save_strategies()
+                                self._save_state()
+                                return
                             if f and float(f.get("price") or 0.0) > 0:
                                 exit_px_f = float(f["price"])
                                 with _ENGINE_LOCK:
@@ -15294,10 +15344,13 @@ class StraddleManager:
                 PRE_SHIFT_LEAD_SEC = 2.5
                 should_pre_shift = (total_wait > 3.0)
 
+                re_entry_gen = int(strat.get("_reset_generation") or 0)
                 def _safe_interruptible_sleep(secs: float) -> bool:
                     start_s = time.time()
                     while (time.time() - start_s) < secs:
                         if self._stop_event.is_set():
+                            return False
+                        if int(strat.get("_reset_generation") or 0) != re_entry_gen:
                             return False
                         if strat.get("_manual_square_off") or strat.get("status") in ("TERMINATED", "SQUARED_OFF"):
                             return False
@@ -15590,6 +15643,7 @@ class StraddleManager:
                                     broker,
                                     adv,
                                     strategy=strat,
+                                    entry_generation=re_entry_gen,
                                     is_re_entry=False,
                                     entry_reason=f"Shifted Hedge ({opt_type}) [OTM +{reset_otm} • Replaced {curr_hedge_strike:.0f}]"
                                 )
@@ -15699,6 +15753,7 @@ class StraddleManager:
                             broker,
                             adv,
                             strategy=strat,
+                            entry_generation=re_entry_gen,
                             is_re_entry=False,
                             entry_reason=f"HEDGE FOR RE-EXECUTE #{new_count} ({pos.get('symbol', 'Main')})"
                         )
@@ -15900,6 +15955,7 @@ class StraddleManager:
                         adv,
                         strategy=strat,
                         prefetched_quotes=(re_p, re_q),
+                        entry_generation=re_entry_gen,
                         is_re_entry=True,
                         entry_reason=re_reason_str,
                         exit_candle_time=pos.get("exit_time") or now_dt.strftime("%H:%M:%S"),
@@ -15922,6 +15978,7 @@ class StraddleManager:
                                 adv,
                                 strategy=strat,
                                 prefetched_quotes=(re_p, re_q),
+                                entry_generation=re_entry_gen,
                                 is_re_entry=True,
                                 entry_reason=re_reason_str,
                                 exit_candle_time=pos.get("exit_time") or now_dt.strftime("%H:%M:%S"),
@@ -21167,8 +21224,12 @@ class StraddleManager:
             + "• All counters, locks, and closed ledgers cleared for today.",
             category="system_events",
         )
-        # Refresh Kotak Scrip Master freeze/lot/tick specs for the new trading day
+        # Refresh Kotak Scrip Master freeze/lot/tick specs and verify live broker session for the new trading day
         def _bg_daily_sync():
+            try:
+                kotak_auth.ensure_live_trading_session(min_verify_interval_sec=0.0)
+            except Exception as e_auth_d:
+                logger.debug(f"[Daily Auto-Reset] Session verification note: {e_auth_d}")
             try:
                 import instrument_sync
                 instrument_sync.sync_instruments_from_kotak(force=True)
@@ -21236,6 +21297,36 @@ class StraddleManager:
                             except Exception as e_h:
                                 logger.error(f"[Auto-Heal] Error recovering strategy {target_sid}: {e_h}")
                         threading.Thread(target=_run_bg_heal, args=(sid,), daemon=True).start()
+                elif not has_open_leg and s_pos and s.get("status") == "ENTRY_FAILED" and self.is_broker_connected():
+                    all_auth_err = all(
+                        p.get("status") == "ERROR" and kotak_auth.is_auth_error_text(str(p.get("error_message") or p.get("error") or ""))
+                        for p in s_pos
+                    )
+                    today_h = today_ist_str()
+                    last_ent_ts = float(s.get("_last_entry_attempt_ts") or 0.0)
+                    if (
+                        all_auth_err
+                        and s.get("_auto_heal_auth_done_date") != today_h
+                        and last_ent_ts > 0
+                        and (now_ts - last_ent_ts) <= 300.0
+                        and time.time() >= kotak_auth._get_persisted_retry_until()
+                    ):
+                        chk_h = self.get_strategy_schedule_status(s)
+                        if chk_h.get("is_day_scheduled") and chk_h.get("is_within_time_window") and not chk_h.get("is_market_holiday"):
+                            sid = s.get("strategy_id")
+                            s["_auto_heal_auth_done_date"] = today_h
+                            self._log_event(
+                                f"[{s.get('name')}] 🛡️ [AUTO-HEAL AUTH] Entry failed due to stale session token. Re-authenticating and auto-recovering strategy entry...",
+                                level="WARNING"
+                            )
+                            def _run_bg_auth_heal(target_sid):
+                                try:
+                                    cli_h = kotak_auth.ensure_live_trading_session(min_verify_interval_sec=0.0, force_reauth=True)
+                                    if cli_h is not None and kotak_auth.is_client_trading_ready(cli_h):
+                                        self.retry_failed_legs(strategy_id=target_sid, is_auto_heal=True)
+                                except Exception as e_ha:
+                                    logger.error(f"[Auto-Heal Auth] Error recovering strategy {target_sid}: {e_ha}")
+                            threading.Thread(target=_run_bg_auth_heal, args=(sid,), daemon=True).start()
 
         all_active_keys = set()
         with _ENGINE_LOCK:

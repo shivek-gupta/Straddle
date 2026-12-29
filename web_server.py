@@ -2536,7 +2536,7 @@ def _execute_safe_git_pull_operation():
     # 5. Trigger fresh instrument synchronization in background post-reset
     try:
         from instrument_sync import sync_instruments_from_kotak
-        threading.Thread(target=sync_instruments_from_kotak, kwargs={"force": False}, daemon=True).start()
+        Thread(target=sync_instruments_from_kotak, kwargs={"force": False}, daemon=True).start()
     except Exception as e_sync:
         logger.warning(f"[GitPull] Post-reset instrument sync check: {e_sync}")
 

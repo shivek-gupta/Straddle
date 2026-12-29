@@ -43,7 +43,10 @@ def today_ist_str() -> str:
 
 
 _AUTH_LOCK = threading.RLock()
+_LIVE_VERIFY_LOCK = threading.Lock()
 _ACTIVE_CLIENT: Optional[NeoAPI] = None
+_ACTIVE_SESSION_DATE: str = ""
+_LAST_LIVE_VERIFY_TS: float = 0.0
 _LAST_LOGIN_ATTEMPT: float = 0.0
 _LAST_LOGIN_SUCCESS_TS: float = 0.0
 _LAST_USED_TOTP_STEP: int = 0
@@ -53,6 +56,69 @@ _LAST_AUTH_ERROR: str = ""
 _CONSECUTIVE_AUTH_FAILURES: int = 0
 _NEXT_RETRY_ALLOWED_TS: float = 0.0
 _LAST_RESTORE_ATTEMPT_TS: float = 0.0
+_CACHED_CLOCK_DRIFT: float = 0.0
+_CACHED_CLOCK_DRIFT_TS: float = 0.0
+
+KOTAK_AUTH_ERROR_PATTERNS = (
+    "2fa",
+    "complete the 2fa",
+    "two factor",
+    "two-factor",
+    "accessing this application",
+    "unauthorized",
+    "session expired",
+    "token expired",
+    "invalid token",
+    "invalid jwt",
+    "invalid session",
+    "invalid session token",
+    "session token",
+    "jwt expired",
+    "session invalid",
+    "session not found",
+    "100008",
+    "not authenticated",
+    "auth failed",
+    "authentication failed",
+    "please login",
+    "login again",
+    "view token",
+    "edit token",
+    "trade token",
+)
+
+
+def is_auth_error_text(err_msg: Any) -> bool:
+    """Return True if an error string indicates an expired, invalid, or unauthenticated Kotak session."""
+    if not err_msg:
+        return False
+    low = str(err_msg).lower()
+    if any(p in low for p in KOTAK_AUTH_ERROR_PATTERNS):
+        return True
+    if "session" in low and any(w in low for w in ("invalid", "expired", "not found", "missing", "unauthorized", "token")):
+        return True
+    return False
+
+
+def is_auth_error_response(res: Any) -> bool:
+    """Return True if a Kotak Neo API response dict/object indicates an auth or session token error."""
+    if res is None:
+        return False
+    if isinstance(res, dict):
+        for code_k in ("stCode", "status_code", "code"):
+            sc = res.get(code_k)
+            try:
+                if sc is not None and int(sc) in (401, 403, 100008):
+                    return True
+            except Exception:
+                pass
+        err_txt = _extract_neo_error(res)
+        if is_auth_error_text(err_txt):
+            return True
+        if "fault" in res and is_auth_error_text(str(res.get("fault"))):
+            return True
+        return False
+    return is_auth_error_text(str(res))
 
 
 def _close_neo_client(client: Optional[NeoAPI]) -> None:
@@ -132,26 +198,24 @@ def _start_connection_warmup_daemon():
 
 
 def get_network_time_offset() -> float:
-    """Calculate time drift (in seconds) between system clock and Kotak Neo / NTP server."""
-    try:
-        r = requests.head("https://mis.kotaksecurities.com", timeout=3)
-        server_date = r.headers.get("Date")
-        if server_date:
-            import email.utils
-            server_ts = email.utils.parsedate_to_datetime(server_date).timestamp()
-            return server_ts - time.time()
-    except Exception:
-        pass
-    try:
-        r = requests.head("https://www.google.com", timeout=3)
-        server_date = r.headers.get("Date")
-        if server_date:
-            import email.utils
-            server_ts = email.utils.parsedate_to_datetime(server_date).timestamp()
-            return server_ts - time.time()
-    except Exception:
-        pass
-    return 0.0
+    """Calculate time drift (in seconds) between system clock and Kotak Neo / NTP server (cached 1h)."""
+    global _CACHED_CLOCK_DRIFT, _CACHED_CLOCK_DRIFT_TS
+    now_ts = time.time()
+    if _CACHED_CLOCK_DRIFT_TS > 0 and (now_ts - _CACHED_CLOCK_DRIFT_TS) < 3600.0:
+        return _CACHED_CLOCK_DRIFT
+    for probe_url in ("https://mis.kotaksecurities.com", "https://www.google.com"):
+        try:
+            r = requests.head(probe_url, timeout=1.2)
+            server_date = r.headers.get("Date")
+            if server_date:
+                import email.utils
+                server_ts = email.utils.parsedate_to_datetime(server_date).timestamp()
+                _CACHED_CLOCK_DRIFT = server_ts - time.time()
+                _CACHED_CLOCK_DRIFT_TS = time.time()
+                return _CACHED_CLOCK_DRIFT
+        except Exception:
+            pass
+    return _CACHED_CLOCK_DRIFT
 
 
 def get_last_auth_error() -> str:
@@ -253,8 +317,8 @@ def save_cached_session(data: Dict[str, Any]):
 def is_client_trading_ready(client: Optional[NeoAPI] = None) -> bool:
     """
     Inviolable verification: check if the NeoAPI client instance has completed
-    both Step 1 (TOTP Login) and Step 2 (MPIN 2FA Validation) and possesses
-    active, valid trade authorization tokens ('edit_token' & 'edit_sid').
+    both Step 1 (TOTP Login) and Step 2 (MPIN 2FA Validation), belongs to today's
+    IST session date, has an unexpired JWT edit_token, and holds edit_sid.
     """
     c = client or _ACTIVE_CLIENT
     if c is None:
@@ -264,7 +328,18 @@ def is_client_trading_ready(client: Optional[NeoAPI] = None) -> bool:
         return False
     edit_token = getattr(cfg, "edit_token", None)
     edit_sid = getattr(cfg, "edit_sid", None)
-    return bool(edit_token and edit_sid and str(edit_token).strip() and str(edit_sid).strip())
+    if not (edit_token and edit_sid and str(edit_token).strip() and str(edit_sid).strip()):
+        return False
+    today_s = today_ist_str()
+    sess_date = getattr(c, "_straddle_session_date", None)
+    if sess_date and sess_date != today_s:
+        return False
+    if c is _ACTIVE_CLIENT and _ACTIVE_SESSION_DATE and _ACTIVE_SESSION_DATE != today_s:
+        return False
+    exp_ts = _extract_jwt_exp(edit_token)
+    if exp_ts and time.time() >= (exp_ts - 60.0):
+        return False
+    return True
 
 
 def _extract_neo_error(res: Any) -> str:
@@ -365,7 +440,7 @@ def _get_persisted_retry_until() -> float:
 
 def invalidate_session(expected_client: Optional[NeoAPI] = None, clear_tokens: bool = False):
     """Clear memory client and cached session state on genuine 401/2FA expiration without racing fresh logins."""
-    global _ACTIVE_CLIENT, _LAST_AUTH_ERROR, _LAST_LOGIN_SUCCESS_TS
+    global _ACTIVE_CLIENT, _ACTIVE_SESSION_DATE, _LAST_LIVE_VERIFY_TS, _LAST_AUTH_ERROR, _LAST_LOGIN_SUCCESS_TS
     with _AUTH_LOCK:
         if expected_client is not None and _ACTIVE_CLIENT is not None and _ACTIVE_CLIENT is not expected_client:
             logger.info("[Kotak Auth] Skipping invalidate_session: a newer active client is already established.")
@@ -375,6 +450,8 @@ def invalidate_session(expected_client: Optional[NeoAPI] = None, clear_tokens: b
             return
         old_cli = _ACTIVE_CLIENT
         _ACTIVE_CLIENT = None
+        _ACTIVE_SESSION_DATE = ""
+        _LAST_LIVE_VERIFY_TS = 0.0
         _LAST_LOGIN_SUCCESS_TS = 0.0
         _LAST_AUTH_ERROR = "Session expired or unauthorized (2FA required)"
         _close_neo_client(old_cli)
@@ -389,9 +466,71 @@ def invalidate_session(expected_client: Optional[NeoAPI] = None, clear_tokens: b
         logger.info("[Kotak Auth] Session invalidated. Ready for re-authentication.")
 
 
+def verify_session_live(client: Optional[NeoAPI] = None, min_interval_sec: float = 20.0) -> bool:
+    """
+    Actively probe Kotak Neo gateway with a lightweight authenticated limits() call
+    to confirm the server has not invalidated the session token (e.g. 'invalid session token').
+    Never invalidates a healthy session on transient network timeouts or 429 rate limits.
+    """
+    global _LAST_LIVE_VERIFY_TS
+    c = client or _ACTIVE_CLIENT
+    if not is_client_trading_ready(c):
+        return False
+    now_ts = time.time()
+    if min_interval_sec > 0 and c is _ACTIVE_CLIENT and (now_ts - _LAST_LIVE_VERIFY_TS) < min_interval_sec:
+        return True
+
+    with _LIVE_VERIFY_LOCK:
+        c = client or _ACTIVE_CLIENT
+        if not is_client_trading_ready(c):
+            return False
+        now_ts = time.time()
+        if min_interval_sec > 0 and c is _ACTIVE_CLIENT and (now_ts - _LAST_LIVE_VERIFY_TS) < min_interval_sec:
+            return True
+        try:
+            lim_res = c.limits()
+            if is_auth_error_response(lim_res):
+                err_txt = _extract_neo_error(lim_res) or str(lim_res)
+                logger.warning(f"[Kotak Auth] Live session probe rejected by broker ({err_txt}). Invalidating stale session...")
+                invalidate_session(expected_client=c)
+                return False
+            res_low = str(lim_res).lower()
+            if "rate limit" not in res_low and "too many request" not in res_low and "100025" not in res_low:
+                _LAST_LIVE_VERIFY_TS = time.time()
+            return True
+        except Exception as e:
+            if is_auth_error_text(str(e)):
+                logger.warning(f"[Kotak Auth] Live session probe exception ({e}). Invalidating stale session...")
+                invalidate_session(expected_client=c)
+                return False
+            logger.debug(f"[Kotak Auth] Live session probe transient notice (preserving session): {e}")
+            return is_client_trading_ready(c)
+
+
+def ensure_live_trading_session(min_verify_interval_sec: float = 20.0, force_reauth: bool = False) -> Optional[NeoAPI]:
+    """
+    Ensure an active, date-valid, server-verified Kotak Neo trading client is available.
+    If the current session fails live verification, invalidates it and re-authenticates via TOTP + MPIN.
+    """
+    if force_reauth:
+        if _ACTIVE_CLIENT is not None:
+            invalidate_session(expected_client=_ACTIVE_CLIENT)
+        else:
+            invalidate_session(clear_tokens=False)
+        cli = get_authenticated_client(force=True, force_relogin=True)
+        return cli if is_client_trading_ready(cli) else None
+
+    cli = get_authenticated_client(force=False)
+    if cli is None or not is_client_trading_ready(cli):
+        cli = get_authenticated_client(force=True)
+    if cli is not None and not verify_session_live(cli, min_interval_sec=min_verify_interval_sec):
+        cli = get_authenticated_client(force=True)
+    return cli if (cli is not None and is_client_trading_ready(cli)) else None
+
+
 def restore_session_from_disk(verify_with_broker: bool = True) -> Optional[NeoAPI]:
     """Restore today's already-authenticated Kotak Neo session from disk across restarts without re-running TOTP."""
-    global _ACTIVE_CLIENT, _LAST_AUTH_ERROR, _LAST_LOGIN_SUCCESS_TS, _CONSECUTIVE_AUTH_FAILURES, _NEXT_RETRY_ALLOWED_TS, _LAST_RESTORE_ATTEMPT_TS
+    global _ACTIVE_CLIENT, _ACTIVE_SESSION_DATE, _LAST_LIVE_VERIFY_TS, _LAST_AUTH_ERROR, _LAST_LOGIN_SUCCESS_TS, _CONSECUTIVE_AUTH_FAILURES, _NEXT_RETRY_ALLOWED_TS, _LAST_RESTORE_ATTEMPT_TS
     with _AUTH_LOCK:
         if _ACTIVE_CLIENT is not None and is_client_trading_ready(_ACTIVE_CLIENT):
             return _ACTIVE_CLIENT
@@ -455,8 +594,8 @@ def restore_session_from_disk(verify_with_broker: bool = True) -> Optional[NeoAP
 
             if verify_with_broker:
                 lim_res = client.limits()
-                lim_err = _extract_neo_error(lim_res).lower()
-                if any(k in lim_err for k in ("unauthorized", "401", "expired", "invalid token", "invalid jwt", "2fa", "not authenticated")):
+                if is_auth_error_response(lim_res):
+                    lim_err = _extract_neo_error(lim_res) or str(lim_res)
                     logger.info(f"[Kotak Auth] Persisted disk session rejected by broker ({lim_err}); will require fresh login.")
                     _close_neo_client(client)
                     session["is_authenticated"] = False
@@ -464,7 +603,10 @@ def restore_session_from_disk(verify_with_broker: bool = True) -> Optional[NeoAP
                     save_cached_session(session)
                     return None
 
+            setattr(client, "_straddle_session_date", today_ist_str())
             _ACTIVE_CLIENT = client
+            _ACTIVE_SESSION_DATE = today_ist_str()
+            _LAST_LIVE_VERIFY_TS = now_ts
             _LAST_AUTH_ERROR = ""
             _CONSECUTIVE_AUTH_FAILURES = 0
             _NEXT_RETRY_ALLOWED_TS = 0.0
@@ -501,7 +643,7 @@ def get_authenticated_client(force: bool = False, force_relogin: bool = False, m
     - force=True: restores from disk first, and only runs TOTP+MPIN login if no valid session exists and cooldown allows.
     - force_relogin=True: used when user explicitly clicks Login / Save Credentials.
     """
-    global _ACTIVE_CLIENT, _LAST_LOGIN_ATTEMPT, _LAST_LOGIN_SUCCESS_TS, _LAST_USED_TOTP_STEP, _LAST_AUTH_ERROR_ALERT_TS, _LAST_AUTH_ERROR, _CONSECUTIVE_AUTH_FAILURES, _NEXT_RETRY_ALLOWED_TS
+    global _ACTIVE_CLIENT, _ACTIVE_SESSION_DATE, _LAST_LIVE_VERIFY_TS, _LAST_LOGIN_ATTEMPT, _LAST_LOGIN_SUCCESS_TS, _LAST_USED_TOTP_STEP, _LAST_AUTH_ERROR_ALERT_TS, _LAST_AUTH_ERROR, _CONSECUTIVE_AUTH_FAILURES, _NEXT_RETRY_ALLOWED_TS
 
     # Fast path: Zero-lock atomic read for parallel sub-millisecond order dispatch
     if not force_relogin:
@@ -527,6 +669,12 @@ def get_authenticated_client(force: bool = False, force_relogin: bool = False, m
         if not force_relogin:
             if _ACTIVE_CLIENT is not None and is_client_trading_ready(_ACTIVE_CLIENT):
                 return _ACTIVE_CLIENT
+            if _ACTIVE_CLIENT is not None:
+                logger.info("[Kotak Auth] Clearing stale/date-expired in-memory client before re-authenticating.")
+                _close_neo_client(_ACTIVE_CLIENT)
+                _ACTIVE_CLIENT = None
+                _ACTIVE_SESSION_DATE = ""
+                _LAST_LIVE_VERIFY_TS = 0.0
             restored = restore_session_from_disk(verify_with_broker=True)
             if restored is not None and is_client_trading_ready(restored):
                 return restored
@@ -611,10 +759,11 @@ def get_authenticated_client(force: bool = False, force_relogin: bool = False, m
                 synced_epoch = time.time() + drift
                 cur_totp_step = int(synced_epoch // 30)
                 # If the exact same 30s TOTP code was already consumed on a prior login in this window,
-                # wait cleanly for the next 30s step when retrying (or if remaining <= 6s) so Kotak doesn't reject reused TOTP.
+                # wait cleanly for the next 30s step when retrying so Kotak doesn't reject reused TOTP.
                 if _LAST_USED_TOTP_STEP == cur_totp_step and attempt > 1:
-                    rem_step_s = 30.2 - (synced_epoch % 30)
-                    if 0 < rem_step_s <= 12.0:
+                    rem_step_s = 30.3 - (synced_epoch % 30)
+                    if 0 < rem_step_s <= 30.5:
+                        logger.info(f"[Kotak Auth] Waiting {rem_step_s:.1f}s for fresh 30s TOTP window on retry...")
                         time.sleep(rem_step_s)
                         synced_epoch = time.time() + drift
                         cur_totp_step = int(synced_epoch // 30)
@@ -646,8 +795,11 @@ def get_authenticated_client(force: bool = False, force_relogin: bool = False, m
                 if val_err or not edit_token or not edit_sid:
                     raise RuntimeError(f"MPIN 2FA Validation failed: {val_err or 'No trade authorization token received from Kotak Neo (2FA incomplete)'}")
 
+                setattr(client, "_straddle_session_date", today_ist_str())
                 old_cli_prev = _ACTIVE_CLIENT
                 _ACTIVE_CLIENT = client
+                _ACTIVE_SESSION_DATE = today_ist_str()
+                _LAST_LIVE_VERIFY_TS = time.time()
                 if old_cli_prev is not None and old_cli_prev is not client:
                     _close_neo_client(old_cli_prev)
                 _LAST_AUTH_ERROR = ""
@@ -701,8 +853,17 @@ def get_authenticated_client(force: bool = False, force_relogin: bool = False, m
                 _LAST_AUTH_ERROR = str(e)
                 logger.warning(f"[Kotak Auth] Auto-login attempt {attempt}/2 failed: {e}")
                 err_low = _LAST_AUTH_ERROR.lower()
-                # Never hammer a 2nd attempt 1.5s later when Kotak rejected due to rate limits or invalid credentials!
-                if any(k in err_low for k in ("too many request", "rate limit", "429", "invalid mpin", "invalid totp", "blocked")):
+                # Never hammer a 2nd attempt when Kotak rejected due to rate limits, invalid MPIN, or blocked account.
+                # For TOTP errors near window boundaries or same-step reuse, allow attempt 2 to roll into the next 30s window.
+                if any(k in err_low for k in ("too many request", "rate limit", "429", "invalid mpin", "blocked")):
+                    break
+                if "invalid totp" in err_low and attempt == 1:
+                    synced_now_e = time.time() + drift
+                    if _LAST_USED_TOTP_STEP == int(synced_now_e // 30) or (synced_now_e % 30) >= 20.0 or (synced_now_e % 30) <= 5.0:
+                        rem_s = max(1.5, 30.3 - (synced_now_e % 30))
+                        logger.info(f"[Kotak Auth] TOTP boundary/reuse notice; waiting {rem_s:.1f}s for next 30s TOTP step...")
+                        time.sleep(min(rem_s, 30.5))
+                        continue
                     break
                 if attempt == 1:
                     time.sleep(1.5)
@@ -798,12 +959,20 @@ def start_morning_scheduler():
                     if now < start_window:
                         sleep_seconds = max(10, min((start_window - now).total_seconds(), 300))
                     elif start_window <= now <= end_window:
-                        # Intraday market hours: Ensure valid 2FA trading session is perpetually active
-                        if not is_session_active_for_today():
+                        # Intraday market hours: Ensure valid 2FA trading session is both active AND server-verified
+                        session_ok = is_session_active_for_today()
+                        if session_ok:
+                            session_ok = verify_session_live(_ACTIVE_CLIENT, min_interval_sec=120.0)
+                        if not session_ok:
                             if time.time() >= _get_persisted_retry_until():
-                                logger.info("[Scheduler] Intraday session check: Kotak Neo session missing or incomplete. Re-authenticating...")
+                                logger.info("[Scheduler] Intraday session check: Kotak Neo session missing, stale, or invalidated. Re-authenticating...")
                                 get_authenticated_client(force=True)
-                        sleep_seconds = 180  # Check session health every 3 minutes during market hours
+                        now_sec = now.hour * 3600 + now.minute * 60 + now.second
+                        # Tighten probe cadence right before MCX (09:00) & NSE (09:15) market opens so auth is verified fresh
+                        if (8 * 3600 + 57 * 60 <= now_sec < 9 * 3600) or (9 * 3600 + 11 * 60 <= now_sec < 9 * 3600 + 15 * 60):
+                            sleep_seconds = 25
+                        else:
+                            sleep_seconds = 180  # Check session health every 3 minutes during market hours
                     else:
                         tomorrow = now + datetime.timedelta(days=1)
                         target_tomorrow = tomorrow.replace(hour=8, minute=15, second=0, microsecond=0)

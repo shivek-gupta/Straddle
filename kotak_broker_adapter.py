@@ -93,29 +93,7 @@ def _next_unique_tag(tag_prefix: str) -> str:
     epoch_sub = int(time.time() * 1000) % 1000000
     return f"{clean_prefix}{epoch_sub:06d}{seq:03d}"
 
-KOTAK_AUTH_ERROR_PATTERNS = (
-    "2fa",
-    "complete the 2fa",
-    "two factor",
-    "two-factor",
-    "accessing this application",
-    "unauthorized",
-    "session expired",
-    "token expired",
-    "invalid token",
-    "jwt expired",
-    "session invalid",
-    "session not found",
-    "100008",
-    "not authenticated",
-    "auth failed",
-    "authentication failed",
-    "please login",
-    "login again",
-    "view token",
-    "edit token",
-    "trade token",
-)
+KOTAK_AUTH_ERROR_PATTERNS = kotak_auth.KOTAK_AUTH_ERROR_PATTERNS
 
 logger = logging.getLogger("kotak_broker_adapter")
 logger.setLevel(logging.INFO)
@@ -654,6 +632,12 @@ class KotakNeoBrokerAdapter(BaseBrokerAdapter):
                             backoff = 2.0
                     except Exception as e_of:
                         logger.debug(f"[Kotak OrderFeed WS] reconnect loop notice: {e_of}")
+                        if kotak_auth.is_auth_error_text(str(e_of)):
+                            try:
+                                kotak_auth.invalidate_session(expected_client=cur_cli)
+                                kotak_auth.get_authenticated_client(force=True)
+                            except Exception:
+                                pass
                         time.sleep(max(3.0, backoff))
                         backoff = min(30.0, backoff * 1.5)
 
@@ -857,7 +841,7 @@ class KotakNeoBrokerAdapter(BaseBrokerAdapter):
                     err_msg = str(res)
 
                 # 1. Specialized Auto-Re-Authentication on Session Expiry or 2FA Incompletion:
-                is_auth_err = any(k in err_msg.lower() for k in KOTAK_AUTH_ERROR_PATTERNS)
+                is_auth_err = kotak_auth.is_auth_error_text(err_msg) or kotak_auth.is_auth_error_response(res)
                 if is_auth_err and retry_depth < 2:
                     logger.warning(
                         f"[Kotak Neo] Broker reported session/2FA auth error: '{err_msg}'. "
@@ -881,7 +865,8 @@ class KotakNeoBrokerAdapter(BaseBrokerAdapter):
                             tick_size=tick_size,
                             retry_depth=retry_depth + 1,
                             symbol=symbol,
-                            instrument_key=instrument_key
+                            instrument_key=instrument_key,
+                            mkt_max_buffer_inr=mkt_max_buffer_inr,
                         )
 
                 # 1b. Rate-Limit Protection (Kotak 100025 / 429 / "rate limit exceeded"):
@@ -911,7 +896,8 @@ class KotakNeoBrokerAdapter(BaseBrokerAdapter):
                         tick_size=tick_size,
                         retry_depth=retry_depth + 1,
                         symbol=symbol,
-                        instrument_key=instrument_key
+                        instrument_key=instrument_key,
+                        mkt_max_buffer_inr=mkt_max_buffer_inr,
                     )
 
                 # 2. Specialized Transient Core / RMS Concurrency Lock Auto-Retry (keeps existing session intact):
@@ -970,7 +956,8 @@ class KotakNeoBrokerAdapter(BaseBrokerAdapter):
                         tick_size=tick_size,
                         retry_depth=retry_depth + 1,
                         symbol=symbol,
-                        instrument_key=instrument_key
+                        instrument_key=instrument_key,
+                        mkt_max_buffer_inr=mkt_max_buffer_inr,
                     )
 
                 # 2. Specialized LPP (Limit Price Protection / Circuit Limit) auto-clamp & instant retry:
@@ -997,7 +984,8 @@ class KotakNeoBrokerAdapter(BaseBrokerAdapter):
                         tick_size=tick_size,
                         retry_depth=retry_depth + 1,
                         symbol=symbol,
-                        instrument_key=instrument_key
+                        instrument_key=instrument_key,
+                        mkt_max_buffer_inr=mkt_max_buffer_inr,
                     )
                 elif low_lpp_m and clean_tt == "S" and retry_depth < 2:
                     low_lpp = float(low_lpp_m.group(1))
@@ -1020,7 +1008,8 @@ class KotakNeoBrokerAdapter(BaseBrokerAdapter):
                         tick_size=tick_size,
                         retry_depth=retry_depth + 1,
                         symbol=symbol,
-                        instrument_key=instrument_key
+                        instrument_key=instrument_key,
+                        mkt_max_buffer_inr=mkt_max_buffer_inr,
                     )
 
                 # 3. General market order disallowance fallback (e.g. error from core on pure MKT):
@@ -1051,7 +1040,8 @@ class KotakNeoBrokerAdapter(BaseBrokerAdapter):
                         tick_size=tick_size,
                         retry_depth=retry_depth + 1,
                         symbol=symbol,
-                        instrument_key=instrument_key
+                        instrument_key=instrument_key,
+                        mkt_max_buffer_inr=mkt_max_buffer_inr,
                     )
 
                 logger.warning(f"[Kotak Neo] Order slice rejected: {err_msg} (res: {res})")
@@ -1069,7 +1059,7 @@ class KotakNeoBrokerAdapter(BaseBrokerAdapter):
         except Exception as e:
             err_str = str(e)
             logger.error(f"[Kotak Neo] Exception placing order slice: {err_str}")
-            is_auth_err = any(k in err_str.lower() for k in KOTAK_AUTH_ERROR_PATTERNS)
+            is_auth_err = kotak_auth.is_auth_error_text(err_str)
             if is_auth_err and retry_depth < 2:
                 logger.warning(f"[Kotak Neo] Exception indicates session/2FA auth error: '{err_str}'. Auto-reauthenticating and retrying...")
                 kotak_auth.invalidate_session(expected_client=client)
@@ -1089,7 +1079,8 @@ class KotakNeoBrokerAdapter(BaseBrokerAdapter):
                         tick_size=tick_size,
                         retry_depth=retry_depth + 1,
                         symbol=symbol,
-                        instrument_key=instrument_key
+                        instrument_key=instrument_key,
+                        mkt_max_buffer_inr=mkt_max_buffer_inr,
                     )
             elif any(k in err_str.lower() for k in (
                 "error from core", "from core", "timeout", "timed out",
@@ -1146,7 +1137,8 @@ class KotakNeoBrokerAdapter(BaseBrokerAdapter):
                     tick_size=tick_size,
                     retry_depth=retry_depth + 1,
                     symbol=symbol,
-                    instrument_key=instrument_key
+                    instrument_key=instrument_key,
+                    mkt_max_buffer_inr=mkt_max_buffer_inr,
                 )
             return {"success": False, "error": err_str}
 
@@ -1366,6 +1358,7 @@ class KotakNeoBrokerAdapter(BaseBrokerAdapter):
         order_type: Optional[str] = None,
         symbol: str = "",
         instrument_key: str = "",
+        retry_depth: int = 0,
     ) -> Dict[str, Any]:
         if "," in str(order_id):
             oids = [o.strip() for o in str(order_id).split(",") if o.strip()]
@@ -1501,15 +1494,37 @@ class KotakNeoBrokerAdapter(BaseBrokerAdapter):
                 trigger_price=clean_trig
             )
             st = str(res.get("stat", "")).lower() if isinstance(res, dict) else ""
-            if st in ("not_ok", "error", "failed"):
-                e_msg = res.get("errMsg") or res.get("emsg") or res.get("message") or "Order modification rejected by broker"
+            if st in ("not_ok", "error", "failed") or kotak_auth.is_auth_error_response(res):
+                e_msg = (res.get("errMsg") or res.get("emsg") or res.get("message") or "Order modification rejected by broker") if isinstance(res, dict) else str(res)
+                if (kotak_auth.is_auth_error_text(e_msg) or kotak_auth.is_auth_error_response(res)) and retry_depth < 2:
+                    logger.warning(f"[Kotak Neo] modify_order({order_id}) auth error: '{e_msg}'. Re-authenticating and retrying...")
+                    kotak_auth.invalidate_session(expected_client=client)
+                    fresh_cli = kotak_auth.get_authenticated_client(force=True)
+                    if fresh_cli is not None and kotak_auth.is_client_trading_ready(fresh_cli):
+                        return self.modify_order(
+                            order_id=order_id, quantity=quantity, price=price,
+                            trigger_price=trigger_price, order_type=order_type,
+                            symbol=symbol, instrument_key=instrument_key,
+                            retry_depth=retry_depth + 1,
+                        )
                 return {"success": False, "order_id": str(order_id), "error": str(e_msg), "data": res}
             return {"success": True, "order_id": str(order_id), "data": res}
         except Exception as e:
+            if kotak_auth.is_auth_error_text(str(e)) and retry_depth < 2:
+                logger.warning(f"[Kotak Neo] modify_order({order_id}) exception auth error: '{e}'. Re-authenticating and retrying...")
+                kotak_auth.invalidate_session(expected_client=client)
+                fresh_cli = kotak_auth.get_authenticated_client(force=True)
+                if fresh_cli is not None and kotak_auth.is_client_trading_ready(fresh_cli):
+                    return self.modify_order(
+                        order_id=order_id, quantity=quantity, price=price,
+                        trigger_price=trigger_price, order_type=order_type,
+                        symbol=symbol, instrument_key=instrument_key,
+                        retry_depth=retry_depth + 1,
+                    )
             logger.error(f"[Kotak Neo] Exception modifying order {order_id}: {e}")
             return {"success": False, "error": str(e)}
 
-    def cancel_order(self, order_id: str) -> Dict[str, Any]:
+    def cancel_order(self, order_id: str, retry_depth: int = 0) -> Dict[str, Any]:
         if "," in str(order_id):
             oids = [o.strip() for o in str(order_id).split(",") if o.strip()]
             if not oids:
@@ -1574,11 +1589,23 @@ class KotakNeoBrokerAdapter(BaseBrokerAdapter):
             _KOTAK_ORDER_LIMITER.acquire()
             res = client.cancel_order(order_id=str(order_id))
             st = str(res.get("stat", "")).lower() if isinstance(res, dict) else ""
-            if st in ("not_ok", "error", "failed"):
-                e_msg = res.get("errMsg") or res.get("emsg") or res.get("message") or "Order cancellation rejected by broker"
+            if st in ("not_ok", "error", "failed") or kotak_auth.is_auth_error_response(res):
+                e_msg = (res.get("errMsg") or res.get("emsg") or res.get("message") or "Order cancellation rejected by broker") if isinstance(res, dict) else str(res)
+                if (kotak_auth.is_auth_error_text(e_msg) or kotak_auth.is_auth_error_response(res)) and retry_depth < 2:
+                    logger.warning(f"[Kotak Neo] cancel_order({order_id}) auth error: '{e_msg}'. Re-authenticating and retrying...")
+                    kotak_auth.invalidate_session(expected_client=client)
+                    fresh_cli = kotak_auth.get_authenticated_client(force=True)
+                    if fresh_cli is not None and kotak_auth.is_client_trading_ready(fresh_cli):
+                        return self.cancel_order(order_id=order_id, retry_depth=retry_depth + 1)
                 return {"success": False, "order_id": str(order_id), "error": str(e_msg), "data": res}
             return {"success": True, "order_id": str(order_id), "data": res}
         except Exception as e:
+            if kotak_auth.is_auth_error_text(str(e)) and retry_depth < 2:
+                logger.warning(f"[Kotak Neo] cancel_order({order_id}) exception auth error: '{e}'. Re-authenticating and retrying...")
+                kotak_auth.invalidate_session(expected_client=client)
+                fresh_cli = kotak_auth.get_authenticated_client(force=True)
+                if fresh_cli is not None and kotak_auth.is_client_trading_ready(fresh_cli):
+                    return self.cancel_order(order_id=order_id, retry_depth=retry_depth + 1)
             logger.error(f"[Kotak Neo] Exception cancelling order {order_id}: {e}")
             return {"success": False, "error": str(e)}
 
@@ -2112,6 +2139,13 @@ class KotakNeoBrokerAdapter(BaseBrokerAdapter):
 
             try:
                 res = client.order_report()
+                if kotak_auth.is_auth_error_response(res):
+                    logger.warning("[Kotak Neo] order_report() returned auth/session error. Refreshing session and retrying...")
+                    kotak_auth.invalidate_session(expected_client=client)
+                    fresh_cli = kotak_auth.get_authenticated_client(force=True)
+                    if fresh_cli is not None and kotak_auth.is_client_trading_ready(fresh_cli):
+                        client = fresh_cli
+                        res = client.order_report()
                 if isinstance(res, dict) and (res.get("stCode") in (100025, 429) or "rate limit" in str(res).lower() or res.get("stat") == "too many request received"):
                     # Brief 0.45s rate-limit cooldown instead of freezing the orderbook cache for 5 seconds
                     self._order_book_rl_until = time.time() + 0.45
@@ -2170,10 +2204,22 @@ class KotakNeoBrokerAdapter(BaseBrokerAdapter):
                 return standardized
 
             except Exception as e:
+                if kotak_auth.is_auth_error_text(str(e)):
+                    logger.warning(f"[Kotak Neo] order_report() auth exception ({e}). Refreshing session...")
+                    try:
+                        kotak_auth.invalidate_session(expected_client=client)
+                        fresh_cli = kotak_auth.get_authenticated_client(force=True)
+                        if fresh_cli is not None and kotak_auth.is_client_trading_ready(fresh_cli):
+                            res2 = fresh_cli.order_report()
+                            data2 = res2.get("data") if isinstance(res2, dict) else res2
+                            if isinstance(data2, list):
+                                res = res2
+                    except Exception:
+                        pass
                 logger.error(f"[Kotak Neo] Exception reading order report: {e}")
                 return list(self._order_book_cache) if getattr(self, "_order_book_cache", None) else []
 
-    def get_positions(self, force: bool = False) -> List[Dict[str, Any]]:
+    def get_positions(self, force: bool = False, _auth_retried: bool = False) -> List[Dict[str, Any]]:
         now_ts = time.time()
         if not force and (now_ts - getattr(self, "_positions_cache_ts", 0.0)) < 2.0:
             return list(self._positions_cache) if self._positions_cache else []
@@ -2185,6 +2231,12 @@ class KotakNeoBrokerAdapter(BaseBrokerAdapter):
         self._positions_cache_ts = now_ts
         try:
             res = client.positions()
+            if kotak_auth.is_auth_error_response(res) and not _auth_retried:
+                logger.warning("[Kotak Neo] positions() returned auth/session error. Refreshing session and retrying...")
+                kotak_auth.invalidate_session(expected_client=client)
+                fresh_cli = kotak_auth.get_authenticated_client(force=True)
+                if fresh_cli is not None and kotak_auth.is_client_trading_ready(fresh_cli):
+                    return self.get_positions(force=True, _auth_retried=True)
             if isinstance(res, dict) and (res.get("stCode") == 100025 or "rate limit" in str(res).lower() or res.get("stat") == "too many request received"):
                 self._positions_cache_ts = now_ts + 3.5
                 return list(self._positions_cache) if self._positions_cache else []
@@ -2326,10 +2378,16 @@ class KotakNeoBrokerAdapter(BaseBrokerAdapter):
             self._positions_cache_ts = time.time()
             return standardized
         except Exception as e:
+            if kotak_auth.is_auth_error_text(str(e)) and not _auth_retried:
+                logger.warning(f"[Kotak Neo] positions() auth exception ({e}). Refreshing session and retrying...")
+                kotak_auth.invalidate_session(expected_client=client)
+                fresh_cli = kotak_auth.get_authenticated_client(force=True)
+                if fresh_cli is not None and kotak_auth.is_client_trading_ready(fresh_cli):
+                    return self.get_positions(force=True, _auth_retried=True)
             logger.error(f"[Kotak Neo] Exception fetching positions: {e}")
             return list(self._positions_cache) if self._positions_cache else []
 
-    def get_funds(self, force_refresh: bool = False) -> Dict[str, Any]:
+    def get_funds(self, force_refresh: bool = False, _auth_retried: bool = False) -> Dict[str, Any]:
         now_ts = time.time()
         if not force_refresh and (now_ts - getattr(self, "_funds_cache_ts", 0.0)) < 2.5:
             return self._funds_cache if self._funds_cache else {"available_margin": 0.0, "used_margin": 0.0, "net_cash": 0.0}
@@ -2341,6 +2399,12 @@ class KotakNeoBrokerAdapter(BaseBrokerAdapter):
         self._funds_cache_ts = now_ts
         try:
             res = client.limits()
+            if kotak_auth.is_auth_error_response(res) and not _auth_retried:
+                logger.warning("[Kotak Neo] limits() returned auth/session error. Refreshing session and retrying...")
+                kotak_auth.invalidate_session(expected_client=client)
+                fresh_cli = kotak_auth.get_authenticated_client(force=True)
+                if fresh_cli is not None and kotak_auth.is_client_trading_ready(fresh_cli):
+                    return self.get_funds(force_refresh=True, _auth_retried=True)
             if isinstance(res, dict) and (res.get("stCode") == 100025 or "rate limit" in str(res).lower() or res.get("stat") == "too many request received"):
                 self._funds_cache_ts = now_ts + 3.5
                 return self._funds_cache if self._funds_cache else {"available_margin": 0.0, "used_margin": 0.0, "net_cash": 0.0}
@@ -2377,6 +2441,12 @@ class KotakNeoBrokerAdapter(BaseBrokerAdapter):
                 return res_dict
             return {"available_margin": 0.0, "used_margin": 0.0, "net_cash": 0.0}
         except Exception as e:
+            if kotak_auth.is_auth_error_text(str(e)) and not _auth_retried:
+                logger.warning(f"[Kotak Neo] limits() auth exception ({e}). Refreshing session and retrying...")
+                kotak_auth.invalidate_session(expected_client=client)
+                fresh_cli = kotak_auth.get_authenticated_client(force=True)
+                if fresh_cli is not None and kotak_auth.is_client_trading_ready(fresh_cli):
+                    return self.get_funds(force_refresh=True, _auth_retried=True)
             logger.error(f"[Kotak Neo] Exception fetching funds: {e}")
             return self._funds_cache or {"available_margin": 0.0, "used_margin": 0.0, "net_cash": 0.0}
 
@@ -2536,8 +2606,8 @@ class KotakNeoBrokerAdapter(BaseBrokerAdapter):
                         if "429" in eb_str or "too many request" in eb_str:
                             self._last_429_ts = time.time()
                             logger.debug("[Kotak Neo] Rate limited (429) during quotes. Throttling.")
-                        elif "401" in eb_str or "unauthorized" in eb_str or "session expired" in eb_str:
-                            logger.warning("[Kotak Neo] 401 Unauthorized during quotes. Triggering session refresh...")
+                        elif kotak_auth.is_auth_error_text(eb_str):
+                            logger.warning("[Kotak Neo] Auth/session error during quotes. Triggering session refresh...")
                             try:
                                 kotak_auth.invalidate_session(expected_client=client)
                                 kotak_auth.get_authenticated_client(force=True)
@@ -2564,7 +2634,7 @@ class KotakNeoBrokerAdapter(BaseBrokerAdapter):
                         if sc == 429 or "too many request" in res_err or "rate limit" in res_err:
                             self._last_429_ts = time.time()
                             continue
-                        if sc in (401, 403) or any(tok_err in res_err for tok_err in ("unauthorized", "session expired", "session invalid", "invalid session", "session not found", "invalid jwt")):
+                        if kotak_auth.is_auth_error_response(res):
                             logger.warning(f"[Kotak Neo] Auth/session error in quotes response ({sc}: {res_err}). Refreshing session...")
                             try:
                                 kotak_auth.invalidate_session(expected_client=client)
@@ -2790,6 +2860,20 @@ class KotakNeoBrokerAdapter(BaseBrokerAdapter):
                 instrument_token=str(tok),
                 transaction_type=tt,
             )
+            if kotak_auth.is_auth_error_response(res):
+                logger.warning("[Kotak Neo] margin_required() returned auth/session error. Refreshing session and retrying...")
+                kotak_auth.invalidate_session(expected_client=client)
+                fresh_cli = kotak_auth.get_authenticated_client(force=True)
+                if fresh_cli is not None and kotak_auth.is_client_trading_ready(fresh_cli):
+                    res = fresh_cli.margin_required(
+                        exchange_segment=seg,
+                        price=prc_str,
+                        order_type=ot,
+                        product=clean_prod,
+                        quantity=str(int(quantity)),
+                        instrument_token=str(tok),
+                        transaction_type=tt,
+                    )
             if isinstance(res, dict):
                 d = res.get("data") if isinstance(res.get("data"), dict) else res
                 stat = d.get("stat") or res.get("stat")
