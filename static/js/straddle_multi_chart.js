@@ -42,10 +42,12 @@
         hoverIdx: -1,
     }));
 
-    function fmtP(v, curr) {
+    function fmtP(v, curr, modeStr) {
         if (!v || isNaN(v)) return "--";
         const prefix = curr === "USD" ? "$" : "₹";
-        return prefix + Number(v).toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+        const symU = String(modeStr || "").toUpperCase();
+        const maxDec = (curr === "USD" && (symU.includes("NG=F") || symU.includes("HG=F"))) ? 4 : (curr === "USD" && symU.includes("SI=F") ? 3 : 2);
+        return prefix + Number(v).toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: maxDec });
     }
 
     function openMultiStraddleChartModal(und) {
@@ -246,7 +248,7 @@
             }
             p.candles = Array.isArray(data && data.candles) ? data.candles : [];
             const ltpEl = document.getElementById(`mcPaneLtp_${idx}`);
-            if (ltpEl) ltpEl.textContent = fmtP(p.currentPrice, p.currency);
+            if (ltpEl) ltpEl.textContent = fmtP(p.currentPrice, p.currency, p.mode);
             drawMcPane(idx);
         } catch (e) {
             console.warn("Multi-chart pane load error:", e);
@@ -261,41 +263,74 @@
     async function refreshMcLiveTicks() {
         const cnt = LAYOUT_COUNTS[_layout] || 4;
         const keys = [];
+        const intlSyms = [];
         for (let i = 0; i < cnt; i++) {
             const p = _panes[i];
-            if (p.legs && p.legs.length) p.legs.forEach((l) => l.instrument_key && keys.push(l.instrument_key));
-        }
-        if (!keys.length) return;
-        try {
-            const r = await fetch("/api/straddle/live_ticks", {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ instrument_keys: [...new Set(keys)] }),
-            });
-            const d = await r.json();
-            const ticks = (d && d.ticks) || {};
-            for (let i = 0; i < cnt; i++) {
-                const p = _panes[i];
-                if (!p.legs || !p.legs.length || !p.candles.length) continue;
-                let sum = 0;
-                let ok = true;
-                p.legs.forEach((l) => {
-                    const tp = Number((ticks[l.instrument_key] || {}).ltp || 0);
-                    if (tp > 0) sum += tp;
-                    else ok = false;
-                });
-                if (ok && sum > 0) {
-                    p.currentPrice = Math.round(sum * 100) / 100;
-                    const last = p.candles[p.candles.length - 1];
-                    last.close = p.currentPrice;
-                    last.high = Math.max(last.high, p.currentPrice);
-                    last.low = Math.min(last.low, p.currentPrice);
-                    const ltpEl = document.getElementById(`mcPaneLtp_${i}`);
-                    if (ltpEl) ltpEl.textContent = fmtP(p.currentPrice, p.currency);
-                    drawMcPane(i);
-                }
+            if (String(p.mode || "").startsWith("INTL:")) {
+                intlSyms.push(String(p.mode).slice(5));
+            } else if (p.legs && p.legs.length) {
+                p.legs.forEach((l) => l.instrument_key && keys.push(l.instrument_key));
             }
-        } catch (_) {}
+        }
+        if (keys.length) {
+            try {
+                const r = await fetch("/api/straddle/live_ticks", {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({ instrument_keys: [...new Set(keys)] }),
+                });
+                const d = await r.json();
+                const ticks = (d && d.ticks) || {};
+                for (let i = 0; i < cnt; i++) {
+                    const p = _panes[i];
+                    if (!p.legs || !p.legs.length || !p.candles.length) continue;
+                    let sum = 0;
+                    let ok = true;
+                    p.legs.forEach((l) => {
+                        const tp = Number((ticks[l.instrument_key] || {}).ltp || 0);
+                        if (tp > 0) sum += tp;
+                        else ok = false;
+                    });
+                    if (ok && sum > 0) {
+                        p.currentPrice = Math.round(sum * 100) / 100;
+                        const last = p.candles[p.candles.length - 1];
+                        last.close = p.currentPrice;
+                        last.high = Math.max(last.high, p.currentPrice);
+                        last.low = Math.min(last.low, p.currentPrice);
+                        const ltpEl = document.getElementById(`mcPaneLtp_${i}`);
+                        if (ltpEl) ltpEl.textContent = fmtP(p.currentPrice, p.currency, p.mode);
+                        drawMcPane(i);
+                    }
+                }
+            } catch (_) {}
+        }
+        if (intlSyms.length) {
+            try {
+                const rI = await fetch("/api/straddle/intl_live_ticks", {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({ symbols: [...new Set(intlSyms)] }),
+                });
+                const dI = await rI.json();
+                const iTicks = (dI && dI.ticks) || {};
+                for (let i = 0; i < cnt; i++) {
+                    const p = _panes[i];
+                    if (!String(p.mode || "").startsWith("INTL:") || !p.candles.length) continue;
+                    const sym = String(p.mode).slice(5);
+                    const tp = Number(((iTicks[p.mode] || iTicks[sym]) || {}).ltp || 0);
+                    if (tp > 0) {
+                        p.currentPrice = tp;
+                        const last = p.candles[p.candles.length - 1];
+                        last.close = tp;
+                        last.high = Math.max(last.high, tp);
+                        last.low = Math.min(last.low, tp);
+                        const ltpEl = document.getElementById(`mcPaneLtp_${i}`);
+                        if (ltpEl) ltpEl.textContent = fmtP(p.currentPrice, p.currency, p.mode);
+                        drawMcPane(i);
+                    }
+                }
+            } catch (_) {}
+        }
     }
 
     function drawMcPane(idx) {
@@ -340,11 +375,12 @@
         ctx.fillStyle = "#64748b";
         ctx.font = "10px monospace";
         ctx.textAlign = "left";
+        const axisDec = (p.currency === "USD" && (String(p.mode).includes("NG=F") || String(p.mode).includes("HG=F"))) ? 4 : (p.currency === "USD" && String(p.mode).includes("SI=F") ? 3 : 2);
         for (let g = 0; g <= 4; g++) {
             const pv = minP + ((maxP - minP) * g) / 4;
             const gy = yOf(pv);
             ctx.beginPath(); ctx.moveTo(padL, gy); ctx.lineTo(w - padR, gy); ctx.stroke();
-            ctx.fillText(pv.toFixed(2), w - padR + 4, gy + 3);
+            ctx.fillText(pv.toFixed(axisDec), w - padR + 4, gy + 3);
         }
 
         const stepX = cw / bars.length;

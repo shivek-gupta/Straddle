@@ -83,6 +83,28 @@ def _now_ist_ms_str() -> str:
     return f"{dt.strftime('%H:%M:%S')}.{dt.microsecond // 1000:03d}"
 
 
+def _format_fill_ts_ms(raw_ts: Any) -> str:
+    """Ensure fill timestamps consistently carry HH:MM:SS.mmm millisecond precision."""
+    now_ms = _now_ist_ms_str()
+    s = str(raw_ts or "").strip()
+    if not s:
+        return now_ms
+    m_full = re.search(r"(\d{2}:\d{2}:\d{2}\.\d{3})", s)
+    if m_full:
+        return m_full.group(1)
+    m_hms = re.search(r"(\d{1,2}:\d{2}:\d{2})", s)
+    if m_hms:
+        hms = m_hms.group(1)
+        if len(hms.split(":")[0]) == 1:
+            hms = "0" + hms
+        # Only use current ms suffix when HH:MM:SS matches current wall-clock second (live fill);
+        # otherwise use .000 so historical fills don't borrow unrelated ms.
+        if hms == now_ms[:8]:
+            return now_ms
+        return f"{hms}.000"
+    return now_ms
+
+
 def _next_unique_tag(tag_prefix: str) -> str:
     """Thread-safe, lock-free-speed unique tag generator (<1us) to prevent Kotak Issue #30 collisions."""
     global _TAG_SEQ
@@ -353,18 +375,18 @@ def get_lot_size_for_symbol(symbol: str = "", instrument_key: str = "") -> int:
     return 65 if "NIFTY" in s else 15
 
 
-def get_freeze_limit_lots_for_symbol(symbol: str = "", instrument_key: str = "") -> int:
+def get_freeze_limit_lots_for_symbol(symbol: str = "", instrument_key: str = "", underlying: str = "") -> int:
     if not _MAP_LOADED:
         _init_kotak_symbol_maps()
     ik = str(instrument_key or "").strip()
     sym_u = str(symbol or "").strip().upper()
-    lot_sz = get_lot_size_for_symbol(symbol, instrument_key)
+    lot_sz = get_lot_size_for_symbol(symbol or underlying, instrument_key)
     for k in (ik, sym_u):
         if k and k in _KOTAK_FREEZE_MAP and _KOTAK_FREEZE_MAP[k] > 0 and lot_sz > 0:
             dyn_lots = _KOTAK_FREEZE_MAP[k] // lot_sz
             if dyn_lots > 0:
                 return dyn_lots
-    s = f"{symbol} {instrument_key}".upper()
+    s = f"{symbol} {instrument_key} {underlying}".upper()
     if "NSE_COM" in s or "CRUDEOILM_NSE" in s or "CRUDEOILMNSE" in s or "CRUDEOIL_NSE" in s or "CRUDEOILNSE" in s:
         is_mini_nse = ("CRUDEOILM_NSE" in s or "CRUDEOILMNSE" in s or ("CRUDEOILM" in s and "NSE_COM" in s))
         key_nse = "CRUDEOILM_NSE" if is_mini_nse else "CRUDEOIL_NSE"
@@ -372,6 +394,10 @@ def get_freeze_limit_lots_for_symbol(symbol: str = "", instrument_key: str = "")
     for und, fl_lots in sorted(getattr(config, "FREEZE_LIMIT_LOTS", {}).items(), key=lambda x: len(x[0]), reverse=True):
         if und in s:
             return fl_lots
+    if underlying:
+        norm_u = config.normalize_underlying_key(underlying)
+        if norm_u in getattr(config, "FREEZE_LIMIT_LOTS", {}):
+            return int(config.FREEZE_LIMIT_LOTS[norm_u])
     return 27 if "NIFTY" in s else 20
 
 
@@ -1319,6 +1345,8 @@ class KotakNeoBrokerAdapter(BaseBrokerAdapter):
         if order_ids:
             self._positions_cache = None
             self._positions_cache_ts = 0.0
+            self._order_book_cache = None
+            self._order_book_cache_ts = 0.0
             primary_id = order_ids[0] if len(order_ids) == 1 else ",".join(order_ids)
             # Calculate volume-weighted average price across successful slices
             weighted_prc_sum = 0.0
@@ -1818,7 +1846,7 @@ class KotakNeoBrokerAdapter(BaseBrokerAdapter):
                                 "filled": True, "status": "COMPLETE", "order_id": cid,
                                 "price": float(o.get("average_price") or o.get("price") or 0.0),
                                 "filled_quantity": int(o.get("filled_quantity") or o.get("quantity") or 0),
-                                "exchange_filled_time": o.get("order_timestamp") or _now_ist_ms_str(),
+                                "exchange_filled_time": _format_fill_ts_ms(o.get("order_timestamp")),
                             }
                         elif "REJ" in st or "CAN" in st:
                             resolved[cid] = {
@@ -1849,7 +1877,7 @@ class KotakNeoBrokerAdapter(BaseBrokerAdapter):
                                     "filled": True, "status": "COMPLETE", "order_id": cid,
                                     "price": float(o.get("average_price") or o.get("price") or 0.0),
                                     "filled_quantity": int(o.get("filled_quantity") or o.get("quantity") or 0),
-                                    "exchange_filled_time": o.get("order_timestamp") or _now_ist_ms_str(),
+                                    "exchange_filled_time": _format_fill_ts_ms(o.get("order_timestamp")),
                                 }
                             elif "REJ" in st or "CAN" in st:
                                 resolved[cid] = {
@@ -1966,7 +1994,7 @@ class KotakNeoBrokerAdapter(BaseBrokerAdapter):
                                 "order_id": oid_str,
                                 "price": float(o.get("average_price") or o.get("price") or 0.0),
                                 "filled_quantity": int(o.get("filled_quantity") or o.get("quantity") or 0),
-                                "exchange_filled_time": o.get("order_timestamp") or _now_ist_ms_str(),
+                                "exchange_filled_time": _format_fill_ts_ms(o.get("order_timestamp")),
                             }
                         elif "REJ" in st or "CAN" in st:
                             return {
@@ -2023,7 +2051,7 @@ class KotakNeoBrokerAdapter(BaseBrokerAdapter):
                             if traded_it:
                                 avg_p = float(traded_it.get("avgPrc", traded_it.get("prc", 0.0)) or 0.0)
                                 f_qty = int(traded_it.get("fldQty", traded_it.get("qty", 0)) or 0)
-                                fill_ist = str(traded_it.get("exchTm") or traded_it.get("ordDtTm") or "").strip() or _now_ist_ms_str()
+                                fill_ist = _format_fill_ts_ms(traded_it.get("exchTm") or traded_it.get("ordDtTm"))
                                 logger.info(f"[Kotak Neo] Order {oid_str} confirmed FILLED: avg_price={avg_p}, qty={f_qty}")
                                 return {
                                     "filled": True,
@@ -2587,9 +2615,9 @@ class KotakNeoBrokerAdapter(BaseBrokerAdapter):
                     "574319": "NATURALGAS", "574320": "NATGASMINI",
                     "578634": "COPPER"
                 }
-                # Also include dynamically resolved futures tokens
+                # Also include dynamically resolved futures tokens (prefer canonical MCX names over *_NSE aliases)
                 for c_k, c_ik in getattr(straddle_engine, "UNDERLYING_KEYS", {}).items():
-                    if "|" in c_ik:
+                    if "|" in c_ik and not c_k.endswith("_NSE"):
                         reverse_comm[c_ik.split("|")[-1]] = c_k
 
                 def _fetch_single_batch(b_tokens):

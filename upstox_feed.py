@@ -112,7 +112,7 @@ def get_upstox_quotes(instrument_tokens: List[str], ttl_sec: float = 0.15) -> Di
             if not u_key and "|" in raw:
                 seg_p, tok_p = raw.split("|", 1)
                 seg_u = seg_p.strip().upper()
-                if seg_u in ("NSE_INDEX", "BSE_INDEX", "NSE_FO", "BSE_FO", "MCX_FO", "NSE_EQ"):
+                if seg_u in ("NSE_INDEX", "BSE_INDEX", "NSE_FO", "BSE_FO", "MCX_FO", "NSE_COM", "NSE_EQ"):
                     u_key = f"{seg_u}|{tok_p.strip()}"
 
             if u_key:

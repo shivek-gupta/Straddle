@@ -116,7 +116,7 @@ def get_freeze_limit_lots(underlying: str = "NIFTY", symbol: str = "", instrumen
             return int(dyn_freeze)
     except Exception:
         pass
-    und_upper = str(underlying or "NIFTY").upper().strip()
+    und_upper = config.normalize_underlying_key(underlying)
     return int(config.FREEZE_LIMIT_LOTS.get(und_upper, 27))
 
 
@@ -550,7 +550,21 @@ def get_pnl_multiplier(underlying: str, instrument_key: str = "") -> float:
     if clean in PNL_MULTIPLIERS:
         return float(PNL_MULTIPLIERS[clean])
     if "NSE_COM" in str(instrument_key).upper():
-        return float(PNL_MULTIPLIERS.get("CRUDEOILM_NSE" if "CRUDEOILM" in clean else "CRUDEOIL_NSE", 100.0))
+        canon = config.canonical_symbol_underlying(underlying, "nse_com")
+        if canon in PNL_MULTIPLIERS:
+            return float(PNL_MULTIPLIERS[canon])
+        nse_com_lots = {
+            "GOLD": 100.0,
+            "GOLDM": 10.0,
+            "SILVER": 30.0,
+            "SILVERM": 5.0,
+            "COPPER": 2500.0,
+            "NATURALGAS": 1250.0,
+            "NATGASMINI": 250.0,
+            "CRUDEOIL_NSE": 100.0,
+            "CRUDEOILM_NSE": 10.0,
+        }
+        return float(nse_com_lots.get(canon, 100.0))
     return float(PNL_MULTIPLIERS.get(clean, 1.0))
 
 
@@ -1202,6 +1216,7 @@ class StraddleManager:
         self._active_underlying: str = "NIFTY"
         self._minute_candles: Dict[str, Dict[str, Dict[str, Any]]] = {}
         self._spot_minute_candles: Dict[str, Dict[str, Dict[str, Any]]] = {}
+        self._watched_reentry_keys: Dict[str, float] = {}
 
         self._stop_event = threading.Event()
         self._worker_thread: Optional[threading.Thread] = None
@@ -3105,10 +3120,21 @@ class StraddleManager:
                     }
                     discovered_futs: Dict[str, Dict[str, Any]] = {}
                     for r in data:
-                        if r.get("segment") == "MCX_FO" and r.get("instrument_type") in ("FUT", "FUTCOM"):
+                        seg_r = str(r.get("segment") or "").upper()
+                        if seg_r in ("MCX_FO", "NSE_COM") and r.get("instrument_type") in ("FUT", "FUTCOM"):
                             tsym = str(r.get("trading_symbol", "")).upper()
                             exp = r.get("expiry") or 0
                             if exp < today_ms:
+                                continue
+                            if seg_r == "NSE_COM":
+                                nse_key = "CRUDEOILM_NSE" if tsym.startswith("CRUDEOILM FUT ") else ("CRUDEOIL_NSE" if tsym.startswith("CRUDEOIL FUT ") else None)
+                                if nse_key and (nse_key not in discovered_futs or exp < discovered_futs[nse_key]["expiry"]):
+                                    discovered_futs[nse_key] = {
+                                        "symbol": tsym,
+                                        "expiry": exp,
+                                        "instrument_key": r.get("instrument_key"),
+                                        "token": str(r.get("exchange_token") or "")
+                                    }
                                 continue
                             for comm, prefix in target_comm_prefixes.items():
                                 if tsym.startswith(prefix):
@@ -3489,8 +3515,9 @@ class StraddleManager:
             target_exp_ms = expiries[0]["expiry_ms"]
 
         # Find matching instrument
-        is_comm = clean_und in COMMODITY_SYMBOLS or any(c in clean_und for c in ("CRUDE", "NATURAL", "NATGAS", "GOLD", "SILVER", "COPPER"))
-        target_seg = "MCX_FO" if is_comm else ("BSE_FO" if clean_und in ("SENSEX", "BANKEX") else "NSE_FO")
+        clean_und = normalize_underlying_code(clean_und)
+        target_seg = get_segment_for_underlying(clean_und)
+        raw_name_match = "CRUDEOILM" if clean_und == "CRUDEOILM_NSE" else ("CRUDEOIL" if clean_und == "CRUDEOIL_NSE" else clean_und)
 
         matched = None
         for r in instruments:
@@ -3503,8 +3530,8 @@ class StraddleManager:
             
             ts = str(r.get("trading_symbol", "")).upper()
             nm = str(r.get("name", "")).upper().replace(" ", "")
-            if target_seg == "MCX_FO":
-                if not ts.startswith(clean_und + " "):
+            if target_seg in ("MCX_FO", "NSE_COM"):
+                if nm not in (clean_und, raw_name_match) and not ts.startswith(raw_name_match + " "):
                     continue
             else:
                 if nm != clean_und and not ts.startswith(clean_und + " "):
@@ -3633,8 +3660,9 @@ class StraddleManager:
             if not target_exp_ms and expiries:
                 target_exp_ms = expiries[0]["expiry_ms"]
 
-            is_comm = clean_und in COMMODITY_SYMBOLS or any(c in clean_und for c in ("CRUDE", "NATURAL", "NATGAS", "GOLD", "SILVER", "COPPER"))
-            target_seg = "MCX_FO" if is_comm else ("BSE_FO" if clean_und in ("SENSEX", "BANKEX") else "NSE_FO")
+            clean_und = normalize_underlying_code(clean_und)
+            target_seg = get_segment_for_underlying(clean_und)
+            raw_name_match = "CRUDEOILM" if clean_und == "CRUDEOILM_NSE" else ("CRUDEOIL" if clean_und == "CRUDEOIL_NSE" else clean_und)
 
             matched = None
             for r in instruments:
@@ -3647,8 +3675,8 @@ class StraddleManager:
                 
                 ts = str(r.get("trading_symbol", "")).upper()
                 nm = str(r.get("name", "")).upper().replace(" ", "")
-                if target_seg == "MCX_FO":
-                    if not ts.startswith(clean_und + " "):
+                if target_seg in ("MCX_FO", "NSE_COM"):
+                    if nm not in (clean_und, raw_name_match) and not ts.startswith(raw_name_match + " "):
                         continue
                 else:
                     if nm != clean_und and not ts.startswith(clean_und + " "):
@@ -4677,13 +4705,7 @@ class StraddleManager:
         4. Under NO circumstances can it return a strike equal to short_strike or on the wrong side.
         5. Multi-tier resolution: O(1) exact index lookup -> same expiry OTM candidates -> fallback active expiries -> failsafe OTM contract.
         """
-        clean_und = str(underlying or "NIFTY").upper().replace(" ", "").replace("(MCX)", "").replace("(NSE)", "").replace("(BSE)", "").strip()
-        if clean_und in ("NIFTY50", "NIFTY_50"):
-            clean_und = "NIFTY"
-        elif clean_und == "CRUDE":
-            clean_und = "CRUDEOIL"
-        elif clean_und == "NATGAS":
-            clean_und = "NATURALGAS"
+        clean_und = normalize_underlying_code(underlying)
 
         step = STRIKE_STEPS.get(clean_und, 50)
         opt_type = str(option_type).upper().strip()
@@ -4713,8 +4735,7 @@ class StraddleManager:
 
         target_hedge_strike = float(round(target_hedge_strike / step) * step)
 
-        is_comm = clean_und in COMMODITY_SYMBOLS or any(c in clean_und for c in ("CRUDE", "NATURAL", "NATGAS", "GOLD", "SILVER", "COPPER"))
-        target_seg = "MCX_FO" if is_comm else ("BSE_FO" if clean_und in ("SENSEX", "BANKEX") else "NSE_FO")
+        target_seg = get_segment_for_underlying(clean_und)
 
         def _parse_exp_val(val):
             if val is None:
@@ -8466,6 +8487,9 @@ class StraddleManager:
             # Strictly under no conditions are Sell legs executed before Buy (Hedge) legs!
             # Buy orders are ALWAYS filled first to secure exchange SPAN margin benefits and avoid RMS rejections.
             # If delay is 0s (or "None"), buffer time is 0: execute Sell legs immediately upon Buy fills!
+            # Overlap Phase 2 sell-leg quote refresh with hedge fill polling so Phase 2 starts with 0ms quote lag
+            sell_keys = [s["contract"]["instrument_key"] for s in sell_legs if s.get("contract", {}).get("instrument_key")] if sell_legs else []
+            sell_quote_fut = None
             if buy_legs:
                 def _exec_buy_item(b_idx, b_item):
                     try:
@@ -8598,9 +8622,10 @@ class StraddleManager:
                                 if ch_oid and str(ch_oid) not in buy_oids:
                                     buy_oids.append(str(ch_oid))
 
-                # Overlap Phase 2 sell-leg quote refresh with hedge fill polling so Phase 2 starts with 0ms quote lag
-                sell_keys = [s["contract"]["instrument_key"] for s in sell_legs if s.get("contract", {}).get("instrument_key")] if sell_legs else []
-                sell_quote_fut = _PERSISTENT_LEG_POOL.submit(self._fetch_live_quotes, sell_keys) if (sell_keys and entry_delay_sec <= 0) else None
+                # Always refresh Phase 2 sell quotes AFTER hedges finish (or overlap with buy_oids wait)
+                # so opening-second hedge-wait drift never leaves signal_ltp/limit stale.
+                if sell_keys and entry_delay_sec <= 0:
+                    sell_quote_fut = _PERSISTENT_LEG_POOL.submit(self._fetch_live_quotes, sell_keys)
 
                 if buy_oids and mode.upper() in ("LIVE", "LIVE_BROKER", "KOTAK"):
                     all_buys_filled = True
@@ -8924,7 +8949,14 @@ class StraddleManager:
         buffer_val = float(adv.get("entry_buffer_value") or adv.get("entry_buffer_val") or 5.0)
         buffer_type = str(adv.get("entry_buffer_type", "Percentage"))
         bid_ask_anchor = adv.get("entry_bid_ask_anchor", True) is not False
-        mkt_cap_inr = max(1.0, float(adv.get("mkt_max_buffer_inr") if adv.get("mkt_max_buffer_inr") is not None else 15.0))
+        raw_mkt_cap = adv.get("mkt_max_buffer_inr")
+        und_name_pre = normalize_underlying_code(contract.get("underlying") or leg_cfg.get("underlying") or "NIFTY")
+        is_comm_pre = und_name_pre in COMMODITY_SYMBOLS
+        if raw_mkt_cap is not None:
+            mkt_cap_inr = max(1.0, float(raw_mkt_cap))
+        else:
+            # Scale marketable buffer cap for high-premium MCX options (e.g. GOLD/SILVER ₹1,000-₹15,000)
+            mkt_cap_inr = max(15.0, round(ltp * 0.025, 2)) if is_comm_pre else 15.0
         entry_chase_enabled = adv.get("entry_chase_enabled", True) is not False
         entry_chase_wait_ms = max(150, min(3000, int(adv.get("entry_chase_wait_ms") if adv.get("entry_chase_wait_ms") is not None else 300)))
         entry_chase_max_steps = max(1, min(6, int(adv.get("entry_chase_max_steps") if adv.get("entry_chase_max_steps") is not None else 3)))
@@ -9005,14 +9037,15 @@ class StraddleManager:
             )
             _open_mult = 1.5 if _is_open_burst else 1.0
 
+            tick_sz_l = get_tick_size_for_symbol(contract.get("trading_symbol", ""), contract.get("instrument_key", ""))
             if effective_order_type == "LIMIT":
                 if "Points" in buffer_type:
-                    effective_buf = max(buffer_val * _open_mult, 0.20 if (side == "BUY" and anchor_p < 15.0) else (0.15 if side == "SELL" else 0.05))
-                    raw_limit = anchor_p + effective_buf if side == "BUY" else max(0.05, anchor_p - effective_buf)
+                    effective_buf = max(buffer_val * _open_mult, 0.20 if (side == "BUY" and anchor_p < 15.0) else (0.15 if side == "SELL" else tick_sz_l))
+                    raw_limit = anchor_p + effective_buf if side == "BUY" else max(tick_sz_l, anchor_p - effective_buf)
                 else:
                     pct_buf = anchor_p * (max(buffer_val * _open_mult, 0.5 if side == "SELL" else 0.25) / 100.0)
-                    effective_buf = max(pct_buf, 0.20 if (side == "BUY" and anchor_p < 15.0) else (0.15 if side == "SELL" else 0.05))
-                    raw_limit = anchor_p + effective_buf if side == "BUY" else max(0.05, anchor_p - effective_buf)
+                    effective_buf = max(pct_buf, 0.20 if (side == "BUY" and anchor_p < 15.0) else (0.15 if side == "SELL" else tick_sz_l))
+                    raw_limit = anchor_p + effective_buf if side == "BUY" else max(tick_sz_l, anchor_p - effective_buf)
             else:
                 effective_order_type = "LIMIT"
                 # Marketable spread buffer capped by configurable mkt_max_buffer_inr to cross bid/ask immediately
@@ -9021,7 +9054,6 @@ class StraddleManager:
                 raw_limit = (anchor_p - marketable_buf) if side == "SELL" else (anchor_p + marketable_buf)
 
             # Clamp within exchange Daily Price Range / circuit limits if present in quote
-            tick_sz_l = get_tick_size_for_symbol(contract.get("trading_symbol", ""), contract.get("instrument_key", ""))
             if side == "SELL":
                 low_range = float(q.get("low_price_range") or q.get("lower_circuit_limit") or 0.0)
                 if low_range > 0 and raw_limit <= low_range:
@@ -9039,9 +9071,9 @@ class StraddleManager:
             limit_price = round_to_tick(max(_tick_floor, float(limit_price or _tick_floor)), symbol=contract.get("trading_symbol", ""), instrument_key=contract.get("instrument_key", ""))
 
         tag_prefix = "re" if is_re_entry else "ent"
-        und_name = contract.get("underlying") or leg_cfg.get("underlying") or "NIFTY"
+        und_name = normalize_underlying_code(contract.get("underlying") or leg_cfg.get("underlying") or "NIFTY")
         total_lots = lots * multiplier
-        sliced_lots = slice_lots_by_freeze(total_lots, und_name)
+        sliced_lots = slice_lots_by_freeze(total_lots, und_name, symbol=contract.get("trading_symbol", ""), instrument_key=contract.get("instrument_key", ""))
         signal_ltp_snapshot = float(ltp or 0.0)
         t_entry_dispatch = time.perf_counter()
         entry_dispatch_ist = now_ist_ms_str()
@@ -9857,11 +9889,18 @@ class StraddleManager:
             require_closed_flag = (target_hm >= ent_hm)
             ohlc_cc = self.get_minute_candle_ohlc(inst_k, target_hm, contract_meta=contract, require_closed=require_closed_flag)
             c_close = float(ohlc_cc["close"]) if ohlc_cc and ohlc_cc.get("close", 0) > 0 else None
+            # Guard against stale live_tick interim bars (e.g. leg was closed before MM:00 and missed final ticks):
+            # if not yet settled from exchange OHLC and interim deviates >2% from entry fill, anchor safely to entry_price
+            # until _reconcile_finalized_candle_ref locks the true exchange close.
+            is_settled_cc = bool(ohlc_cc and ohlc_cc.get("source") in ("upstox_exchange", "kotak_exchange", "exchange"))
+            if c_close is not None and c_close > 0 and not is_settled_cc and entry_price > 0:
+                if abs(c_close - entry_price) / entry_price > 0.02:
+                    c_close = entry_price
 
             if c_close is not None and c_close > 0:
                 ref_price = _apply_dev_cap(c_close)
                 bm_pending = False
-                candle_finalize_pending = bool(ohlc_cc and ohlc_cc.get("source") != "upstox_exchange")
+                candle_finalize_pending = not is_settled_cc
             else:
                 bm_pending = True
                 bm_time = target_hm
@@ -10145,8 +10184,13 @@ class StraddleManager:
             # CRITICAL ORDER SEQUENCE GUARD:
             # Advance exit orders (SL or Target) MUST NOT be submitted to the broker
             # before the entry order is confirmed FILLED by the exchange!
-            # If entry order is still pending/unfilled, placing exit orders triggers RMS rejections.
-            if order_id and not str(order_id).startswith("ORD_") and not str(order_id).startswith("PAPER_"):
+            # Skip redundant wait_for_order_fill if _place_leg_entry_order already confirmed COMPLETE fill.
+            already_filled_entry = (
+                str(order_res.get("status") or "").upper() == "COMPLETE"
+                and not order_res.get("pending_fill")
+                and float(order_res.get("price") or 0.0) > 0.0
+            )
+            if not already_filled_entry and order_id and not str(order_id).startswith("ORD_") and not str(order_id).startswith("PAPER_"):
                 fill_check = broker.wait_for_order_fill(order_id, timeout_sec=60.0, poll_interval_sec=0.025)
                 if not fill_check.get("filled"):
                     logger.warning(
@@ -15091,7 +15135,14 @@ class StraddleManager:
         is_re_enabled = strat_re_toggle and any(k in re_type_u for k in ("RE EXECUTE", "RE ENTRY", "RE COST", "RE-EXECUTE", "RE-ENTRY"))
 
         self._log_event(
-            f"[{strat.get('name')}] Re-Execution evaluation for {pos.get('symbol')} ({trigger} hit): re_type='{re_type_u}', toggle={strat_re_toggle}, {opt_type} {trigger} count={cur_count}/{re_max}, enabled={is_re_enabled}"
+            f"[{strat.get('name')}] Re-Execution evaluation for {pos.get('symbol')} ({trigger} hit): re_type='{re_type_u}', toggle={strat_re_toggle}, {opt_type} {trigger} count={cur_count}/{re_max}, enabled={is_re_enabled}",
+            strategy_name=strat.get("name"),
+            strategy_id=strat.get("strategy_id"),
+            underlying=pos.get("underlying") or strat.get("underlying"),
+            role="MAIN",
+            side=("BUY" if str(pos.get("side", "SELL")).upper() == "SELL" else "SELL"),
+            option_type=opt_type,
+            trigger="REENTRY",
         )
 
         # Check 'No Re-Entry After' cutoff condition (AlgoTest Parity)
@@ -15172,7 +15223,16 @@ class StraddleManager:
                         active_re.append(p_key)
                     s_target["_active_re_entries"] = active_re
                     s_target["_re_entry_in_progress"] = True
-            self._log_event(f"Triggering {re_type_u} #{new_count}/{re_max} for leg '{pos.get('symbol')}' ({trigger} hit)...")
+            self._log_event(
+                f"Triggering {re_type_u} #{new_count}/{re_max} for leg '{pos.get('symbol')}' ({trigger} hit)...",
+                strategy_name=strat.get("name"),
+                strategy_id=strat.get("strategy_id"),
+                underlying=pos.get("underlying") or strat.get("underlying"),
+                role="MAIN",
+                side=("BUY" if str(pos.get("side", "SELL")).upper() == "SELL" else "SELL"),
+                option_type=opt_type,
+                trigger="REENTRY",
+            )
 
             target_exit_order_id = exit_order_id or pos.get("exit_order_id")
 
@@ -15344,6 +15404,10 @@ class StraddleManager:
                 PRE_SHIFT_LEAD_SEC = 2.5
                 should_pre_shift = (total_wait > 3.0)
 
+                # Keep exited contract + upcoming re-entry contract fed with live ticks so 1m candle close never goes stale
+                if pos.get("instrument_key"):
+                    self._watched_reentry_keys[str(pos["instrument_key"])] = time.time() + total_wait + 15.0
+
                 re_entry_gen = int(strat.get("_reset_generation") or 0)
                 def _safe_interruptible_sleep(secs: float) -> bool:
                     start_s = time.time()
@@ -15370,7 +15434,13 @@ class StraddleManager:
                     self._log_event(
                         f"[{strat.get('name')}] Re-Execution scheduled @ {target_dt.strftime('%H:%M:%S')} (in {total_wait:.2f}s). "
                         f"Waiting {lead_sleep:.2f}s until pre-shift window (T-{PRE_SHIFT_LEAD_SEC}s) to {pre_shift_desc} ahead of time...",
-                        level="INFO"
+                        level="INFO",
+                        strategy_name=strat.get("name"),
+                        strategy_id=strat.get("strategy_id"),
+                        underlying=und,
+                        role="MAIN",
+                        option_type=opt_type,
+                        trigger="REENTRY",
                     )
                     if not _safe_interruptible_sleep(lead_sleep):
                         self._log_event(f"[{strat.get('name')}] Re-Execution aborted: Strategy stopped or squared off.", level="INFO")
@@ -15805,18 +15875,23 @@ class StraddleManager:
                     except Exception:
                         pass
 
-                # If pre-shifting was executed ahead of time, pre-fetch quote at T-0.45s so T-0s dispatches with zero REST quote lag!
+                # If pre-shifting was executed ahead of time, pre-fetch fresh quote with bounded 0.35s timeout
+                # so slow REST quote responses never overshoot target_dt!
                 prefetched_re_quotes = None
                 if should_pre_shift:
+                    if contract.get("instrument_key"):
+                        self._watched_reentry_keys[str(contract["instrument_key"])] = time.time() + 20.0
                     try:
                         kotak_auth.warm_up_connection()
                     except Exception:
                         pass
                     rem_wait = max(0.0, (target_dt - now_ist()).total_seconds())
-                    if rem_wait > 0.45:
-                        time.sleep(rem_wait - 0.45)
+                    if rem_wait > 0.50:
+                        time.sleep(rem_wait - 0.50)
                         try:
-                            prefetched_re_quotes = self._fetch_live_quotes([contract["instrument_key"]])
+                            q_fut = _PERSISTENT_LEG_POOL.submit(self._fetch_live_quotes, [contract["instrument_key"]])
+                            budget = max(0.10, min(0.38, (target_dt - now_ist()).total_seconds() - 0.04))
+                            prefetched_re_quotes = q_fut.result(timeout=budget)
                         except Exception:
                             prefetched_re_quotes = None
                     rem_wait = max(0.0, (target_dt - now_ist()).total_seconds())
@@ -16202,7 +16277,16 @@ class StraddleManager:
         else:
             # Re-entries for this specific trigger are EXHAUSTED (or re-entry is disabled)!
             pos["_re_entry_evaluating"] = False
-            self._log_event(f"{trigger} re-entries exhausted for leg '{pos.get('symbol')}' ({cur_count}/{re_max}). Auto squaring off associated hedge...")
+            self._log_event(
+                f"{trigger} re-entries exhausted for leg '{pos.get('symbol')}' ({cur_count}/{re_max}). Auto squaring off associated hedge...",
+                strategy_name=strat.get("name"),
+                strategy_id=strat.get("strategy_id"),
+                underlying=pos.get("underlying") or strat.get("underlying"),
+                role="MAIN",
+                side=("BUY" if str(pos.get("side", "SELL")).upper() == "SELL" else "SELL"),
+                option_type=opt_type,
+                trigger=trigger,
+            )
             mode = self._state.get("execution_mode", "LIVE_BROKER")
             broker = get_broker_adapter(mode)
             self._auto_square_off_associated_hedge(strat, pos, broker, reason=f"Parent {pos.get('symbol')} {trigger} re-entries exhausted ({cur_count}/{re_max})")
@@ -18597,7 +18681,7 @@ class StraddleManager:
         norm_und = normalize_underlying_code(raw_und)
         is_comm = (norm_und in COMMODITY_SYMBOLS) or any(c in clean_und for c in ("CRUDE", "NATURAL", "NATGAS", "GOLD", "SILVER", "COPPER"))
         if is_comm and instruments:
-            target_seg_chart = "NSE_COM" if norm_und == "CRUDEOIL_NSE" else "MCX_FO"
+            target_seg_chart = "NSE_COM" if norm_und in ("CRUDEOIL_NSE", "CRUDEOILM_NSE") else "MCX_FO"
             target_comm_prefixes = {
                 "GOLD": "GOLD FUT ",
                 "GOLDM": "GOLDM FUT ",
@@ -18606,6 +18690,7 @@ class StraddleManager:
                 "CRUDEOIL": "CRUDEOIL FUT ",
                 "CRUDEOILM": "CRUDEOILM FUT ",
                 "CRUDEOIL_NSE": "CRUDEOIL FUT ",
+                "CRUDEOILM_NSE": "CRUDEOILM FUT ",
                 "NATURALGAS": "NATURALGAS FUT ",
                 "NATGASMINI": "NATGASMINI FUT ",
                 "COPPER": "COPPER FUT ",
@@ -18984,6 +19069,35 @@ class StraddleManager:
             logger.debug(f"get_live_ticks note: {e_lt}")
         return {"status": "success", "ticks": ticks}
 
+    def get_intl_live_ticks(self, symbols: List[str]) -> Dict[str, Any]:
+        """Fetch live regularMarketPrice for international commodity benchmarks (GC=F, SI=F, CL=F, NG=F, HG=F)."""
+        if not symbols:
+            return {"status": "success", "ticks": {}}
+        import requests
+        ticks: Dict[str, Dict[str, Any]] = {}
+        for raw_s in symbols:
+            sym = str(raw_s or "").replace("INTL:", "").strip()
+            if not sym:
+                continue
+            for host in ("query1.finance.yahoo.com", "query2.finance.yahoo.com"):
+                try:
+                    r = requests.get(
+                        f"https://{host}/v8/finance/chart/{sym}",
+                        params={"interval": "5m", "range": "1mo"},
+                        headers={"User-Agent": "Mozilla/5.0"},
+                        timeout=3.0,
+                    )
+                    if r.status_code == 200:
+                        meta_y = ((r.json().get("chart", {}).get("result") or [{}])[0]).get("meta") or {}
+                        p = float(meta_y.get("regularMarketPrice") or 0.0)
+                        if p > 0:
+                            ticks[f"INTL:{sym}"] = {"ltp": round(p, 4), "source": "yahoo_intl"}
+                            ticks[sym] = {"ltp": round(p, 4), "source": "yahoo_intl"}
+                            break
+                except Exception:
+                    continue
+        return {"status": "success", "ticks": ticks}
+
     def get_combined_chart_candles(
         self,
         underlying: str = "NIFTY",
@@ -18997,59 +19111,117 @@ class StraddleManager:
         or custom multi-strike combinations, fed from Upstox historical/intraday candles + live ticks.
         """
         from concurrent.futures import ThreadPoolExecutor
-        clean_und = str(underlying or "NIFTY").upper().replace(" ", "")
+        clean_und = normalize_underlying_code(underlying)
         tf = str(timeframe or "5m").lower()
         if tf not in ("1m", "3m", "5m", "15m", "30m", "1h", "60m", "1d"):
             tf = "5m"
 
-        # Support International Commodity Benchmarks (e.g., XAUUSD / GC=F for Gold International)
+        # Support International Commodity Benchmarks (e.g., GC=F Gold, SI=F Silver, CL=F WTI, NG=F NatGas, HG=F Copper)
         if isinstance(legs_spec, str) and legs_spec.upper().startswith("INTL:"):
             intl_sym = legs_spec.split(":", 1)[1].strip() or "GC=F"
+            intl_candles: List[Dict[str, Any]] = []
+            cur_p = 0.0
             try:
                 import requests
-                yf_url = f"https://query1.finance.yahoo.com/v8/finance/chart/{intl_sym}"
-                yf_res = requests.get(
-                    yf_url,
-                    params={"interval": ("5m" if tf not in ("1m", "15m", "30m", "1h", "1d") else tf), "range": "5d"},
-                    headers={"User-Agent": "Mozilla/5.0"},
-                    timeout=4.0,
-                )
-                if yf_res.status_code == 200:
-                    meta_y = (yf_res.json().get("chart", {}).get("result") or [{}])[0]
-                    ts_list = meta_y.get("timestamp") or []
-                    quote_y = ((meta_y.get("indicators") or {}).get("quote") or [{}])[0]
-                    opens = quote_y.get("open") or []
-                    highs = quote_y.get("high") or []
-                    lows = quote_y.get("low") or []
-                    closes = quote_y.get("close") or []
-                    vols = quote_y.get("volume") or []
-                    intl_candles = []
-                    for i_t, t_ep in enumerate(ts_list):
-                        if i_t < len(closes) and closes[i_t] is not None:
-                            intl_candles.append({
-                                "time": int(t_ep),
-                                "open": round(float(opens[i_t] or closes[i_t]), 2),
-                                "high": round(float(highs[i_t] or closes[i_t]), 2),
-                                "low": round(float(lows[i_t] or closes[i_t]), 2),
-                                "close": round(float(closes[i_t]), 2),
-                                "volume": int(vols[i_t] or 0) if i_t < len(vols) and vols[i_t] is not None else 0,
-                            })
-                    cur_p = intl_candles[-1]["close"] if intl_candles else 0.0
-                    return {
-                        "status": "success",
-                        "underlying": clean_und,
-                        "legs": [],
-                        "combined_ltp": cur_p,
-                        "spot_price": cur_p,
-                        "atm_strike": 0,
-                        "available_strikes": [],
-                        "expiry_ms": None,
-                        "timeframe": tf,
-                        "candles": intl_candles,
-                        "currency": "USD",
-                    }
+                # Yahoo Finance commodity futures (=F) reject range=5d/1d with empty timestamps;
+                # use range=7d for 1m/3m and range=1mo for 5m/15m/30m/1h/1d.
+                if tf in ("1m", "3m"):
+                    yf_interval, yf_range = "1m", "7d"
+                elif tf in ("1h", "60m"):
+                    yf_interval, yf_range = "1h", "1mo"
+                elif tf == "1d":
+                    yf_interval, yf_range = "1d", "3mo"
+                else:
+                    yf_interval, yf_range = tf, "1mo"
+
+                meta_y = {}
+                for host in ("query1.finance.yahoo.com", "query2.finance.yahoo.com"):
+                    try:
+                        yf_url = f"https://{host}/v8/finance/chart/{intl_sym}"
+                        yf_res = requests.get(
+                            yf_url,
+                            params={"interval": yf_interval, "range": yf_range},
+                            headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"},
+                            timeout=5.0,
+                        )
+                        if yf_res.status_code == 200:
+                            res_list = yf_res.json().get("chart", {}).get("result") or []
+                            if res_list and (res_list[0].get("timestamp") or []):
+                                meta_y = res_list[0]
+                                break
+                            elif res_list and not meta_y:
+                                meta_y = res_list[0]
+                    except Exception:
+                        continue
+
+                ts_list = meta_y.get("timestamp") or []
+                quote_y = ((meta_y.get("indicators") or {}).get("quote") or [{}])[0]
+                opens = quote_y.get("open") or []
+                highs = quote_y.get("high") or []
+                lows = quote_y.get("low") or []
+                closes = quote_y.get("close") or []
+                vols = quote_y.get("volume") or []
+                dec_places = 4 if intl_sym in ("NG=F", "HG=F") else (3 if intl_sym == "SI=F" else 2)
+                raw_bars = []
+                for i_t, t_ep in enumerate(ts_list):
+                    if i_t < len(closes) and closes[i_t] is not None:
+                        c_v = float(closes[i_t])
+                        o_v = float(opens[i_t]) if (i_t < len(opens) and opens[i_t] is not None) else c_v
+                        h_v = float(highs[i_t]) if (i_t < len(highs) and highs[i_t] is not None) else max(o_v, c_v)
+                        l_v = float(lows[i_t]) if (i_t < len(lows) and lows[i_t] is not None) else min(o_v, c_v)
+                        raw_bars.append({
+                            "time": int(t_ep),
+                            "open": round(o_v, dec_places),
+                            "high": round(max(h_v, o_v, c_v), dec_places),
+                            "low": round(min(l_v, o_v, c_v), dec_places),
+                            "close": round(c_v, dec_places),
+                            "volume": int(vols[i_t] or 0) if i_t < len(vols) and vols[i_t] is not None else 0,
+                        })
+
+                if tf == "3m" and raw_bars:
+                    agg_3m: Dict[int, Dict[str, Any]] = {}
+                    for b in raw_bars:
+                        be = b["time"] - (b["time"] % 180)
+                        if be not in agg_3m:
+                            agg_3m[be] = dict(b, time=be)
+                        else:
+                            ab = agg_3m[be]
+                            ab["high"] = max(ab["high"], b["high"])
+                            ab["low"] = min(ab["low"], b["low"])
+                            ab["close"] = b["close"]
+                            ab["volume"] += b["volume"]
+                    intl_candles = [agg_3m[k] for k in sorted(agg_3m.keys())]
+                else:
+                    intl_candles = raw_bars
+
+                intl_candles = intl_candles[-320:]
+                meta_info = meta_y.get("meta") or {}
+                reg_p = float(meta_info.get("regularMarketPrice") or 0.0)
+                if reg_p > 0:
+                    cur_p = round(reg_p, dec_places)
+                    if intl_candles:
+                        intl_candles[-1]["close"] = cur_p
+                        intl_candles[-1]["high"] = max(intl_candles[-1]["high"], cur_p)
+                        intl_candles[-1]["low"] = min(intl_candles[-1]["low"], cur_p)
+                elif intl_candles:
+                    cur_p = intl_candles[-1]["close"]
             except Exception as e_intl:
-                logger.debug(f"Intl chart fetch note ({intl_sym}): {e_intl}")
+                logger.warning(f"Intl chart fetch error ({intl_sym}): {e_intl}")
+
+            return {
+                "status": "success" if intl_candles else "error",
+                "underlying": clean_und,
+                "intl_symbol": intl_sym,
+                "legs": [],
+                "combined_ltp": cur_p,
+                "spot_price": cur_p,
+                "atm_strike": 0,
+                "available_strikes": [],
+                "expiry_ms": None,
+                "timeframe": tf,
+                "candles": intl_candles,
+                "currency": "USD",
+            }
 
         step = STRIKE_STEPS.get(clean_und, 50)
         spot_price = self._get_underlying_spot_price(clean_und)
@@ -19092,11 +19264,18 @@ class StraddleManager:
             resolved_legs = [{"offset": 0, "type": "CE", "label": "ATM CE"}, {"offset": 0, "type": "PE", "label": "ATM PE"}]
 
         instruments = self._load_instruments_data()
-        und_options = [
-            r for r in instruments
-            if str(r.get("name", "")).upper() == clean_und
-            and str(r.get("instrument_type", "")).upper() in ("CE", "PE")
-        ]
+        target_seg_comb = get_segment_for_underlying(clean_und)
+        raw_name_comb = "CRUDEOILM" if clean_und == "CRUDEOILM_NSE" else ("CRUDEOIL" if clean_und == "CRUDEOIL_NSE" else clean_und)
+        und_options = (
+            getattr(self, "_options_by_und", {}).get((target_seg_comb, clean_und))
+            or getattr(self, "_options_by_und", {}).get((target_seg_comb.upper(), clean_und))
+            or [
+                r for r in instruments
+                if str(r.get("segment", "")).upper() == target_seg_comb.upper()
+                and str(r.get("name", "")).upper().replace(" ", "") in (clean_und, raw_name_comb)
+                and str(r.get("instrument_type", "")).upper() in ("CE", "PE")
+            ]
+        )
         expiry_options = [r for r in und_options if target_expiry_ms is None or r.get("expiry") == target_expiry_ms] or und_options
         available_strikes = sorted({float(r.get("strike_price", 0.0)) for r in expiry_options if r.get("strike_price")})
         if available_strikes and spot_price > 0:
@@ -19171,12 +19350,43 @@ class StraddleManager:
 
         combined_candles: List[Dict[str, Any]] = []
         if legs_candles:
-            all_ts = sorted({ts for cmap in legs_candles for ts in cmap.keys()})
-            last_seen: List[Optional[Dict[str, Any]]] = [None] * len(legs_candles)
-            fine_combined: List[Dict[str, Any]] = []
+            # Bucket each leg into the target timeframe first so illiquid MCX option legs
+            # (where CE and PE trade in different minutes) align smoothly without flat dashed jumps.
+            sec_map = {"1m": 60, "3m": 180, "5m": 300, "15m": 900, "30m": 1800, "1h": 3600, "60m": 3600}
+            b_sec = sec_map.get(tf, 300)
+            if tf == "1d":
+                bucketed_legs = legs_candles
+            else:
+                bucketed_legs = []
+                for cmap in legs_candles:
+                    b_map: Dict[int, Dict[str, Any]] = {}
+                    for ts_k in sorted(cmap.keys()):
+                        bar = cmap[ts_k]
+                        ist_ep = int(ts_k) + 19800
+                        be = (ist_ep - (ist_ep % b_sec)) - 19800
+                        if be not in b_map:
+                            b_map[be] = {
+                                "time": be,
+                                "open": float(bar["open"]),
+                                "high": float(bar["high"]),
+                                "low": float(bar["low"]),
+                                "close": float(bar["close"]),
+                                "volume": int(bar.get("volume", 0)),
+                            }
+                        else:
+                            b = b_map[be]
+                            b["high"] = max(b["high"], float(bar["high"]))
+                            b["low"] = min(b["low"], float(bar["low"]))
+                            b["close"] = float(bar["close"])
+                            b["volume"] += int(bar.get("volume", 0))
+                    bucketed_legs.append(b_map)
+
+            all_ts = sorted({ts for cmap in bucketed_legs for ts in cmap.keys()})
+            last_seen: List[Optional[Dict[str, Any]]] = [None] * len(bucketed_legs)
+            tick_floor = float(getattr(config, "OPTION_TICK_SIZES", {}).get(clean_und, 0.05))
             for ts in all_ts:
                 has_d = False
-                for i_l, cmap in enumerate(legs_candles):
+                for i_l, cmap in enumerate(bucketed_legs):
                     c = cmap.get(ts)
                     if c:
                         last_seen[i_l] = c
@@ -19185,7 +19395,7 @@ class StraddleManager:
                     continue
                 co = ch = cl = cc = 0.0
                 cv = 0
-                for i_l, cmap in enumerate(legs_candles):
+                for i_l, cmap in enumerate(bucketed_legs):
                     c = cmap.get(ts)
                     if c:
                         co += float(c["open"]); ch += float(c["high"]); cl += float(c["low"]); cc += float(c["close"])
@@ -19194,33 +19404,14 @@ class StraddleManager:
                         pc = float(last_seen[i_l]["close"])
                         co += pc; ch += pc; cl += pc; cc += pc
                 if cc > 0:
-                    fine_combined.append({
+                    combined_candles.append({
                         "time": ts,
                         "open": round(co, 2),
                         "high": round(max(co, cc, ch), 2),
-                        "low": round(max(0.05, min(co, cc, cl)), 2),
+                        "low": round(max(tick_floor, min(co, cc, cl)), 2),
                         "close": round(cc, 2),
                         "volume": cv,
                     })
-
-            if tf == fetch_tf or tf == "1d":
-                combined_candles = fine_combined
-            else:
-                sec_map = {"1m": 60, "3m": 180, "5m": 300, "15m": 900, "30m": 1800, "1h": 3600, "60m": 3600}
-                b_sec = sec_map.get(tf, 300)
-                agg: Dict[int, Dict[str, Any]] = {}
-                for bar in fine_combined:
-                    ist_ep = bar["time"] + 19800
-                    be = (ist_ep - (ist_ep % b_sec)) - 19800
-                    if be not in agg:
-                        agg[be] = {"time": be, "open": bar["open"], "high": bar["high"], "low": bar["low"], "close": bar["close"], "volume": bar["volume"]}
-                    else:
-                        b = agg[be]
-                        b["high"] = max(b["high"], bar["high"])
-                        b["low"] = min(b["low"], bar["low"])
-                        b["close"] = bar["close"]
-                        b["volume"] += bar["volume"]
-                combined_candles = [agg[k] for k in sorted(agg.keys())]
 
             if combined_candles and combined_ltp > 0 and all(l["ltp"] > 0 for l in legs_info):
                 lc = dict(combined_candles[-1])
@@ -20569,6 +20760,7 @@ class StraddleManager:
                                     reason = f"CLOSED AT COST (₹{exit_price:.2f}) (Broker Exit)"
                                     trigger = "MANUAL"
 
+                                exit_side_log = "BUY" if str(p.get("side") or "SELL").upper() == "SELL" else "SELL"
                                 self._log_event(
                                     f"Detected broker closed position for {p.get('symbol')} ({reason}). P&L: ₹{pnl:.2f}",
                                     level="INFO",
@@ -20576,7 +20768,7 @@ class StraddleManager:
                                     strategy_id=s.get("strategy_id"),
                                     underlying=s.get("underlying"),
                                     role="HEDGE" if is_pos_hedge else "MAIN",
-                                    side=p.get("side"),
+                                    side=exit_side_log,
                                     trigger=trigger
                                 )
                                 with _ENGINE_LOCK:
@@ -20859,7 +21051,7 @@ class StraddleManager:
                         if p_f.get("status") == "OPEN" and p_f.get("_candle_finalize_pending"):
                             locked_ep = float(p_f.get("_candle_locked_epoch") or 0.0)
                             attempts = int(p_f.get("_candle_finalize_attempts") or 0)
-                            wait_req = 2.0 if attempts == 0 else 5.0
+                            wait_req = 1.2 if attempts == 0 else 3.5
                             if (now_ts - locked_ep) >= wait_req:
                                 self._reconcile_finalized_candle_ref(s_f, p_f, broker)
             except Exception as e_rec:
@@ -21356,6 +21548,12 @@ class StraddleManager:
                     ik = pos.get("instrument_key")
                     if ik:
                         all_active_keys.add(ik)
+            now_wk_ep = time.time()
+            for wk_k, wk_exp in list(getattr(self, "_watched_reentry_keys", {}).items()):
+                if wk_exp > now_wk_ep:
+                    all_active_keys.add(wk_k)
+                else:
+                    self._watched_reentry_keys.pop(wk_k, None)
 
         # Resolve spot price & live quotes OUTSIDE _ENGINE_LOCK so start/toggle/API requests are never blocked
         spot_price = self._get_underlying_spot_price(und)
@@ -21442,6 +21640,12 @@ class StraddleManager:
                 self._record_pnl_snapshot(ist_now_dt, spot_price)
                 self._save_state()
                 return
+
+            # Keep recently exited / pending re-entry keys fed with live 1m candle ticks
+            for wk_k in list(getattr(self, "_watched_reentry_keys", {}).keys()):
+                wk_p = float(live_p_map.get(wk_k) or live_q_map.get(wk_k, {}).get("ltp") or 0.0)
+                if wk_p > 0:
+                    self.record_live_minute_tick(wk_k, wk_p)
 
             total_portfolio_mtm = 0.0
 
@@ -22474,7 +22678,7 @@ class StraddleManager:
                     if tgt_price > 0 and not exit_blocked and pos.get("status") in ("OPEN", "LIVE OPEN"):
                         is_tgt_triggered = (side == "SELL" and ltp <= tgt_price and (entry_price <= 0 or ltp < entry_price)) or (side == "BUY" and ltp >= tgt_price and (entry_price <= 0 or ltp > entry_price))
                         if is_tgt_triggered:
-                            if pos.get("advance_tgt_order_id"):
+                            if pos.get("target_broker_order_id") and not pos.get("target_cancelled_unexpectedly"):
                                 _deb_ms = config.get_oco_race_debounce_ms(pos.get("underlying") or strat.get("underlying") or pos.get("symbol", ""))
                                 _first_tgt_ts = float(pos.get("_tgt_oco_debounce_ts") or 0.0)
                                 _now_ep = time.time()
@@ -22506,7 +22710,7 @@ class StraddleManager:
                     if sl_price > 0 and not exit_blocked and pos.get("status") in ("OPEN", "LIVE OPEN"):
                         is_sl_triggered = (side == "SELL" and ltp >= sl_price and (entry_price <= 0 or ltp > entry_price)) or (side == "BUY" and ltp <= sl_price and (entry_price <= 0 or ltp < entry_price))
                         if is_sl_triggered:
-                            if pos.get("advance_sl_order_id") and not pos.get("sl_cancelled_unexpectedly"):
+                            if pos.get("sl_broker_order_id") and not pos.get("sl_cancelled_unexpectedly"):
                                 _deb_ms_s = config.get_oco_race_debounce_ms(pos.get("underlying") or strat.get("underlying") or pos.get("symbol", ""))
                                 _first_sl_ts = float(pos.get("_sl_oco_debounce_ts") or 0.0)
                                 _now_ep_s = time.time()

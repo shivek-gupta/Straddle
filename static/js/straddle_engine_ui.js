@@ -20639,9 +20639,10 @@ function renderExecutionBenchmarkData(bmk) {
     tbody.innerHTML = html;
 }
 
-async function downloadExecutionBenchmarkReport() {
+async function downloadExecutionBenchmarkReport(strategyScope = "ALL") {
     const activeSid = window._straddleState?.activeStrategyId || window._straddleState?.activeStrategy?.strategy_id || "";
-    const url = activeSid ? `/api/straddle/download_benchmark_report?strategy_id=${encodeURIComponent(activeSid)}` : "/api/straddle/download_benchmark_report";
+    const useSid = (strategyScope === "ACTIVE" && activeSid) ? activeSid : "";
+    const url = useSid ? `/api/straddle/download_benchmark_report?strategy_id=${encodeURIComponent(useSid)}` : "/api/straddle/download_benchmark_report";
     try {
         const resp = await fetch(url);
         if (!resp.ok) {

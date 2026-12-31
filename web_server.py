@@ -485,19 +485,26 @@ def _parse_audit_log_record(log: dict, active_strategy: str = "nifty", default_u
     if not role or role == "-":
         role = str(det.get("role") or "").upper().strip()
     if not role or role == "-":
+        is_main_re_msg = any(k in msg_u for k in (
+            "RE-EXECUTION EVALUATION", "RE-EXECUTION SCHEDULED", "TRIGGERING RE EXECUTE",
+            "RE-ENTRIES EXHAUSTED", "CANDLE FINALIZED", "ALGOTEST PARITY"
+        ))
         is_hedge = (
-            bool(log.get("is_associated_hedge"))
-            or bool(det.get("is_associated_hedge"))
-            or bool(det.get("is_hedge"))
-            or any(k in msg_u for k in (
-                "HEDGE", "HEDGE SHIFT", "HEDGE CHECK", "HEDGE AUTO", "ORPHAN HEDGE",
-                "BUY HEDGE", "BUY NEW HEDGE", "HEDGE RETAINED", "HEDGE AUTO-EXIT",
-                "HEDGE EXIT", "HEDGE REALIGNED", "ASSOCIATED HEDGE"
-            ))
-            or ("ENTERED BUY" in msg_u and ("TGT: 0" in msg_u or "TGT: 0.0" in msg_u or "SL: 0" in msg_u))
+            not is_main_re_msg and (
+                bool(log.get("is_associated_hedge"))
+                or bool(det.get("is_associated_hedge"))
+                or bool(det.get("is_hedge"))
+                or any(k in msg_u for k in (
+                    "HEDGE SHIFT", "HEDGE CHECK", "HEDGE AUTO", "ORPHAN HEDGE",
+                    "BUY HEDGE", "BUY NEW HEDGE", "HEDGE RETAINED", "HEDGE AUTO-EXIT",
+                    "HEDGE EXIT", "HEDGE REALIGNED", "ASSOCIATED HEDGE", "[HEDGE"
+                ))
+                or ("ENTERED BUY" in msg_u and ("TGT: 0" in msg_u or "TGT: 0.0" in msg_u or "SL: 0" in msg_u))
+            )
         )
         is_main = (
-            any(k in msg_u for k in (
+            is_main_re_msg
+            or any(k in msg_u for k in (
                 "MAIN", "SHORT STRADDLE", "ENTERED SELL", "SHORT RE-ENTRY", "MAIN LEG",
                 "TARGET ORDER", "STOPLOSS ORDER", "TARGET HIT", "STOPLOSS HIT", "TRAILING SL",
                 "MOVE SL TO COST", "TARGET CANCELLED", "SL CANCELLED", "RE-EXECUTE", "RE-ENTRY"
@@ -2161,6 +2168,22 @@ def api_straddle_live_ticks():
         return jsonify(mgr.get_live_ticks(keys))
     except Exception as e:
         logger.error(f"Error in api_straddle_live_ticks: {e}")
+        return jsonify({"status": "error", "ticks": {}}), 500
+
+
+@app.route("/api/straddle/intl_live_ticks", methods=["GET", "POST"])
+def api_straddle_intl_live_ticks():
+    try:
+        if request.method == "POST":
+            data = request.get_json(silent=True) or {}
+            syms = data.get("symbols") or []
+        else:
+            raw_s = request.args.get("symbols") or ""
+            syms = [s.strip() for s in raw_s.split(",") if s.strip()]
+        mgr = get_straddle_manager()
+        return jsonify(mgr.get_intl_live_ticks(syms))
+    except Exception as e:
+        logger.error(f"Error in api_straddle_intl_live_ticks: {e}")
         return jsonify({"status": "error", "ticks": {}}), 500
 
 
