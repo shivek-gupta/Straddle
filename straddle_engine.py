@@ -18810,11 +18810,7 @@ class StraddleManager:
                 res_copy = dict(c_res)
                 if res_copy.get("candles") and live_spot > 0:
                     candles_copy = [dict(c) for c in res_copy["candles"]]
-                    last_c = dict(candles_copy[-1])
-                    last_c["close"] = round(live_spot, 2)
-                    last_c["high"] = max(last_c["high"], round(live_spot, 2))
-                    last_c["low"] = min(last_c["low"], round(live_spot, 2))
-                    candles_copy[-1] = last_c
+                    self._merge_live_price_into_candles(candles_copy, live_spot, tf, dec_places=2)
                     res_copy["candles"] = candles_copy
                     res_copy["current_price"] = round(live_spot, 2)
                 return res_copy
@@ -19027,12 +19023,7 @@ class StraddleManager:
         else:
             current_price = live_spot if live_spot > 0 else (candles[-1]["close"] if candles else 0.0)
         if candles and current_price > 0:
-            last = candles[-1]
-            last["close"] = round(current_price, 2)
-            if current_price > last["high"]:
-                last["high"] = round(current_price, 2)
-            if current_price < last["low"]:
-                last["low"] = round(current_price, 2)
+            self._merge_live_price_into_candles(candles, current_price, tf, dec_places=2)
 
         derivatives_intel = self._extract_derivatives_intelligence(clean_und)
 
@@ -19069,16 +19060,192 @@ class StraddleManager:
             logger.debug(f"get_live_ticks note: {e_lt}")
         return {"status": "success", "ticks": ticks}
 
+    _INTL_TO_TV = {
+        "GC=F": "TVC:GOLD",
+        "SI=F": "TVC:SILVER",
+        "CL=F": "TVC:USOIL",
+        "NG=F": "OANDA:NATGASUSD",
+        "HG=F": "OANDA:XCUUSD",
+        "BZ=F": "TVC:UKOIL",
+    }
+    _INTL_DECIMALS = {"NG=F": 4, "HG=F": 4, "SI=F": 3}
+
+    @staticmethod
+    def _merge_live_price_into_candles(candles: List[Dict[str, Any]], price: float, tf: str, dec_places: int = 2) -> None:
+        """Update the active candle bar or roll over into a new bar when crossing an intraday timeframe bucket."""
+        if not candles or price <= 0:
+            return
+        p = round(float(price), dec_places)
+        tf_sec = {"1m": 60, "3m": 180, "5m": 300, "15m": 900, "30m": 1800, "1h": 3600, "60m": 3600}.get(str(tf or "5m").lower(), 0)
+        last = candles[-1]
+        if tf_sec > 0:
+            now_b = (int(time.time()) // tf_sec) * tf_sec
+            last_t = int(last.get("time") or 0)
+            if now_b > last_t and (now_b - last_t) <= (4 * tf_sec) and p != round(float(last.get("close") or 0), dec_places):
+                candles.append({"time": now_b, "open": p, "high": p, "low": p, "close": p, "volume": 0})
+                if len(candles) > 350:
+                    del candles[0]
+                return
+        last["close"] = p
+        last["high"] = round(max(float(last.get("high") or p), p), dec_places)
+        last["low"] = round(min(float(last.get("low") or p), p), dec_places)
+
+    def _fetch_tv_scanner_quotes(self, tv_symbols: List[str]) -> Dict[str, Dict[str, float]]:
+        """Fetch real-time CFD/commodity quotes from TradingView Scanner REST API."""
+        unique_syms = [s for s in dict.fromkeys(tv_symbols) if s]
+        if not unique_syms:
+            return {}
+        try:
+            import requests
+            r = requests.post(
+                "https://scanner.tradingview.com/cfd/scan",
+                json={"symbols": {"tickers": unique_syms}, "columns": ["close", "open", "high", "low"]},
+                headers={"User-Agent": "Mozilla/5.0", "Content-Type": "application/json"},
+                timeout=3.0,
+            )
+            if r.status_code != 200:
+                return {}
+            out: Dict[str, Dict[str, float]] = {}
+            for row in (r.json().get("data") or []):
+                sym_k = str(row.get("s") or "").strip()
+                vals = row.get("d") or []
+                if sym_k and vals and vals[0] is not None:
+                    c_v = float(vals[0])
+                    o_v = float(vals[1]) if len(vals) > 1 and vals[1] is not None else c_v
+                    h_v = float(vals[2]) if len(vals) > 2 and vals[2] is not None else max(o_v, c_v)
+                    l_v = float(vals[3]) if len(vals) > 3 and vals[3] is not None else min(o_v, c_v)
+                    out[sym_k] = {"close": c_v, "open": o_v, "high": h_v, "low": l_v}
+            return out
+        except Exception as e_sc:
+            logger.debug(f"TV scanner quote fetch note: {e_sc}")
+            return {}
+
+    def _fetch_tv_ws_candles(self, tv_sym: str, tf: str, count: int = 300, dec_places: int = 2) -> List[Dict[str, Any]]:
+        """Fetch real-time zero-delay OHLCV candles from TradingView WebSocket chart stream."""
+        if not tv_sym:
+            return []
+        try:
+            import websocket
+            import random
+            import string
+        except Exception:
+            return []
+
+        tf_map = {"1m": "1", "3m": "3", "5m": "5", "15m": "15", "30m": "30", "1h": "60", "60m": "60", "1d": "1D"}
+        tv_tf = tf_map.get(str(tf or "5m").lower(), "5")
+        cs = "cs_" + "".join(random.choices(string.ascii_letters + string.digits, k=10))
+
+        def _pack(method: str, params: list) -> str:
+            payload = json.dumps({"m": method, "p": params}, separators=(",", ":"))
+            return f"~m~{len(payload)}~m~{payload}"
+
+        ws = None
+        bars_by_ts: Dict[int, Dict[str, Any]] = {}
+        try:
+            ws = websocket.create_connection(
+                "wss://data.tradingview.com/socket.io/websocket",
+                origin="https://www.tradingview.com",
+                timeout=4.5,
+            )
+            ws.settimeout(4.5)
+            ws.send(_pack("set_auth_token", ["unauthorized_user_token"]))
+            ws.send(_pack("chart_create_session", [cs, ""]))
+            ws.send(_pack("resolve_symbol", [cs, "sds_sym_1", "=" + json.dumps({"symbol": tv_sym, "adjustment": "splits"}, separators=(",", ":"))]))
+            ws.send(_pack("create_series", [cs, "sds_1", "s1", "sds_sym_1", tv_tf, int(count), ""]))
+
+            deadline = time.monotonic() + 4.0
+            done = False
+            while not done and time.monotonic() < deadline:
+                raw = ws.recv()
+                if not raw:
+                    break
+                parts = raw.split("~m~")
+                i_p = 1
+                while i_p + 1 < len(parts):
+                    pkt = parts[i_p + 1]
+                    i_p += 2
+                    if not pkt:
+                        continue
+                    if pkt.startswith("~h~"):
+                        try:
+                            ws.send(f"~m~{len(pkt)}~m~{pkt}")
+                        except Exception:
+                            pass
+                        continue
+                    try:
+                        msg = json.loads(pkt)
+                    except Exception:
+                        continue
+                    m_name = msg.get("m")
+                    p_list = msg.get("p") or []
+                    if m_name in ("timescale_update", "du") and len(p_list) > 1 and isinstance(p_list[1], dict):
+                        s_data = (p_list[1].get("sds_1") or {}).get("s") or []
+                        for item in s_data:
+                            v = item.get("v") if isinstance(item, dict) else None
+                            if isinstance(v, list) and len(v) >= 5:
+                                ts_ep = int(float(v[0]))
+                                o_v = float(v[1])
+                                h_v = float(v[2])
+                                l_v = float(v[3])
+                                c_v = float(v[4])
+                                vol_v = int(float(v[5])) if len(v) > 5 and v[5] is not None else 0
+                                bars_by_ts[ts_ep] = {
+                                    "time": ts_ep,
+                                    "open": round(o_v, dec_places),
+                                    "high": round(max(h_v, o_v, c_v), dec_places),
+                                    "low": round(min(l_v, o_v, c_v), dec_places),
+                                    "close": round(c_v, dec_places),
+                                    "volume": vol_v,
+                                }
+                    elif m_name == "series_completed":
+                        done = True
+                    elif m_name in ("symbol_error", "series_error", "critical_error"):
+                        done = True
+                        break
+        except Exception as e_ws:
+            logger.debug(f"TV WS candle fetch note ({tv_sym}): {e_ws}")
+        finally:
+            if ws is not None:
+                try:
+                    ws.close()
+                except Exception:
+                    pass
+
+        return [bars_by_ts[k] for k in sorted(bars_by_ts.keys())]
+
     def get_intl_live_ticks(self, symbols: List[str]) -> Dict[str, Any]:
-        """Fetch live regularMarketPrice for international commodity benchmarks (GC=F, SI=F, CL=F, NG=F, HG=F)."""
+        """Fetch zero-delay real-time prices for international commodity benchmarks (TradingView primary, Yahoo fallback)."""
         if not symbols:
             return {"status": "success", "ticks": {}}
         import requests
         ticks: Dict[str, Dict[str, Any]] = {}
+        clean_syms: List[str] = []
+        tv_map: Dict[str, str] = {}
         for raw_s in symbols:
             sym = str(raw_s or "").replace("INTL:", "").strip()
-            if not sym:
+            if not sym or sym in clean_syms:
                 continue
+            clean_syms.append(sym)
+            tv_s = self._INTL_TO_TV.get(sym)
+            if tv_s:
+                tv_map[sym] = tv_s
+
+        # Primary: single batch POST to TradingView CFD Scanner (zero-delay live prices)
+        if tv_map:
+            tv_quotes = self._fetch_tv_scanner_quotes(list(tv_map.values()))
+            for sym, tv_s in tv_map.items():
+                q = tv_quotes.get(tv_s)
+                if q and q.get("close", 0.0) > 0:
+                    dec_p = self._INTL_DECIMALS.get(sym, 2)
+                    p = round(float(q["close"]), dec_p)
+                    ticks[f"INTL:{sym}"] = {"ltp": p, "source": "tradingview_cfd", "tv_symbol": tv_s}
+                    ticks[sym] = {"ltp": p, "source": "tradingview_cfd", "tv_symbol": tv_s}
+
+        # Fallback: Yahoo Finance only for symbols not resolved via TradingView
+        for sym in clean_syms:
+            if sym in ticks:
+                continue
+            dec_p = self._INTL_DECIMALS.get(sym, 2)
             for host in ("query1.finance.yahoo.com", "query2.finance.yahoo.com"):
                 try:
                     r = requests.get(
@@ -19091,8 +19258,9 @@ class StraddleManager:
                         meta_y = ((r.json().get("chart", {}).get("result") or [{}])[0]).get("meta") or {}
                         p = float(meta_y.get("regularMarketPrice") or 0.0)
                         if p > 0:
-                            ticks[f"INTL:{sym}"] = {"ltp": round(p, 4), "source": "yahoo_intl"}
-                            ticks[sym] = {"ltp": round(p, 4), "source": "yahoo_intl"}
+                            rp = round(p, dec_p)
+                            ticks[f"INTL:{sym}"] = {"ltp": rp, "source": "yahoo_intl"}
+                            ticks[sym] = {"ltp": rp, "source": "yahoo_intl"}
                             break
                 except Exception:
                     continue
@@ -19116,102 +19284,112 @@ class StraddleManager:
         if tf not in ("1m", "3m", "5m", "15m", "30m", "1h", "60m", "1d"):
             tf = "5m"
 
-        # Support International Commodity Benchmarks (e.g., GC=F Gold, SI=F Silver, CL=F WTI, NG=F NatGas, HG=F Copper)
+        # Support International Commodity Benchmarks (TradingView zero-delay primary, Yahoo Finance fallback)
         if isinstance(legs_spec, str) and legs_spec.upper().startswith("INTL:"):
             intl_sym = legs_spec.split(":", 1)[1].strip() or "GC=F"
+            dec_places = self._INTL_DECIMALS.get(intl_sym, 2)
+            tv_sym = self._INTL_TO_TV.get(intl_sym, "")
             intl_candles: List[Dict[str, Any]] = []
             cur_p = 0.0
-            try:
-                import requests
-                # Yahoo Finance commodity futures (=F) reject range=5d/1d with empty timestamps;
-                # use range=7d for 1m/3m and range=1mo for 5m/15m/30m/1h/1d.
-                if tf in ("1m", "3m"):
-                    yf_interval, yf_range = "1m", "7d"
-                elif tf in ("1h", "60m"):
-                    yf_interval, yf_range = "1h", "1mo"
-                elif tf == "1d":
-                    yf_interval, yf_range = "1d", "3mo"
-                else:
-                    yf_interval, yf_range = tf, "1mo"
 
-                meta_y = {}
-                for host in ("query1.finance.yahoo.com", "query2.finance.yahoo.com"):
-                    try:
-                        yf_url = f"https://{host}/v8/finance/chart/{intl_sym}"
-                        yf_res = requests.get(
-                            yf_url,
-                            params={"interval": yf_interval, "range": yf_range},
-                            headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"},
-                            timeout=5.0,
-                        )
-                        if yf_res.status_code == 200:
-                            res_list = yf_res.json().get("chart", {}).get("result") or []
-                            if res_list and (res_list[0].get("timestamp") or []):
-                                meta_y = res_list[0]
-                                break
-                            elif res_list and not meta_y:
-                                meta_y = res_list[0]
-                    except Exception:
-                        continue
-
-                ts_list = meta_y.get("timestamp") or []
-                quote_y = ((meta_y.get("indicators") or {}).get("quote") or [{}])[0]
-                opens = quote_y.get("open") or []
-                highs = quote_y.get("high") or []
-                lows = quote_y.get("low") or []
-                closes = quote_y.get("close") or []
-                vols = quote_y.get("volume") or []
-                dec_places = 4 if intl_sym in ("NG=F", "HG=F") else (3 if intl_sym == "SI=F" else 2)
-                raw_bars = []
-                for i_t, t_ep in enumerate(ts_list):
-                    if i_t < len(closes) and closes[i_t] is not None:
-                        c_v = float(closes[i_t])
-                        o_v = float(opens[i_t]) if (i_t < len(opens) and opens[i_t] is not None) else c_v
-                        h_v = float(highs[i_t]) if (i_t < len(highs) and highs[i_t] is not None) else max(o_v, c_v)
-                        l_v = float(lows[i_t]) if (i_t < len(lows) and lows[i_t] is not None) else min(o_v, c_v)
-                        raw_bars.append({
-                            "time": int(t_ep),
-                            "open": round(o_v, dec_places),
-                            "high": round(max(h_v, o_v, c_v), dec_places),
-                            "low": round(min(l_v, o_v, c_v), dec_places),
-                            "close": round(c_v, dec_places),
-                            "volume": int(vols[i_t] or 0) if i_t < len(vols) and vols[i_t] is not None else 0,
-                        })
-
-                if tf == "3m" and raw_bars:
-                    agg_3m: Dict[int, Dict[str, Any]] = {}
-                    for b in raw_bars:
-                        be = b["time"] - (b["time"] % 180)
-                        if be not in agg_3m:
-                            agg_3m[be] = dict(b, time=be)
-                        else:
-                            ab = agg_3m[be]
-                            ab["high"] = max(ab["high"], b["high"])
-                            ab["low"] = min(ab["low"], b["low"])
-                            ab["close"] = b["close"]
-                            ab["volume"] += b["volume"]
-                    intl_candles = [agg_3m[k] for k in sorted(agg_3m.keys())]
-                else:
-                    intl_candles = raw_bars
-
-                intl_candles = intl_candles[-320:]
-                meta_info = meta_y.get("meta") or {}
-                reg_p = float(meta_info.get("regularMarketPrice") or 0.0)
-                if reg_p > 0:
-                    cur_p = round(reg_p, dec_places)
-                    if intl_candles:
-                        intl_candles[-1]["close"] = cur_p
-                        intl_candles[-1]["high"] = max(intl_candles[-1]["high"], cur_p)
-                        intl_candles[-1]["low"] = min(intl_candles[-1]["low"], cur_p)
+            if tv_sym:
+                intl_candles = self._fetch_tv_ws_candles(tv_sym, tf, count=300, dec_places=dec_places)
+                tv_quotes = self._fetch_tv_scanner_quotes([tv_sym])
+                q_live = tv_quotes.get(tv_sym)
+                if q_live and q_live.get("close", 0.0) > 0:
+                    cur_p = round(float(q_live["close"]), dec_places)
+                    self._merge_live_price_into_candles(intl_candles, cur_p, tf, dec_places=dec_places)
                 elif intl_candles:
                     cur_p = intl_candles[-1]["close"]
-            except Exception as e_intl:
-                logger.warning(f"Intl chart fetch error ({intl_sym}): {e_intl}")
+
+            # Fallback to Yahoo Finance if TradingView WebSocket returned no bars
+            if not intl_candles:
+                try:
+                    import requests
+                    if tf in ("1m", "3m"):
+                        yf_interval, yf_range = "1m", "7d"
+                    elif tf in ("1h", "60m"):
+                        yf_interval, yf_range = "1h", "1mo"
+                    elif tf == "1d":
+                        yf_interval, yf_range = "1d", "3mo"
+                    else:
+                        yf_interval, yf_range = tf, "1mo"
+
+                    meta_y = {}
+                    for host in ("query1.finance.yahoo.com", "query2.finance.yahoo.com"):
+                        try:
+                            yf_url = f"https://{host}/v8/finance/chart/{intl_sym}"
+                            yf_res = requests.get(
+                                yf_url,
+                                params={"interval": yf_interval, "range": yf_range},
+                                headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"},
+                                timeout=5.0,
+                            )
+                            if yf_res.status_code == 200:
+                                res_list = yf_res.json().get("chart", {}).get("result") or []
+                                if res_list and (res_list[0].get("timestamp") or []):
+                                    meta_y = res_list[0]
+                                    break
+                                elif res_list and not meta_y:
+                                    meta_y = res_list[0]
+                        except Exception:
+                            continue
+
+                    ts_list = meta_y.get("timestamp") or []
+                    quote_y = ((meta_y.get("indicators") or {}).get("quote") or [{}])[0]
+                    opens = quote_y.get("open") or []
+                    highs = quote_y.get("high") or []
+                    lows = quote_y.get("low") or []
+                    closes = quote_y.get("close") or []
+                    vols = quote_y.get("volume") or []
+                    raw_bars = []
+                    for i_t, t_ep in enumerate(ts_list):
+                        if i_t < len(closes) and closes[i_t] is not None:
+                            c_v = float(closes[i_t])
+                            o_v = float(opens[i_t]) if (i_t < len(opens) and opens[i_t] is not None) else c_v
+                            h_v = float(highs[i_t]) if (i_t < len(highs) and highs[i_t] is not None) else max(o_v, c_v)
+                            l_v = float(lows[i_t]) if (i_t < len(lows) and lows[i_t] is not None) else min(o_v, c_v)
+                            raw_bars.append({
+                                "time": int(t_ep),
+                                "open": round(o_v, dec_places),
+                                "high": round(max(h_v, o_v, c_v), dec_places),
+                                "low": round(min(l_v, o_v, c_v), dec_places),
+                                "close": round(c_v, dec_places),
+                                "volume": int(vols[i_t] or 0) if i_t < len(vols) and vols[i_t] is not None else 0,
+                            })
+
+                    if tf == "3m" and raw_bars:
+                        agg_3m: Dict[int, Dict[str, Any]] = {}
+                        for b in raw_bars:
+                            be = b["time"] - (b["time"] % 180)
+                            if be not in agg_3m:
+                                agg_3m[be] = dict(b, time=be)
+                            else:
+                                ab = agg_3m[be]
+                                ab["high"] = max(ab["high"], b["high"])
+                                ab["low"] = min(ab["low"], b["low"])
+                                ab["close"] = b["close"]
+                                ab["volume"] += b["volume"]
+                        intl_candles = [agg_3m[k] for k in sorted(agg_3m.keys())]
+                    else:
+                        intl_candles = raw_bars
+
+                    intl_candles = intl_candles[-320:]
+                    meta_info = meta_y.get("meta") or {}
+                    reg_p = float(meta_info.get("regularMarketPrice") or 0.0)
+                    if reg_p > 0:
+                        cur_p = round(reg_p, dec_places)
+                        self._merge_live_price_into_candles(intl_candles, cur_p, tf, dec_places=dec_places)
+                    elif intl_candles:
+                        cur_p = intl_candles[-1]["close"]
+                except Exception as e_intl:
+                    logger.warning(f"Intl chart fetch error ({intl_sym}): {e_intl}")
 
             return {
                 "status": "success" if intl_candles else "error",
                 "underlying": clean_und,
                 "intl_symbol": intl_sym,
+                "tv_symbol": tv_sym,
                 "legs": [],
                 "combined_ltp": cur_p,
                 "spot_price": cur_p,

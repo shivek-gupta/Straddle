@@ -34,6 +34,7 @@
         vwap: false,
         candles: [],
         legs: [],
+        instrumentKey: "",
         availableStrikes: [],
         atmStrike: 0,
         currentPrice: 0,
@@ -232,6 +233,8 @@
                 data = await r.json();
                 p.currency = "INR";
                 p.currentPrice = Number(data.current_price || 0);
+                p.instrumentKey = String((data && data.instrument_key) || "");
+                p.legs = [];
             } else {
                 const legsPayload = p.mode === "CUSTOM" ? p.customLegs : p.mode;
                 const r = await fetch("/api/straddle/combined_chart_candles", {
@@ -243,6 +246,7 @@
                 p.currency = data.currency || (String(p.mode).startsWith("INTL:") ? "USD" : "INR");
                 p.currentPrice = Number(data.combined_ltp || 0);
                 p.legs = data.legs || [];
+                p.instrumentKey = "";
                 p.atmStrike = Number(data.atm_strike || 0);
                 p.availableStrikes = data.available_strikes || [];
             }
@@ -260,6 +264,33 @@
         for (let i = 0; i < cnt; i++) loadMcPane(i);
     }
 
+    const TF_SEC_MAP = { "1m": 60, "3m": 180, "5m": 300, "15m": 900, "30m": 1800, "1h": 3600, "60m": 3600 };
+
+    function applyLivePriceToPane(idx, rawPrice) {
+        const p = _panes[idx];
+        if (!p || !p.candles.length || !(rawPrice > 0)) return;
+        const m = String(p.mode || "");
+        const dec = (m.startsWith("INTL:") && (m.includes("NG=F") || m.includes("HG=F"))) ? 4 : (m.includes("SI=F") ? 3 : 2);
+        const tp = Number(rawPrice.toFixed(dec));
+        p.currentPrice = tp;
+
+        const tfSec = TF_SEC_MAP[_tf] || 0;
+        const last = p.candles[p.candles.length - 1];
+        const nowB = tfSec > 0 ? (Math.floor(Date.now() / 1000 / tfSec) * tfSec) : 0;
+        const lastT = Number(last.time || 0);
+        if (nowB > lastT && (nowB - lastT) <= (4 * tfSec) && tp !== Number(Number(last.close || 0).toFixed(dec))) {
+            p.candles.push({ time: nowB, open: tp, high: tp, low: tp, close: tp, volume: 0 });
+            if (p.candles.length > 350) p.candles.shift();
+        } else {
+            last.close = tp;
+            last.high = Number(Math.max(Number(last.high || tp), tp).toFixed(dec));
+            last.low = Number(Math.min(Number(last.low || tp), tp).toFixed(dec));
+        }
+        const ltpEl = document.getElementById(`mcPaneLtp_${idx}`);
+        if (ltpEl) ltpEl.textContent = fmtP(p.currentPrice, p.currency, p.mode);
+        drawMcPane(idx);
+    }
+
     async function refreshMcLiveTicks() {
         const cnt = LAYOUT_COUNTS[_layout] || 4;
         const keys = [];
@@ -268,6 +299,8 @@
             const p = _panes[i];
             if (String(p.mode || "").startsWith("INTL:")) {
                 intlSyms.push(String(p.mode).slice(5));
+            } else if (p.mode === "SPOT" && p.instrumentKey) {
+                keys.push(p.instrumentKey);
             } else if (p.legs && p.legs.length) {
                 p.legs.forEach((l) => l.instrument_key && keys.push(l.instrument_key));
             }
@@ -283,7 +316,13 @@
                 const ticks = (d && d.ticks) || {};
                 for (let i = 0; i < cnt; i++) {
                     const p = _panes[i];
-                    if (!p.legs || !p.legs.length || !p.candles.length) continue;
+                    if (!p.candles.length) continue;
+                    if (p.mode === "SPOT" && p.instrumentKey) {
+                        const tp = Number((ticks[p.instrumentKey] || {}).ltp || 0);
+                        if (tp > 0) applyLivePriceToPane(i, tp);
+                        continue;
+                    }
+                    if (!p.legs || !p.legs.length) continue;
                     let sum = 0;
                     let ok = true;
                     p.legs.forEach((l) => {
@@ -292,14 +331,7 @@
                         else ok = false;
                     });
                     if (ok && sum > 0) {
-                        p.currentPrice = Math.round(sum * 100) / 100;
-                        const last = p.candles[p.candles.length - 1];
-                        last.close = p.currentPrice;
-                        last.high = Math.max(last.high, p.currentPrice);
-                        last.low = Math.min(last.low, p.currentPrice);
-                        const ltpEl = document.getElementById(`mcPaneLtp_${i}`);
-                        if (ltpEl) ltpEl.textContent = fmtP(p.currentPrice, p.currency, p.mode);
-                        drawMcPane(i);
+                        applyLivePriceToPane(i, sum);
                     }
                 }
             } catch (_) {}
@@ -318,16 +350,7 @@
                     if (!String(p.mode || "").startsWith("INTL:") || !p.candles.length) continue;
                     const sym = String(p.mode).slice(5);
                     const tp = Number(((iTicks[p.mode] || iTicks[sym]) || {}).ltp || 0);
-                    if (tp > 0) {
-                        p.currentPrice = tp;
-                        const last = p.candles[p.candles.length - 1];
-                        last.close = tp;
-                        last.high = Math.max(last.high, tp);
-                        last.low = Math.min(last.low, tp);
-                        const ltpEl = document.getElementById(`mcPaneLtp_${i}`);
-                        if (ltpEl) ltpEl.textContent = fmtP(p.currentPrice, p.currency, p.mode);
-                        drawMcPane(i);
-                    }
+                    if (tp > 0) applyLivePriceToPane(i, tp);
                 }
             } catch (_) {}
         }
