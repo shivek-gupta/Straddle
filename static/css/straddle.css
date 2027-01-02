@@ -8871,7 +8871,7 @@ table .flag-cell {
 #algoHelpTooltipPortal {
     position: fixed;
     z-index: 999999;
-    max-width: 360px;
+    max-width: 390px;
     min-width: 240px;
     background: #0b1120;
     border: 1px solid rgba(56, 189, 248, 0.45);
@@ -8887,13 +8887,20 @@ table .flag-cell {
     transition: opacity 0.14s ease, transform 0.14s ease;
 }
 
+#algoHelpTooltipPortal.has-options {
+    max-width: 540px;
+    max-height: 76vh;
+    overflow-y: auto;
+    pointer-events: auto;
+}
+
 #algoHelpTooltipPortal.visible {
     opacity: 1;
     transform: translateY(0);
 }
 
 #algoHelpTooltipPortal .aht-title {
-    font-size: 12px;
+    font-size: 12.5px;
     font-weight: 800;
     color: #38bdf8;
     margin-bottom: 5px;
@@ -8903,6 +8910,49 @@ table .flag-cell {
 #algoHelpTooltipPortal .aht-desc {
     color: #cbd5e1;
     margin-bottom: 7px;
+}
+
+#algoHelpTooltipPortal .aht-options-hdr {
+    font-size: 10.5px;
+    font-weight: 800;
+    text-transform: uppercase;
+    letter-spacing: 0.6px;
+    color: #93c5fd;
+    margin: 8px 0 5px 0;
+    border-top: 1px solid rgba(148, 163, 184, 0.2);
+    padding-top: 7px;
+}
+
+#algoHelpTooltipPortal .aht-options {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    margin-bottom: 7px;
+}
+
+#algoHelpTooltipPortal .aht-opt-item {
+    background: rgba(15, 23, 42, 0.9);
+    border: 1px solid rgba(56, 189, 248, 0.18);
+    border-radius: 6px;
+    padding: 6px 8px;
+}
+
+#algoHelpTooltipPortal .aht-opt-name {
+    font-size: 11px;
+    font-weight: 800;
+    color: #fbbf24;
+    margin-bottom: 2px;
+}
+
+#algoHelpTooltipPortal .aht-opt-desc {
+    font-size: 11px;
+    color: #cbd5e1;
+    margin-bottom: 2px;
+}
+
+#algoHelpTooltipPortal .aht-opt-ex {
+    font-size: 10.5px;
+    color: #6ee7b7;
 }
 
 #algoHelpTooltipPortal .aht-example {

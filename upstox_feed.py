@@ -166,6 +166,10 @@ def get_upstox_quotes(instrument_tokens: List[str], ttl_sec: float = 0.15) -> Di
                     bids = depth.get("buy") or []
                     asks = depth.get("sell") or []
                     ohlc = item.get("ohlc") or {}
+                    prev_close = float(ohlc.get("close") or 0.0)
+                    net_chg = float(item.get("net_change") or 0.0)
+                    if net_chg == 0.0 and prev_close > 0.0:
+                        net_chg = round(ltp - prev_close, 2)
                     q_obj = {
                         "ltp": ltp,
                         "bid": float(bids[0].get("price") or 0.0) if bids else 0.0,
@@ -175,7 +179,9 @@ def get_upstox_quotes(instrument_tokens: List[str], ttl_sec: float = 0.15) -> Di
                         "open": float(ohlc.get("open") or 0.0),
                         "high": float(ohlc.get("high") or 0.0),
                         "low": float(ohlc.get("low") or 0.0),
-                        "close": float(ohlc.get("close") or 0.0),
+                        "close": prev_close,
+                        "prev_close": prev_close,
+                        "net_change": net_chg,
                         "high_price_range": float(item.get("upper_circuit_limit") or 0.0),
                         "low_price_range": float(item.get("lower_circuit_limit") or 0.0),
                         "source": "upstox_v2",

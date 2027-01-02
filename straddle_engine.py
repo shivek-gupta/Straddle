@@ -269,7 +269,26 @@ _ENGINE_LOCK = threading.RLock()
 _BENCHMARK_LOCK = threading.Lock()
 _LOOKUP_LOCK = threading.Lock()
 _ADVANCE_ORDER_LOCK = threading.Lock()
+_ADVANCE_POS_LOCKS: Dict[str, threading.Lock] = {}
+_ADVANCE_POS_LOCKS_GUARD = threading.Lock()
 _LOGS_LOCK = threading.Lock()
+
+
+def _get_advance_order_lock(pos: Optional[Dict[str, Any]] = None) -> threading.Lock:
+    """Return a per-position lock for advance SL/Target operations so CE & PE run concurrently."""
+    if not isinstance(pos, dict):
+        return _ADVANCE_ORDER_LOCK
+    key = str(pos.get("id") or pos.get("symbol") or "").strip()
+    if not key:
+        return _ADVANCE_ORDER_LOCK
+    with _ADVANCE_POS_LOCKS_GUARD:
+        lk = _ADVANCE_POS_LOCKS.get(key)
+        if lk is None:
+            lk = threading.Lock()
+            if len(_ADVANCE_POS_LOCKS) > 512:
+                _ADVANCE_POS_LOCKS.clear()
+            _ADVANCE_POS_LOCKS[key] = lk
+        return lk
 
 
 def _json_default_serializer(obj):
@@ -772,6 +791,7 @@ _DEFAULT_STRATEGY_TEMPLATE: Dict[str, Any] = {
 
 # High-Speed Spot Feed Memory Cache
 _SPOT_CACHE: Dict[str, float] = {}
+_SPOT_PREV_CLOSE_CACHE: Dict[str, float] = {}
 _LAST_SPOT_FETCH_TS: Dict[str, float] = {}
 _SPOT_FETCH_LOCK = threading.Lock()
 _SPOT_SESSION: Optional[requests.Session] = None
@@ -813,6 +833,10 @@ def _fetch_live_index_spot_network(und: str) -> float:
             data = resp.json()
             meta = data["chart"]["result"][0]["meta"]
             p = float(meta.get("regularMarketPrice") or 0.0)
+            prev_c = float(meta.get("chartPreviousClose") or meta.get("previousClose") or 0.0)
+            if prev_c > 0:
+                with _SPOT_FETCH_LOCK:
+                    _SPOT_PREV_CLOSE_CACHE[clean_und] = round(prev_c, 2)
             if p > 0:
                 return round(p, 2)
     except Exception:
@@ -860,8 +884,11 @@ def _get_commodity_live_price(und: str) -> float:
                     quote_item = q[ck]
                     p = float(quote_item.get("ltp", 0.0) if isinstance(quote_item, dict) else quote_item)
                     if p > 0:
+                        prev_c = float(quote_item.get("prev_close") or quote_item.get("close") or 0.0) if isinstance(quote_item, dict) else 0.0
                         with _SPOT_FETCH_LOCK:
                             _SPOT_CACHE[clean_und] = p
+                            if prev_c > 0:
+                                _SPOT_PREV_CLOSE_CACHE[clean_und] = prev_c
                             _LAST_SPOT_FETCH_TS[clean_und] = now_ts
                         return p
     except Exception as e:
@@ -1604,8 +1631,8 @@ class StraddleManager:
                             filtered_hist.append(b)
                     else:
                         oid = str(b.get("broker_order_id") or "")
-                        # Keep entries without date_ist only if their Kotak order ID matches target_yymmdd prefix
-                        if not oid or len(oid) < 6 or oid[:6] == target_yymmdd:
+                        # Only match legacy records missing date_ist when oid carries today's YYMMDD prefix
+                        if len(oid) >= 6 and oid[:6] == target_yymmdd:
                             filtered_hist.append(b)
                 history = filtered_hist
 
@@ -1650,6 +1677,7 @@ class StraddleManager:
             round(float(b.get("broker_ack_ms", 0.0)) + float(b.get("exchange_fill_ms", 0.0)), 1)
             for b in history
             if float(b.get("broker_ack_ms", 0.0)) > 0
+            and b.get("status") == "FILLED"
             and not str(b.get("action") or "").upper().startswith("OCO_")
         ]
         avg_fill_lat = round(sum(active_fill_latencies) / len(active_fill_latencies), 1) if active_fill_latencies else avg_lat
@@ -1660,8 +1688,23 @@ class StraddleManager:
         avg_slip_pts = round(tot_slip_pts / len(valid_slip_hist), 2) if valid_slip_hist else 0.0
 
         avg_ack_lat = round(
-            sum(float(b.get("broker_ack_ms", 0.0)) for b in history if float(b.get("broker_ack_ms", 0.0)) > 0 and not str(b.get("action") or "").upper().startswith("OCO_"))
-            / max(1, sum(1 for b in history if float(b.get("broker_ack_ms", 0.0)) > 0 and not str(b.get("action") or "").upper().startswith("OCO_"))),
+            sum(
+                float(b.get("broker_ack_ms", 0.0))
+                for b in history
+                if float(b.get("broker_ack_ms", 0.0)) > 0
+                and b.get("status") == "FILLED"
+                and not str(b.get("action") or "").upper().startswith("OCO_")
+            )
+            / max(
+                1,
+                sum(
+                    1
+                    for b in history
+                    if float(b.get("broker_ack_ms", 0.0)) > 0
+                    and b.get("status") == "FILLED"
+                    and not str(b.get("action") or "").upper().startswith("OCO_")
+                ),
+            ),
             1,
         )
         health_lat = avg_ack_lat if avg_ack_lat > 0 else avg_lat
@@ -4265,6 +4308,21 @@ class StraddleManager:
         }
         return fallbacks.get(clean_und, 23300.0)
 
+    def get_cached_spot_info(self, underlying: str = "NIFTY") -> Dict[str, Any]:
+        """Returns spot LTP along with prev_close, net_change, and net_change_pct."""
+        clean_und = normalize_underlying_code(underlying)
+        spot = float(self.get_cached_spot_price(clean_und) or 0.0)
+        with _SPOT_FETCH_LOCK:
+            prev_c = float(_SPOT_PREV_CLOSE_CACHE.get(clean_und) or 0.0)
+        net_chg = round(spot - prev_c, 2) if (spot > 0 and prev_c > 0) else 0.0
+        net_pct = round((net_chg / prev_c) * 100.0, 2) if (prev_c > 0 and spot > 0) else 0.0
+        return {
+            "spot": spot,
+            "prev_close": prev_c,
+            "net_change": net_chg,
+            "net_change_pct": net_pct,
+        }
+
     def _get_underlying_spot_price(self, underlying: str = "NIFTY") -> float:
         """Resolves live continuous spot index price with sub-second caching."""
         clean_und = normalize_underlying_code(underlying)
@@ -4284,8 +4342,11 @@ class StraddleManager:
             quotes = adapter.get_live_quotes([clean_und])
             if clean_und in quotes and float(quotes[clean_und].get("ltp", 0)) > 0:
                 p = float(quotes[clean_und]["ltp"])
+                prev_c = float(quotes[clean_und].get("prev_close") or quotes[clean_und].get("close") or 0.0)
                 with _SPOT_FETCH_LOCK:
                     _SPOT_CACHE[clean_und] = p
+                    if prev_c > 0:
+                        _SPOT_PREV_CLOSE_CACHE[clean_und] = prev_c
                     _LAST_SPOT_FETCH_TS[clean_und] = now_ts
                 return p
         except Exception:
@@ -5590,8 +5651,28 @@ class StraddleManager:
                             except Exception as e_sync_bg:
                                 logger.warning(f"[Live Settings Sync] Broker order sync warning for {p_sym_s}: {e_sync_bg}")
 
-                        need_sl_sync = (sl_changed and sl_placement in ("Place in advance", "With Broker", "BROKER")) or (sl_changed and pos.get("sl_broker_order_id")) or (sl_placement != prev_sl_placement) or (sl_placement in ("Place in advance", "With Broker", "BROKER") and not pos.get("sl_broker_order_id") and not pos.get("_adv_sl_exhausted"))
-                        need_tgt_sync = (tgt_changed and target_placement in ("Place in advance", "With Broker", "BROKER")) or (tgt_changed and pos.get("target_broker_order_id")) or (target_placement != prev_tgt_placement) or (target_placement in ("Place in advance", "With Broker", "BROKER") and not pos.get("target_broker_order_id") and not pos.get("_adv_tgt_exhausted"))
+                        need_sl_sync = (
+                            (sl_changed and sl_placement in ("Place in advance", "With Broker", "BROKER"))
+                            or (sl_changed and pos.get("sl_broker_order_id"))
+                            or (sl_placement != prev_sl_placement and not pos.get("sl_cancelled_unexpectedly"))
+                            or (
+                                sl_placement in ("Place in advance", "With Broker", "BROKER")
+                                and not pos.get("sl_broker_order_id")
+                                and not pos.get("_adv_sl_exhausted")
+                                and not pos.get("sl_cancelled_unexpectedly")
+                            )
+                        )
+                        need_tgt_sync = (
+                            (tgt_changed and target_placement in ("Place in advance", "With Broker", "BROKER"))
+                            or (tgt_changed and pos.get("target_broker_order_id"))
+                            or (target_placement != prev_tgt_placement and not pos.get("target_cancelled_unexpectedly"))
+                            or (
+                                target_placement in ("Place in advance", "With Broker", "BROKER")
+                                and not pos.get("target_broker_order_id")
+                                and not pos.get("_adv_tgt_exhausted")
+                                and not pos.get("target_cancelled_unexpectedly")
+                            )
+                        )
                         if need_sl_sync or need_tgt_sync:
                             threading.Thread(target=_sync_live_broker_orders_bg, daemon=True).start()
 
@@ -5930,11 +6011,12 @@ class StraddleManager:
         """
         Determines the effective lot multiplier for a strategy:
         - If 'MANUAL': returns user-entered multiplier.
-        - If 'AUTO': calculates lots = floor(available_capital / (broker_margin_per_lot + effective_cushion)).
+        - If 'AUTO': calculates lots = floor(available_margin / (broker_margin_per_lot + effective_cushion)).
+        - If 'PER_LOT_CAPITAL': calculates lots = floor(available_margin / user_per_lot_margin).
         - Supports Day-Lock Symmetry (locks initial entry lots for all re-entries) and optional Auto-Trim.
         """
         mult_type = str(strat.get("multiplier_type") or "MANUAL").upper()
-        if mult_type != "AUTO":
+        if mult_type not in ("AUTO", "PER_LOT_CAPITAL", "CAPITAL_DIV"):
             strat["auto_insufficient_margin"] = False
             return max(1, int(strat.get("multiplier", 1) or 1))
 
@@ -5944,9 +6026,15 @@ class StraddleManager:
         if isinstance(strat.get("advanced_settings"), dict):
             adv.update(strat["advanced_settings"])
 
-        cushion = self.get_effective_cushion_margin(strat)
-        broker_margin_per_lot = self.calculate_strategy_margin_per_lot(strat)
-        total_margin_per_lot = broker_margin_per_lot + cushion
+        if mult_type in ("PER_LOT_CAPITAL", "CAPITAL_DIV"):
+            per_lot_m = float(strat.get("per_lot_margin") or 0.0)
+            if per_lot_m <= 0:
+                per_lot_m = float(getattr(config, "DEFAULT_MARGIN_PER_LOT", {}).get(normalize_underlying_code(strat.get("underlying") or "NIFTY"), 150000.0))
+            total_margin_per_lot = per_lot_m
+        else:
+            cushion = self.get_effective_cushion_margin(strat)
+            broker_margin_per_lot = self.calculate_strategy_margin_per_lot(strat)
+            total_margin_per_lot = broker_margin_per_lot + cushion
 
         if total_margin_per_lot <= 0:
             return 1
@@ -6018,10 +6106,11 @@ class StraddleManager:
         multiplier_type: Optional[str] = None,
         multiplier: Optional[int] = None,
         cushion_margin: Optional[float] = None,
+        per_lot_margin: Optional[float] = None,
         available_capital: Optional[float] = None
     ) -> Dict[str, Any]:
         """
-        Atomically updates the multiplier mode, manual multiplier, or cushion margin for a strategy.
+        Atomically updates the multiplier mode, manual multiplier, cushion margin, or fixed per-lot margin for a strategy.
         Recalculates effective lots and synchronizes across all views.
         """
         with _ENGINE_LOCK:
@@ -6035,6 +6124,8 @@ class StraddleManager:
                 strat["multiplier"] = max(1, int(multiplier))
             if cushion_margin is not None:
                 strat["cushion_margin"] = max(0.0, float(cushion_margin))
+            if per_lot_margin is not None:
+                strat["per_lot_margin"] = max(1000.0, float(per_lot_margin))
             if available_capital is not None:
                 strat["available_capital"] = max(0.0, float(available_capital))
 
@@ -6042,6 +6133,8 @@ class StraddleManager:
             eff_mult = self.get_effective_multiplier(strat)
             strat["broker_margin_per_lot"] = broker_margin
             strat["effective_multiplier"] = eff_mult
+            strat["config_updated_at"] = time.time()
+            self._last_full_state_snapshot = None
 
             # Synchronize active strategy in memory state
             if self._active_strategy_id and str(self._active_strategy_id).strip() == str(strat.get("strategy_id")).strip():
@@ -6050,7 +6143,8 @@ class StraddleManager:
             self._save_strategies()
             self._log_event(
                 f"Updated Multiplier for '{strat.get('name')}': Mode={strat.get('multiplier_type')}, "
-                f"Manual={strat.get('multiplier')}, Cushion=₹{strat.get('cushion_margin')}, Effective={eff_mult}x"
+                f"Manual={strat.get('multiplier')}, Cushion=₹{strat.get('cushion_margin')}, "
+                f"PerLotCap=₹{strat.get('per_lot_margin', 0)}, Effective={eff_mult}x"
             )
             return {
                 "success": True,
@@ -6058,6 +6152,7 @@ class StraddleManager:
                 "multiplier_type": strat.get("multiplier_type", "MANUAL"),
                 "multiplier": strat.get("multiplier", 1),
                 "cushion_margin": strat.get("cushion_margin", 15000.0),
+                "per_lot_margin": strat.get("per_lot_margin", 150000.0),
                 "broker_margin_per_lot": broker_margin,
                 "effective_multiplier": eff_mult,
                 "strategy": strat
@@ -6144,6 +6239,8 @@ class StraddleManager:
 
             old_name = strat.get("name")
             strat["name"] = clean_name
+            strat["config_updated_at"] = time.time()
+            self._last_full_state_snapshot = None
 
             # Un-tombstone new name and strategy ID in case previously deleted
             if self._deleted_strategy_ids:
@@ -6153,6 +6250,8 @@ class StraddleManager:
 
             # Cascade name to all open/held positions of this strategy
             for p in strat.get("positions", []):
+                p["strategy_name"] = clean_name
+            for p in strat.get("closed_positions", []):
                 p["strategy_name"] = clean_name
 
             # Update active strategy in memory state if currently selected
@@ -8486,10 +8585,11 @@ class StraddleManager:
             # INVIOLABLE SAFETY DIRECTIVE:
             # Strictly under no conditions are Sell legs executed before Buy (Hedge) legs!
             # Buy orders are ALWAYS filled first to secure exchange SPAN margin benefits and avoid RMS rejections.
-            # If delay is 0s (or "None"), buffer time is 0: execute Sell legs immediately upon Buy fills!
-            # Overlap Phase 2 sell-leg quote refresh with hedge fill polling so Phase 2 starts with 0ms quote lag
+            # Overlap Phase 2 sell-leg quote refresh WITH Phase 1 hedge placement so Phase 2 starts with 0ms quote lag.
             sell_keys = [s["contract"]["instrument_key"] for s in sell_legs if s.get("contract", {}).get("instrument_key")] if sell_legs else []
             sell_quote_fut = None
+            if buy_legs and sell_keys and entry_delay_sec <= 0:
+                sell_quote_fut = _PERSISTENT_LEG_POOL.submit(self._fetch_live_quotes, sell_keys)
             if buy_legs:
                 def _exec_buy_item(b_idx, b_item):
                     try:
@@ -8622,9 +8722,7 @@ class StraddleManager:
                                 if ch_oid and str(ch_oid) not in buy_oids:
                                     buy_oids.append(str(ch_oid))
 
-                # Always refresh Phase 2 sell quotes AFTER hedges finish (or overlap with buy_oids wait)
-                # so opening-second hedge-wait drift never leaves signal_ltp/limit stale.
-                if sell_keys and entry_delay_sec <= 0:
+                if sell_keys and entry_delay_sec <= 0 and sell_quote_fut is None:
                     sell_quote_fut = _PERSISTENT_LEG_POOL.submit(self._fetch_live_quotes, sell_keys)
 
                 if buy_oids and mode.upper() in ("LIVE", "LIVE_BROKER", "KOTAK"):
@@ -8653,6 +8751,32 @@ class StraddleManager:
                         return
 
                 self._log_event(f"[{strat.get('name')}] All Buy (Hedge) positions confirmed FILLED. Margin benefit active.")
+
+                # Multi-slice Hedge Partial Fill Guard:
+                # Never sell more short lots than the corresponding filled hedge lots (prevents naked short RMS rejection!)
+                if sell_legs and buy_results:
+                    hedge_filled_by_parent = {}
+                    for b_pos in buy_results:
+                        if isinstance(b_pos, dict) and b_pos.get("is_associated_hedge") and int(b_pos.get("remaining_lots") or 0) > 0:
+                            p_id_h = str(b_pos.get("parent_leg_id") or "")
+                            f_lots_h = max(0, int(b_pos.get("lots") or 0))
+                            if p_id_h:
+                                hedge_filled_by_parent[p_id_h] = f_lots_h
+                    if hedge_filled_by_parent:
+                        for s_item in sell_legs:
+                            s_cfg = s_item.get("cfg") or {}
+                            s_lid = str(s_cfg.get("id") or "")
+                            if s_lid in hedge_filled_by_parent:
+                                h_cap_lots = hedge_filled_by_parent[s_lid]
+                                orig_sell_total = int(s_cfg.get("lots", 1)) * int(mult or 1)
+                                if 0 < h_cap_lots < orig_sell_total:
+                                    s_item["cfg"] = dict(s_cfg)
+                                    s_item["cfg"]["lots"] = max(1, h_cap_lots // max(1, int(mult or 1)))
+                                    s_item["cfg"]["_exact_total_lots_override"] = h_cap_lots
+                                    self._log_event(
+                                        f"⚠️ [{strat.get('name')}] Capping {s_cfg.get('option_type')} short leg to {h_cap_lots} lots to match partial hedge fill (avoiding naked short exposure).",
+                                        level="WARNING"
+                                    )
 
                 # Delay before executing Sell legs (0 seconds means immediately upon confirmed Buy fills)
                 if sell_legs and entry_delay_sec > 0:
@@ -9020,11 +9144,12 @@ class StraddleManager:
             if bid_ask_anchor:
                 if side == "SELL":
                     best_bid = float(q.get("bid") or 0.0)
-                    if best_bid > 0.0:
+                    # Guard against thin/empty opening-second bid spikes (e.g. bid=93 vs ltp=141)
+                    if best_bid > 0.0 and (ltp <= 0.0 or best_bid >= ltp * 0.80):
                         anchor_p = min(ltp, best_bid) if ltp > 0.0 else best_bid
                 else:
                     best_ask = float(q.get("ask") or 0.0)
-                    if best_ask > 0.0:
+                    if best_ask > 0.0 and (ltp <= 0.0 or best_ask <= ltp * 1.25):
                         anchor_p = max(ltp, best_ask) if ltp > 0.0 else best_ask
 
             # Opening-window volatility guard: widen marketable buffer by 1.5x during first 60s of NSE/MCX open
@@ -9072,7 +9197,9 @@ class StraddleManager:
 
         tag_prefix = "re" if is_re_entry else "ent"
         und_name = normalize_underlying_code(contract.get("underlying") or leg_cfg.get("underlying") or "NIFTY")
-        total_lots = lots * multiplier
+        exact_lots_override = int(leg_cfg.get("_exact_total_lots_override") or 0)
+        total_lots = exact_lots_override if exact_lots_override > 0 else (lots * multiplier)
+        total_qty = total_lots * lot_size
         sliced_lots = slice_lots_by_freeze(total_lots, und_name, symbol=contract.get("trading_symbol", ""), instrument_key=contract.get("instrument_key", ""))
         signal_ltp_snapshot = float(ltp or 0.0)
         t_entry_dispatch = time.perf_counter()
@@ -11768,7 +11895,7 @@ class StraddleManager:
 
         if delay_sec > 0:
             time.sleep(delay_sec)
-        with _ADVANCE_ORDER_LOCK:
+        with _get_advance_order_lock(pos):
             time.sleep(0.02)  # Minimal pacing buffer; rate limiter handles burst control
             if pos.get("status") != "OPEN":
                 pos["sl_placement_error"] = f"Position status is {pos.get('status')} (must be OPEN)"
@@ -12022,7 +12149,7 @@ class StraddleManager:
 
         if delay_sec > 0:
             time.sleep(delay_sec)
-        with _ADVANCE_ORDER_LOCK:
+        with _get_advance_order_lock(pos):
             time.sleep(0.02)  # Minimal pacing buffer; rate limiter handles burst control
             if pos.get("status") != "OPEN":
                 pos["target_placement_error"] = f"Position status is {pos.get('status')} (must be OPEN)"
@@ -12054,6 +12181,32 @@ class StraddleManager:
                 ikey = pos.get("instrument_key", "")
                 tick_tg = get_tick_size_for_symbol(sym, ikey)
                 tgt_price = round_to_tick(tgt_price, tick_tg, sym, ikey)
+
+                # Exchange DPR / circuit-band clamp so Advance Target LIMIT (especially MCX) never fails DPR validation
+                try:
+                    q_cache = getattr(broker, "_quotes_cache", None) or {}
+                    q_dpr = None
+                    for qk in (ikey, sym, ikey.split("|")[-1] if "|" in str(ikey) else None):
+                        if qk and isinstance(q_cache.get(qk), dict):
+                            q_dpr = q_cache[qk]
+                            break
+                    if not q_dpr and hasattr(broker, "get_live_quotes"):
+                        q_live_dpr = broker.get_live_quotes([ikey or sym]) or {}
+                        q_dpr = q_live_dpr.get(ikey or sym) or q_live_dpr.get(sym)
+                    if isinstance(q_dpr, dict):
+                        lpr = float(q_dpr.get("low_price_range") or q_dpr.get("lower_circuit_limit") or 0.0)
+                        hpr = float(q_dpr.get("high_price_range") or q_dpr.get("upper_circuit_limit") or 0.0)
+                        if tgt_side == "BUY" and lpr > 0 and tgt_price < lpr:
+                            clamped_p = round_to_tick(lpr, tick_tg, sym, ikey)
+                            logger.warning(f"[Advance Target DPR Clamp] {sym} BUY Target ₹{tgt_price:.2f} < DPR floor ₹{lpr:.2f}; clamping to ₹{clamped_p:.2f}")
+                            tgt_price = clamped_p
+                        elif tgt_side == "SELL" and hpr > 0 and tgt_price > hpr:
+                            clamped_p = round_to_tick(hpr, tick_tg, sym, ikey)
+                            logger.warning(f"[Advance Target DPR Clamp] {sym} SELL Target ₹{tgt_price:.2f} > DPR ceiling ₹{hpr:.2f}; clamping to ₹{clamped_p:.2f}")
+                            tgt_price = clamped_p
+                except Exception:
+                    pass
+
                 lot_size = int(pos.get("lot_size") or 0)
                 if lot_size <= 0:
                     lot_size = get_lot_size_for_symbol(sym, ikey)
@@ -12610,7 +12763,7 @@ class StraddleManager:
         adv_sl_oid = pos.get("sl_broker_order_id")
         if adv_sl_oid and not str(adv_sl_oid).startswith("ORD_") and not str(adv_sl_oid).startswith("PAPER_") and pos.get("sl_price"):
             def _handle_sl_broker_bg():
-                with _ADVANCE_ORDER_LOCK:
+                with _get_advance_order_lock(pos):
                     try:
                         time.sleep(0.02)
                         sl_side = "BUY" if side == "SELL" else "SELL"
@@ -12658,7 +12811,7 @@ class StraddleManager:
         adv_tgt_oid = pos.get("target_broker_order_id")
         if adv_tgt_oid and not str(adv_tgt_oid).startswith("ORD_") and not str(adv_tgt_oid).startswith("PAPER_") and pos.get("target_price"):
             def _handle_tgt_broker_bg():
-                with _ADVANCE_ORDER_LOCK:
+                with _get_advance_order_lock(pos):
                     try:
                         time.sleep(0.02)
                         if broker_action == "CANCEL_REPLACE" or not pos.get("target_all_slices_placed", True):
@@ -12789,7 +12942,14 @@ class StraddleManager:
         sym = pos.get("symbol", "")
         ent_p = float(pos.get("avg_ent_price", 0.0) or 0.0)
 
-        ohlc = self.get_minute_candle_ohlc(inst_k, hh_mm, contract_meta=pos.get("contract"), require_closed=False)
+        ohlc = self.get_minute_candle_ohlc(
+            inst_k,
+            hh_mm,
+            contract_meta=pos.get("contract"),
+            require_closed=False,
+            allow_backfill=True,
+            force_backfill=(now_ist().strftime("%H:%M") > hh_mm),
+        )
         if ohlc and float(ohlc.get("close") or 0.0) > 0:
             ref_price = float(ohlc["close"])
             pos["reference_candle_ohlc"] = ohlc
@@ -13760,16 +13920,23 @@ class StraddleManager:
                     ]
                     self._save_orderbook()
 
-            # Clean benchmark history for matched strategies so execution benchmarks truly reset
+            # Clean failed/non-filled benchmark entries for reset strategies while preserving today's FILLED execution history
             if hasattr(self, "_shadow_benchmarks") and self._shadow_benchmarks:
                 m_ids = {str(s.get("strategy_id", "")).lower() for s in matched_strats}
                 m_names = {str(s.get("name", "")).lower() for s in matched_strats}
+                today_bm_s = today_ist_str()
                 self._shadow_benchmarks = [
                     b for b in self._shadow_benchmarks
-                    if str(b.get("strategy_id", "")).lower() not in m_ids
-                    and str(b.get("strategy_name", "")).lower() not in m_names
-                    and str(b.get("strategy_id", "")).lower() not in cand_keys
-                    and str(b.get("strategy_name", "")).lower() not in cand_keys
+                    if (
+                        str(b.get("status") or "").upper() == "FILLED"
+                        and str(b.get("date_ist") or b.get("date") or b.get("timestamp") or "").startswith(today_bm_s)
+                    )
+                    or (
+                        str(b.get("strategy_id", "")).lower() not in m_ids
+                        and str(b.get("strategy_name", "")).lower() not in m_names
+                        and str(b.get("strategy_id", "")).lower() not in cand_keys
+                        and str(b.get("strategy_name", "")).lower() not in cand_keys
+                    )
                 ]
                 self._save_shadow_benchmarks()
 
@@ -17791,11 +17958,12 @@ class StraddleManager:
         max_tradeable_lots = int(avail_margin // req_per_unit) if req_per_unit > 0 else 1
         max_tradeable_lots = max(0, max_tradeable_lots)
 
-        # Exact Exchange / Kotak Neo F&O Charges Breakdown:
+        # Exact Exchange / Kotak Neo F&O Charges Breakdown (including freeze-sliced order count):
         sell_turnover = 0.0
         buy_turnover = 0.0
         comm_sell_turnover = 0.0
         comm_tot_turnover = 0.0
+        total_sliced_orders = 0
         for o in orders:
             raw_u = str(o.get("underlying") or "NIFTY")
             if "NSE_COM" in str(o.get("token") or o.get("instrument_key") or "").upper():
@@ -17805,7 +17973,11 @@ class StraddleManager:
             o_pnl_mult = get_pnl_multiplier(u_name)
             r_lots = int(o.get("lots") or (int(o.get("quantity", l_sz)) // l_sz) or 1)
             r_lots = max(1, r_lots)
-            eff_qty = r_lots * mult * l_sz * o_pnl_mult
+            eff_lots = r_lots * mult
+            eff_qty = eff_lots * l_sz * o_pnl_mult
+            o_sym_str = str(o.get("symbol") or o.get("trading_symbol") or "")
+            o_tok_str = str(o.get("token") or o.get("instrument_key") or "")
+            total_sliced_orders += len(slice_lots_by_freeze(eff_lots, u_name, symbol=o_sym_str, instrument_key=o_tok_str))
             p = float(o.get("price", 0.0) or o.get("ltp", 0.0) or 0.0)
             if p <= 0:
                 sym_tok = str(o.get("token") or o.get("instrument_key") or o.get("symbol") or o.get("trading_symbol") or "")
@@ -17835,8 +18007,8 @@ class StraddleManager:
         eq_tot_turnover = max(0.0, tot_turnover - comm_tot_turnover)
         eq_sell_turnover = max(0.0, sell_turnover - comm_sell_turnover)
 
-        # 1. Brokerage (₹20 per executed order)
-        brokerage = round(len(orders) * 20.0, 2)
+        # 1. Brokerage (₹20 per freeze-sliced executed order)
+        brokerage = round(max(len(orders), total_sliced_orders) * 20.0, 2)
         # 2. Exchange Transaction Charges (NSE Options: 0.03553%, MCX Options: 0.0418%)
         exchange_txn = round((eq_tot_turnover * 0.0003553) + (comm_tot_turnover * 0.000418), 2)
         # 3. Stamp Duty (0.003% on buy turnover only)
@@ -20682,9 +20854,19 @@ class StraddleManager:
                 if matched_strat and matched_leg_pos:
                     if matched_leg_pos.get("_exit_in_progress") or matched_leg_pos.get("status") in ("COMPLETE", "EXIT_PENDING", "ERROR", "TERMINATED"):
                         continue
+                    # Count how many OPEN positions across all strategies share this exact instrument
+                    shared_open_count = sum(
+                        1
+                        for s_chk in self._strategies
+                        for p_chk in s_chk.get("positions", [])
+                        if p_chk.get("status") in ("OPEN", "LIVE OPEN", "EXIT_PENDING")
+                        and _is_same_instrument(p_chk.get("symbol"), p_chk.get("instrument_key"), bp_sym, bp_ikey)
+                    )
                     matched_leg_pos["status"] = "OPEN"
-                    matched_leg_pos["quantity"] = abs(net_qty)
-                    matched_leg_pos["entry_qty"] = abs(net_qty)
+                    if shared_open_count <= 1:
+                        matched_leg_pos["quantity"] = abs(net_qty)
+                        matched_leg_pos["entry_qty"] = abs(net_qty)
+                    eff_pos_qty = int(matched_leg_pos.get("quantity") or abs(net_qty))
 
                     # PRESERVE AND AUTO-HEAL EXACT TRADE ENTRY PRICE:
                     # Kotak Neo's positions API (bp) reports cumulative whole-day average cost (Avg.cost).
@@ -20712,7 +20894,7 @@ class StraddleManager:
                     # Compute MTM and pnl_pct strictly using THIS trade's authentic entry price
                     effective_ent = cur_ent if cur_ent > 0 else bp_day_avg
                     pos_pnl_mult = get_pnl_multiplier(matched_strat.get("underlying", ""), matched_leg_pos.get("instrument_key", ""))
-                    leg_mtm = round(((ltp - effective_ent) if side == "BUY" else (effective_ent - ltp)) * abs(net_qty) * pos_pnl_mult, 2)
+                    leg_mtm = round(((ltp - effective_ent) if side == "BUY" else (effective_ent - ltp)) * eff_pos_qty * pos_pnl_mult, 2)
                     matched_leg_pos["mtm"] = leg_mtm
                     pnl_pct = round(((ltp - effective_ent) / effective_ent) * 100.0, 2) if side == "BUY" else round(((effective_ent - ltp) / effective_ent) * 100.0, 2)
                     matched_leg_pos["pnl_pct"] = pnl_pct if effective_ent > 0 else 0.0
@@ -21269,9 +21451,12 @@ class StraddleManager:
                                 q_item = quotes[c]
                                 p = float(q_item.get("ltp", 0.0) if isinstance(q_item, dict) else q_item)
                                 if p > 0:
+                                    prev_c = float(q_item.get("prev_close") or q_item.get("close") or 0.0) if isinstance(q_item, dict) else 0.0
                                     with _SPOT_FETCH_LOCK:
                                         _SPOT_CACHE[und] = p
                                         _LAST_SPOT_FETCH_TS[und] = now_ts
+                                        if prev_c > 0:
+                                            _SPOT_PREV_CLOSE_CACHE[und] = prev_c
                                     self.record_live_spot_minute_tick(und, p)
                                     break
                 except Exception as ex_b:
@@ -21294,10 +21479,16 @@ class StraddleManager:
                 cur_und = active_und
                 with _SPOT_FETCH_LOCK:
                     cur_spot = _SPOT_CACHE.get(cur_und, 0.0)
+                    cur_prev_c = float(_SPOT_PREV_CLOSE_CACHE.get(cur_und, 0.0) or 0.0)
                 if cur_spot > 0:
+                    net_chg = round(cur_spot - cur_prev_c, 2) if cur_prev_c > 0 else 0.0
+                    net_chg_pct = round(((cur_spot - cur_prev_c) / cur_prev_c) * 100.0, 2) if cur_prev_c > 0 else 0.0
                     with _ENGINE_LOCK:
                         self._state["underlying_spot"] = cur_spot
                         self._state["underlying_symbol"] = cur_und
+                        self._state["underlying_prev_close"] = cur_prev_c
+                        self._state["underlying_net_change"] = net_chg
+                        self._state["underlying_net_change_pct"] = net_chg_pct
                         step = STRIKE_STEPS.get(cur_und.upper(), 50)
                         self._state["underlying_atm_strike"] = round(cur_spot / step) * step
                         self._state["last_tick_time"] = now_ist_str()
@@ -22272,54 +22463,52 @@ class StraddleManager:
                     orig_sl = float(pos.get("original_sl_price") or pos.get("sl_price") or 0.0)
 
                     if tsl_profit > 0 and tsl_trail > 0 and orig_sl > 0:
+                        tsl_triggered_new_sl = None
+                        tsl_profit_pts = 0.0
                         if side == "SELL":
-                            profit_pts = entry_price - ltp
-                            if profit_pts >= tsl_profit:
-                                steps = int((profit_pts - tsl_profit) / tsl_trail) + 1
-                                new_sl = round(orig_sl - (steps * tsl_trail), 2)
+                            tsl_profit_pts = entry_price - ltp
+                            if tsl_profit_pts >= tsl_profit:
+                                steps = int((tsl_profit_pts - tsl_profit) / tsl_trail) + 1
+                                cand_sl = round(orig_sl - (steps * tsl_trail), 2)
                                 cur_sl = float(pos.get("sl_price", orig_sl))
-                                if new_sl < cur_sl:
-                                    pos["sl_price"] = new_sl
-                                    self._log_event(f"Trailing SL adjusted for {pos['symbol']}: ₹{cur_sl:.2f} -> ₹{new_sl:.2f} (Profit: +{profit_pts:.2f} pts)")
-                                    adv_sl_oid = pos.get("sl_broker_order_id")
-                                    if adv_sl_oid and not str(adv_sl_oid).startswith("ORD_") and not str(adv_sl_oid).startswith("PAPER_"):
-                                        try:
-                                            tsl_sym = pos.get("symbol", "")
-                                            tsl_ikey = pos.get("instrument_key", "")
-                                            tsl_tick = get_tick_size_for_symbol(tsl_sym, tsl_ikey)
-                                            new_sl_rnd = round_to_tick(new_sl, tsl_tick, tsl_sym, tsl_ikey)
-                                            pos["sl_price"] = new_sl_rnd
-                                            limit_sl = round_to_tick(max(new_sl_rnd + tsl_tick, new_sl_rnd * 1.01), tsl_tick, tsl_sym, tsl_ikey)
-                                            m_tsl = broker.modify_order(order_id=str(adv_sl_oid), price=limit_sl, trigger_price=new_sl_rnd, order_type="SL", symbol=tsl_sym, instrument_key=tsl_ikey)
-                                            if isinstance(m_tsl, dict) and not m_tsl.get("all_success", m_tsl.get("success")):
-                                                logger.warning(f"TSL modify incomplete for {tsl_sym} ({m_tsl.get('error')}); cancel-replacing SL slices.")
-                                                threading.Thread(target=self._place_advance_sl_order, args=(broker, pos, 0, True), daemon=True).start()
-                                        except Exception as me:
-                                            logger.warning(f"Failed to modify advance SL on broker for {pos.get('symbol')}: {me}")
+                                if cand_sl < cur_sl:
+                                    tsl_triggered_new_sl = cand_sl
                         else:
-                            profit_pts = ltp - entry_price
-                            if profit_pts >= tsl_profit:
-                                steps = int((profit_pts - tsl_profit) / tsl_trail) + 1
-                                new_sl = round(orig_sl + (steps * tsl_trail), 2)
+                            tsl_profit_pts = ltp - entry_price
+                            if tsl_profit_pts >= tsl_profit:
+                                steps = int((tsl_profit_pts - tsl_profit) / tsl_trail) + 1
+                                cand_sl = round(orig_sl + (steps * tsl_trail), 2)
                                 cur_sl = float(pos.get("sl_price", orig_sl))
-                                if new_sl > cur_sl:
-                                    pos["sl_price"] = new_sl
-                                    self._log_event(f"Trailing SL adjusted for {pos['symbol']}: ₹{cur_sl:.2f} -> ₹{new_sl:.2f} (Profit: +{profit_pts:.2f} pts)")
-                                    adv_sl_oid = pos.get("sl_broker_order_id")
-                                    if adv_sl_oid and not str(adv_sl_oid).startswith("ORD_") and not str(adv_sl_oid).startswith("PAPER_"):
-                                        try:
-                                            tsl_sym = pos.get("symbol", "")
-                                            tsl_ikey = pos.get("instrument_key", "")
-                                            tsl_tick = get_tick_size_for_symbol(tsl_sym, tsl_ikey)
-                                            new_sl_rnd = round_to_tick(new_sl, tsl_tick, tsl_sym, tsl_ikey)
-                                            pos["sl_price"] = new_sl_rnd
-                                            limit_sl = round_to_tick(max(tsl_tick, min(new_sl_rnd - tsl_tick, new_sl_rnd * 0.99)), tsl_tick, tsl_sym, tsl_ikey)
-                                            m_tsl = broker.modify_order(order_id=str(adv_sl_oid), price=limit_sl, trigger_price=new_sl_rnd, order_type="SL", symbol=tsl_sym, instrument_key=tsl_ikey)
+                                if cand_sl > cur_sl:
+                                    tsl_triggered_new_sl = cand_sl
+
+                        if tsl_triggered_new_sl is not None:
+                            cur_sl = float(pos.get("sl_price", orig_sl))
+                            tsl_sym = pos.get("symbol", "")
+                            tsl_ikey = pos.get("instrument_key", "")
+                            tsl_tick = get_tick_size_for_symbol(tsl_sym, tsl_ikey)
+                            new_sl_rnd = round_to_tick(tsl_triggered_new_sl, tsl_tick, tsl_sym, tsl_ikey)
+                            pos["sl_price"] = new_sl_rnd
+                            self._log_event(f"Trailing SL adjusted for {tsl_sym}: ₹{cur_sl:.2f} -> ₹{new_sl_rnd:.2f} (Profit: +{tsl_profit_pts:.2f} pts)")
+                            adv_sl_oid = pos.get("sl_broker_order_id")
+                            if adv_sl_oid and not str(adv_sl_oid).startswith("ORD_") and not str(adv_sl_oid).startswith("PAPER_") and not pos.get("_tsl_modify_in_flight"):
+                                limit_sl = round_to_tick(
+                                    max(new_sl_rnd + tsl_tick, new_sl_rnd * 1.01) if side == "SELL" else max(tsl_tick, min(new_sl_rnd - tsl_tick, new_sl_rnd * 0.99)),
+                                    tsl_tick, tsl_sym, tsl_ikey,
+                                )
+                                pos["_tsl_modify_in_flight"] = True
+                                def _bg_tsl_modify(p_ref=pos, oid_s=str(adv_sl_oid), lim_p=limit_sl, trig_p=new_sl_rnd, sym_s=tsl_sym, ik_s=tsl_ikey):
+                                    try:
+                                        with _get_advance_order_lock(p_ref):
+                                            m_tsl = broker.modify_order(order_id=oid_s, price=lim_p, trigger_price=trig_p, order_type="SL", symbol=sym_s, instrument_key=ik_s)
                                             if isinstance(m_tsl, dict) and not m_tsl.get("all_success", m_tsl.get("success")):
-                                                logger.warning(f"TSL modify incomplete for {tsl_sym} ({m_tsl.get('error')}); cancel-replacing SL slices.")
-                                                threading.Thread(target=self._place_advance_sl_order, args=(broker, pos, 0, True), daemon=True).start()
-                                        except Exception as me:
-                                            logger.warning(f"Failed to modify advance SL on broker for {pos.get('symbol')}: {me}")
+                                                logger.warning(f"TSL modify incomplete for {sym_s} ({m_tsl.get('error')}); cancel-replacing SL slices.")
+                                                self._place_advance_sl_order(broker, p_ref, 0, True)
+                                    except Exception as me:
+                                        logger.warning(f"Failed to modify advance SL on broker for {sym_s}: {me}")
+                                    finally:
+                                        p_ref["_tsl_modify_in_flight"] = False
+                                threading.Thread(target=_bg_tsl_modify, daemon=True).start()
 
                     # Check if broker advance SL or Target order was filled on exchange (Broker OCO)
                     adv_tgt_oid = pos.get("target_broker_order_id")
@@ -22406,22 +22595,30 @@ class StraddleManager:
                                 if cur_tgt_oids and cur_tgt_oids.issubset(ignored_oids):
                                     pos["target_broker_order_id"] = None
                                     continue
-                                # Broker Target order was unexpectedly cancelled!
+                                # Broker Target order was rejected or unexpectedly cancelled!
+                                is_rej = "REJ" in t_st
+                                rej_msg = str(t_ord.get("status_message") or t_ord.get("rejRsn") or "").strip()
                                 pos["target_broker_order_id"] = None
                                 pos["target_cancelled_unexpectedly"] = True
                                 pos["target_order_placement"] = "Keep with self"
-                                pos["target_cancel_notice"] = "Target order cancelled on broker. Algo active protection: monitoring live price on platform."
+                                if is_rej:
+                                    pos["_adv_tgt_exhausted"] = True
+                                    pos["target_placement_error"] = rej_msg or "Rejected by broker/exchange"
+                                    pos["target_cancel_notice"] = f"Target rejected by broker ({rej_msg or 'DPR/Limit check'}). Platform monitoring active."
+                                else:
+                                    pos["target_cancel_notice"] = "Target order cancelled on broker. Algo active protection: monitoring live price on platform."
                                 if not pos.get("_tgt_cancel_notified"):
                                     pos["_tgt_cancel_notified"] = True
+                                    evt_reason = f"Target rejected on broker ({rej_msg})" if is_rej and rej_msg else ("Target rejected on broker" if is_rej else "Target cancelled on broker")
                                     self._log_event(
-                                        f"Target cancelled on broker for {pos.get('symbol')}. Monitoring live price (TGT: ₹{pos.get('target_price', 0):.2f}).",
+                                        f"{evt_reason} for {pos.get('symbol')}. Monitoring live price (TGT: ₹{pos.get('target_price', 0):.2f}).",
                                         level="WARNING"
                                     )
                                     self._send_telegram_alert(
-                                        f"⚠️ *[ALGO ALERT] Unexpected Target Order Cancellation!*\n"
+                                        f"⚠️ *[ALGO ALERT] Unexpected Target Order {'Rejection' if is_rej else 'Cancellation'}!*\n"
                                         f"• Strategy: `{strat.get('name')}`\n"
                                         f"• Leg: `{pos.get('symbol')}`\n"
-                                        f"• Status: Target order cancelled on broker.\n"
+                                        f"• Status: {evt_reason}.\n"
                                         f"• Auto-Handling: *ACTIVE*\n"
                                         f"• Protection: Algo transitioned to Platform monitoring (Target: ₹{pos.get('target_price', 0):.2f}) & will auto-exit on hit.",
                                         category="unexpected_cancellations"
@@ -22499,12 +22696,25 @@ class StraddleManager:
                                     pos["avg_exit_price"] = fill_prc or pos.get("sl_price") or ltp
                             elif s_st == "PARTIAL_FILL":
                                 part_q = int(s_ord.get("filled_quantity") or 0)
+                                if not pos.get("_oco_partial_sl_first_ts"):
+                                    pos["_oco_partial_sl_first_ts"] = time.time()
                                 if part_q > int(pos.get("_oco_partial_sl_qty") or 0):
                                     pos["_oco_partial_sl_qty"] = part_q
                                     self._log_event(
                                         f"⏳ [OCO Partial SL Fill] {pos.get('symbol')}: {part_q}/{qty} qty triggered on SL slice(s); remaining slices still active.",
                                         level="WARNING",
                                     )
+                                # If remaining SL slices stay hung past 2.0s while LTP is at/beyond SL, sweep remaining qty immediately
+                                sl_p_cur = float(pos.get("sl_price") or 0.0)
+                                sl_breached_now = (side == "SELL" and sl_p_cur > 0 and ltp >= sl_p_cur) or (side == "BUY" and sl_p_cur > 0 and ltp <= sl_p_cur)
+                                if sl_breached_now and (time.time() - float(pos.get("_oco_partial_sl_first_ts") or time.time())) >= 2.0 and not pos.get("_oco_partial_sl_sweeping"):
+                                    pos["_oco_partial_sl_sweeping"] = True
+                                    self._log_event(
+                                        f"🚨 [OCO Partial SL Recovery] Remaining SL slices hung >2.0s on {pos.get('symbol')} ({part_q}/{qty} filled, LTP ₹{ltp:.2f} >= SL ₹{sl_p_cur:.2f}); squaring off remaining open qty!",
+                                        level="ERROR",
+                                    )
+                                    sl_filled = True
+                                    pos["avg_exit_price"] = float(s_ord.get("average_price") or ltp)
                             elif s_st == "PARTIAL_CANCELLED":
                                 part_q = int(s_ord.get("filled_quantity") or 0)
                                 open_s_ids = s_ord.get("open_order_ids") or []
@@ -22551,25 +22761,33 @@ class StraddleManager:
                                 if cur_sl_oids and cur_sl_oids.issubset(ignored_oids):
                                     pos["sl_broker_order_id"] = None
                                     continue
-                                # Broker Stoploss order was unexpectedly cancelled!
+                                # Broker Stoploss order was rejected or unexpectedly cancelled!
+                                is_sl_rej = "REJ" in s_st
+                                sl_rej_msg = str(s_ord.get("status_message") or s_ord.get("rejRsn") or "").strip()
                                 adv_cfg = strat.get("advanced") or strat.get("advanced_settings") or {}
                                 auto_handle = adv_cfg.get("auto_handling_sl_cancellation") is not False
                                 if auto_handle:
                                     pos["sl_broker_order_id"] = None
                                     pos["sl_cancelled_unexpectedly"] = True
                                     pos["sl_order_placement"] = "Keep with self"
-                                    pos["sl_cancel_notice"] = "Stoploss order cancelled on broker. Algo active protection: monitoring live price on platform."
+                                    if is_sl_rej:
+                                        pos["_adv_sl_exhausted"] = True
+                                        pos["sl_placement_error"] = sl_rej_msg or "Rejected by broker/exchange"
+                                        pos["sl_cancel_notice"] = f"Stoploss rejected by broker ({sl_rej_msg or 'trigger/limit check'}). Platform monitoring active."
+                                    else:
+                                        pos["sl_cancel_notice"] = "Stoploss order cancelled on broker. Algo active protection: monitoring live price on platform."
                                     if not pos.get("_sl_cancel_notified"):
                                         pos["_sl_cancel_notified"] = True
+                                        sl_evt = f"Stoploss rejected on broker ({sl_rej_msg})" if is_sl_rej and sl_rej_msg else ("Stoploss rejected on broker" if is_sl_rej else "Stoploss cancelled on broker")
                                         self._log_event(
-                                            f"Stoploss cancelled on broker for {pos.get('symbol')}. Monitoring live price (SL: ₹{pos.get('sl_price', 0):.2f}).",
+                                            f"{sl_evt} for {pos.get('symbol')}. Monitoring live price (SL: ₹{pos.get('sl_price', 0):.2f}).",
                                             level="WARNING"
                                         )
                                         self._send_telegram_alert(
-                                            f"⚠️ *[ALGO ALERT] Unexpected Stoploss Order Cancellation!*\n"
+                                            f"⚠️ *[ALGO ALERT] Unexpected Stoploss Order {'Rejection' if is_sl_rej else 'Cancellation'}!*\n"
                                             f"• Strategy: `{strat.get('name')}`\n"
                                             f"• Leg: `{pos.get('symbol')}`\n"
-                                            f"• Status: Stoploss order cancelled by Client or Broker.\n"
+                                            f"• Status: {sl_evt}.\n"
                                             f"• Auto-Handling: *ACTIVE*\n"
                                             f"• Protection: Algo transitioned to Platform monitoring (SL: ₹{pos.get('sl_price', 0):.2f}) & will auto-exit on trigger breach.",
                                             category="unexpected_cancellations"
@@ -24284,7 +24502,7 @@ class StraddleManager:
 
                 # Instant effective multiplier calculation without synchronous broker funds roundtrips
                 m_type = str(s.get("multiplier_type") or "MANUAL").upper()
-                if m_type != "AUTO":
+                if m_type not in ("AUTO", "PER_LOT_CAPITAL", "CAPITAL_DIV"):
                     s["effective_multiplier"] = max(1, int(s.get("multiplier", 1) or 1))
                     s["effective_cushion_margin"] = float(s.get("cushion_margin") or 15000.0)
                     s["cushion_released_active"] = False
@@ -24295,6 +24513,8 @@ class StraddleManager:
                     except Exception:
                         s["effective_multiplier"] = s.get("multiplier", 1)
                         s["effective_cushion_margin"] = float(s.get("cushion_margin") or 15000.0)
+                if "per_lot_margin" not in s:
+                    s["per_lot_margin"] = 150000.0
                 try:
                     s["re_execution_counts"] = self.get_strategy_reexecution_counts(s)
                 except Exception:
@@ -24328,6 +24548,9 @@ class StraddleManager:
                 "min_mtm": self._state.get("min_mtm", 0.0),
                 "underlying_spot": self._state.get("underlying_spot", 22453.0),
                 "underlying_symbol": self._state.get("underlying_symbol", "NIFTY"),
+                "underlying_prev_close": self._state.get("underlying_prev_close", 0.0),
+                "underlying_net_change": self._state.get("underlying_net_change", 0.0),
+                "underlying_net_change_pct": self._state.get("underlying_net_change_pct", 0.0),
                 "underlying_atm_strike": self._state.get("underlying_atm_strike", 22450.0),
                 "last_tick_time": self._state.get("last_tick_time", now_ist_str()),
                 "logs": list(self._state.get("logs", []))[:50],

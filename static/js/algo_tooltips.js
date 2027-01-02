@@ -1,10 +1,25 @@
 /**
  * Comprehensive Hover Help Dot (?) System for Straddle Pro Algo Builder.
- * Attaches a uniform (?) badge to every single option, toggle, input, and table column,
- * displaying a detailed explanation and concrete trading example on hover/focus.
+ * Attaches a uniform (?) badge to every single option, toggle, dropdown, input, and table column,
+ * displaying a detailed explanation, every dropdown option explained individually, and concrete trading examples.
  */
 (function () {
     "use strict";
+
+    const UNDERLYING_DROPDOWN_OPTIONS = [
+        { name: "NIFTY 50 (NSE, Lot: 65, Freeze: 27 Lots / 1755 Qty)", desc: "India's benchmark equity index options on NSE with high weekly/monthly liquidity.", example: "200 lots NIFTY = automatically sliced into 8 orders per leg (27×7 + 11) in parallel." },
+        { name: "BANKNIFTY (NSE, Lot: 30, Freeze: 20 Lots / 600 Qty)", desc: "NSE banking sector index options.", example: "100 lots BANKNIFTY = 5 parallel freeze slices of 20 lots per leg." },
+        { name: "FINNIFTY (NSE, Lot: 60, Freeze: 30 Lots / 1800 Qty)", desc: "NSE financial services monthly options.", example: "60 lots FINNIFTY = 2 slices of 30 lots per leg." },
+        { name: "MIDCPNIFTY (NSE, Lot: 120, Freeze: 23 Lots / 2760 Qty)", desc: "NSE midcap select index options.", example: "46 lots MIDCPNIFTY = 2 slices of 23 lots per leg." },
+        { name: "SENSEX (BSE, Lot: 20, Freeze: 50 Lots / 1000 Qty)", desc: "BSE flagship 30-stock index options with weekly Thursday expiry.", example: "100 lots SENSEX = 2 slices of 50 lots per leg." },
+        { name: "BANKEX (BSE, Lot: 30, Freeze: 30 Lots / 900 Qty)", desc: "BSE banking index options.", example: "60 lots BANKEX = 2 slices of 30 lots per leg." },
+        { name: "GOLD / GOLD MINI (MCX, Freeze: 100 OPT / 10 FUT for GOLD)", desc: "MCX Gold & Gold Mini options and futures traded 09:00–23:30 IST.", example: "100 lots GOLDM = 1–2 slices on MCX Options with ₹1/10g multiplier properly scaled." },
+        { name: "SILVER / SILVER MINI (MCX, Freeze: 60 / 150 Lots)", desc: "MCX Silver (30 kg) & Silver Mini (5 kg) commodity options.", example: "150 lots SILVERM = cleanly executed within MCX freeze limits." },
+        { name: "CRUDE OIL / CRUDE OIL MINI (MCX, Freeze: 100 / 500 Lots)", desc: "MCX WTI Crude Oil (100 bbl) & Mini (10 bbl) options.", example: "500 lots CRUDEOILM = executed in ultra-low-latency MCX slices (tick ₹0.05)." },
+        { name: "NATURAL GAS / NATGAS MINI (MCX, Freeze: 48 / 240 Lots)", desc: "MCX Natural Gas & Mini commodity options.", example: "Select NATGAS MINI for smaller step (₹5) intraday straddles." },
+        { name: "COPPER (MCX, Freeze: 70 Lots, Tick: ₹0.05)", desc: "MCX Copper base metal options & futures.", example: "Trade 09:00–23:30 IST with full freeze & DPR protection." },
+        { name: "CRUDE OIL (NSE) / CRUDE OIL MINI (NSE)", desc: "NSE Commodity segment contracts (Note: Paper Trading only for CRUDEOILM_NSE when absent in live Kotak nse_com master).", example: "Select Paper Trading to benchmark NSE Crude Mini without Kotak nse_com rejections." }
+    ];
 
     const ALGO_TOOLTIPS = {
         // ==================== SECTION 0: STRATEGY HEADER BAR ====================
@@ -15,12 +30,17 @@
         },
         "cfgStrategyUnderlying": {
             title: "Strategy Underlying Index / Commodity",
-            desc: "Default underlying market (NSE/BSE Index or MCX Commodity) for this strategy's legs, spot feed, and margin calibration.",
-            example: "Choose 'NIFTY 50' for NSE weekly options or 'CRUDE OIL' for MCX evening sessions."
+            desc: "Default underlying market (NSE/BSE Index or MCX Commodity) for this strategy's legs, spot feed, freeze slicing, and margin calibration.",
+            options: UNDERLYING_DROPDOWN_OPTIONS,
+            example: "Choose 'NIFTY 50' for NSE weekly options or 'CRUDE OIL MINI' for MCX evening sessions."
         },
         "cfgStrategyExecutionMode": {
             title: "Execution Mode (Live Broker / Paper Trading)",
             desc: "Selects whether this strategy dispatches real orders to Kotak Neo Live or simulates fills internally using live market quotes.",
+            options: [
+                { name: "🟢 Kotak Neo Live", desc: "Places actual live orders through Kotak Neo NeoAPI across all freeze slices, Advance SL/Target, and real margin checks.", example: "Use for production capital deployment (NSE/BSE/MCX)." },
+                { name: "📄 Paper Trading", desc: "Simulates fills instantaneously against live feed quotes without sending orders to Kotak Neo.", example: "Test a new strategy tweak or NSE Crude Mini logic safely before going Live." }
+            ],
             example: "Test a new configuration in 'Paper Trading' for 1 day, then switch to 'Kotak Neo Live' with one click."
         },
         "cfgStrategyShadowPaper": {
@@ -28,113 +48,223 @@
             desc: "When enabled on a Live Broker strategy, runs a synchronized Shadow Paper leg in parallel to measure your exact broker execution latency and slippage.",
             example: "Shows whether your live fill at ₹150.40 had ₹0.40 slippage vs the theoretical ₹150.00 tick at trigger time."
         },
+        "straddleStrategySelect": {
+            title: "Strategy Switcher Dropdown",
+            desc: "Quickly switch between any configured algorithm directly inside the Live Terminal without going back to the Algos list.",
+            options: [
+                { name: "<Strategy Name>", desc: "Saves any pending form changes on the current algo (unless untouched) and immediately loads the chosen strategy's settings and live legs.", example: "Switch from 'NIFTY Straddle' to 'CRUDEOILM 10:15' in one click." }
+            ],
+            example: "Monitors two running strategies side-by-side in one browser tab."
+        },
+        "algoPositionsSortSelect": {
+            title: "Sort Open / Closed Positions Dropdown",
+            desc: "Controls the display order of legs inside the Positions / Legs table without affecting execution.",
+            options: [
+                { name: "↕️ Default (Execution Order)", desc: "Shows legs in chronological execution order.", example: "Initial CE/PE first, then later re-entries below." },
+                { name: "🟢 Open First, Closed Last", desc: "Pins currently active OPEN positions at the top and pushes exited trades to the bottom.", example: "Best when 10+ re-entries occurred today and you only want to watch live legs." },
+                { name: "⚪ Closed First, Open Last", desc: "Displays completed exits at the top for post-trade audit review.", example: "Review why earlier legs exited." },
+                { name: "⚡ Main Shorts First, Hedges Last", desc: "Groups all short main legs above protective OTM BUY hedges.", example: "Quickly scan SL/Target distances of main straddle legs." },
+                { name: "🛡️ Hedges First, Main Shorts Last", desc: "Groups associated OTM hedges at the top.", example: "Inspect hedge shift strikes at a glance." },
+                { name: "📈 Calls (CE) First / 📉 Puts (PE) First", desc: "Groups all CE legs together or all PE legs together.", example: "Compare net CE exposure vs PE exposure." },
+                { name: "💰 MTM: Highest Profit First / 🔻 Highest Loss First", desc: "Sorts legs by unrealized/realized rupee P&L descending or ascending.", example: "Spot the biggest losing leg immediately." }
+            ],
+            example: "Select 'Open First, Closed Last' during heavy re-entry sessions."
+        },
 
         // ==================== SECTION 1: POSITIONS / LEGS ====================
         "cfgSegment": {
             title: "Segment (Options / Futures)",
             desc: "Selects whether this strategy trades Option contracts (CE/PE) or Futures contracts for the chosen underlying.",
-            example: "Choose 'Options' for a NIFTY 9:20 Short Straddle, or 'Futures' for a directional NIFTY/CRUDEOIL futures breakout."
+            options: [
+                { name: "Options", desc: "Trades Call (CE) and Put (PE) option contracts with strike selection, premium matching, and optional OTM hedges.", example: "NIFTY Short Straddle or CRUDEOILM 25-delta Strangle." },
+                { name: "Futures", desc: "Trades underlying Futures contracts directly (uses Future freeze limits, e.g., 10 lots for GOLD Futures).", example: "Directional ORB breakout on NIFTY Futures or GOLD Futures." }
+            ],
+            example: "Choose 'Options' for a NIFTY 9:20 Short Straddle, or 'Futures' for a directional breakout."
         },
         "mult_mode": {
-            title: "Multiplier Mode (Manual / Auto)",
-            desc: "Manual multiplies each leg's lots by a fixed number. Auto dynamically calculates the maximum safe lots from your available broker margin and Cushion Margin/Lot.",
-            example: "If Available Margin is ₹3,00,000 and Margin+Cushion per lot is ₹60,000, Auto mode automatically deploys 5 Lots."
+            title: "Multiplier Mode (Unified Quantity Control)",
+            desc: "Controls how leg quantities scale from one central setting (also respects Day-Lock Symmetry when enabled).",
+            options: [
+                { name: "Manual", desc: "Multiplies every leg's Lots by the fixed Lots Multiplier number you enter.", example: "Leg Lots = 1, Lots Multiplier = 200 -> trades 200 lots (automatically freeze-sliced into 8 parallel orders on NIFTY)." },
+                { name: "Auto (Cushion)", desc: "Computes max lots = floor(Available Margin ÷ (Live Broker Margin/Lot + Cushion Margin/Lot)). Dynamically uses Profit-Released Cushion if enabled.", example: "Available Margin ₹2,15,00,000, Broker Margin ₹92,500 + Cushion ₹15,000 = ₹1,07,500/lot -> deploys 200 lots." },
+                { name: "Per-Lot Capital", desc: "Divides live Available Margin by the fixed rupee margin per 1 lot you allocate: floor(Available Margin ÷ Margin Allocated per 1 Lot).", example: "Enter ₹1,50,000 per lot with ₹15,00,000 Available Margin -> automatically trades 10 lots (₹15L ÷ ₹1.5L = 10)." }
+            ],
+            example: "Use 'Per-Lot Capital' for predictable fixed capital allocation per lot, or 'Auto (Cushion)' when hedging varies broker margin daily."
         },
         "cfgMultiplier": {
             title: "Lots Multiplier",
-            desc: "Global multiplier applied to the 'Lots' count of every leg in this strategy. Scales position size without editing individual rows.",
-            example: "If CE = 2 lots and PE = 2 lots, setting Multiplier = 3 executes 6 lots CE and 6 lots PE."
+            desc: "Global multiplier applied to the 'Lots' count of every leg in this strategy when Manual mode is active.",
+            example: "If CE = 2 lots and PE = 2 lots, setting Multiplier = 100 executes 200 lots CE and 200 lots PE."
         },
         "cfgCushionMargin": {
             title: "Cushion Margin / Lot (₹)",
-            desc: "Extra safety buffer per lot added on top of broker span+exposure margin when Auto Multiplier is active, protecting against intraday MTM/VIX margin spikes.",
-            example: "If broker margin is ₹45,000/lot and Cushion = ₹15,000, Auto mode reserves ₹60,000 per lot."
+            desc: "Extra safety buffer per lot added on top of broker SPAN+Exposure margin in Auto (Cushion) mode.",
+            example: "If broker margin is ₹90,000/lot and Cushion = ₹15,000, Auto mode reserves ₹1,05,000 per lot."
+        },
+        "cfgPerLotMargin": {
+            title: "Margin Allocated per 1 Lot (₹)",
+            desc: "Fixed rupee capital reserved per 1 lot when Multiplier Mode is set to 'Per-Lot Capital'. Platform calculates floor(Available Margin ÷ Margin Allocated per 1 Lot).",
+            example: "Set ₹1,50,000 per lot: with ₹15,00,000 Available Margin -> 10 Lots; with ₹2,15,00,000 -> 143 Lots."
         },
         "cfgBulkEdit": {
-            title: "Bulk Edit",
-            desc: "One-click batch action to update Target, Stoploss, Broker/Self placement, Lots, Expiry, Product, or Dynamic Hedge across all legs simultaneously.",
-            example: "Select 'Set Both Target & SL to With Broker' to switch all 4 legs to broker-side OCO orders at once."
+            title: "Bulk Edit Dropdown",
+            desc: "One-click batch action to update Target, Stoploss, Broker/Self placement, Lots, Expiry, Product, or Dynamic Hedge across all configured legs at once.",
+            options: [
+                { name: "⚡ Set Both Target & SL to With Broker 🏦", desc: "Switches every leg's Target AND SL placement to 'Place in advance' on Kotak Neo OMS.", example: "Best for ultra-low-latency exchange OCO protection on all legs." },
+                { name: "⚡ Set Both Target & SL to With Platform 💻", desc: "Switches every leg's Target AND SL placement to software monitoring ('Keep with self').", example: "Use when trading contracts where broker Limit/SL DPR bands are restrictive." },
+                { name: "Set All SL / All Targets (Broker vs Self)", desc: "Updates only SL or only Target placement across all legs.", example: "Keep SL with Broker (SL-L) and Target with Platform." },
+                { name: "🛡️ Turn ON / OFF Dynamic Hedge (All Sell Legs)", desc: "Enables or disables automatic OTM hedge buying for every SELL leg.", example: "Turn ON before high-lot deployment for ~65% margin reduction." },
+                { name: "Set All Legs to 1 / 2 / 5 Lots", desc: "Resets base leg lots uniformly (before Multiplier is applied).", example: "Set 1 Lot per leg and control total lots via Unified Sizing." },
+                { name: "Set All Actions to Square off leg / Square off all", desc: "Controls whether a leg SL/Target closes only itself or exits the whole strategy.", example: "Set 'Square off leg' for independent CE/PE re-entries." },
+                { name: "Set All Re-Execution to NONE / Default (TGT: 6, SL: 1)", desc: "Clears or restores default re-execution limits across all legs.", example: "Select NONE in the final hour to stop all re-entries." },
+                { name: "Set All Targets to 45% / Set All Stoploss to 66%", desc: "Quick preset percentages applied uniformly.", example: "Instant setup for classic CRUDEOILM/NIFTY ratio configs." },
+                { name: "Set All to Weekly / Next Weekly Expiry", desc: "Switches all non-commodity legs to current week or next week.", example: "Roll whole template to Next Weekly on expiry afternoon." },
+                { name: "Set All to NRML / MIS (Intraday)", desc: "Switches product code across all legs simultaneously.", example: "Switch all legs to NRML for positional margin compatibility." }
+            ],
+            example: "Select 'Set Both Target & SL to With Broker 🏦' to switch all legs to exchange-side OCO orders at once."
         },
         "th_side": {
             title: "Side (BUY / SELL)",
-            desc: "Direction of the leg. SELL collects option premium (benefits from theta decay/sideways market); BUY pays premium (used for directional trades or margin hedges).",
-            example: "Short Straddle uses SELL CE + SELL PE. Iron Condor adds OTM BUY CE + BUY PE."
+            desc: "Direction of the leg order.",
+            options: [
+                { name: "Sell", desc: "Writes (shorts) the option/future. Profits when premium decays or price moves opposite; attracts SPAN + Exposure margin (slashed ~65% if hedged).", example: "Short Straddle: SELL 25850 CE + SELL 25850 PE." },
+                { name: "Buy", desc: "Goes long the option/future. Fixed max risk equal to premium paid; reduces margin when paired as an OTM wing against a SELL leg.", example: "Iron Condor wings: BUY 26350 CE + BUY 25350 PE." }
+            ],
+            example: "Short Straddle uses SELL CE + SELL PE."
         },
         "th_prod": {
             title: "Product Type (NRML / MIS)",
-            desc: "NRML allows overnight positional carry-forward until expiry. MIS is Intraday-only and auto-squares off before market close.",
-            example: "Use MIS for 09:20–15:20 intraday straddles; use NRML for multi-day positional strangles."
+            desc: "Order margin product code sent to Kotak Neo.",
+            options: [
+                { name: "NRML", desc: "Normal Carry-Forward product allowing overnight retention until contract expiry; also required for MCX/BSE/F&O strategies that hold beyond MIS cutoffs.", example: "Recommended default for both Intraday and Positional F&O straddles." },
+                { name: "MIS", desc: "Margin Intraday Square-Off product auto-squared off by broker ~15:15–15:20 IST (subject to Kotak RMS intraday cutoffs).", example: "Use only for pure short-duration intraday strategies." }
+            ],
+            example: "Use NRML so broker RMS never prematurely force-squares off positions before your End Time."
         },
         "th_strike": {
             title: "Strike Selection",
-            desc: "Determines how the strike price is picked at entry: ATM, ITM/OTM offsets (e.g., OTM 200), Closest Premium (e.g., ~₹100), or Straddle Width.",
-            example: "With NIFTY Spot at 25,840, ATM selects 25850; OTM +200 selects 26050 CE / 25650 PE."
+            desc: "Determines which strike price is selected when this leg enters (and when RE-ENTRY picks a fresh strike).",
+            options: [
+                { name: "ATM STRIKE", desc: "Rounds live underlying price to the nearest exchange strike step.", example: "NIFTY Spot 25,840 -> picks 25850." },
+                { name: "OTM 1 .. OTM 40", desc: "Selects N strike steps Out-of-the-Money (CE: ATM + N×step; PE: ATM − N×step).", example: "OTM 4 on NIFTY (step 50) at 25,850 picks 26050 CE / 25650 PE." },
+                { name: "ITM 1 .. ITM 40", desc: "Selects N strike steps In-the-Money (CE: ATM − N×step; PE: ATM + N×step).", example: "ITM 2 on NIFTY picks 25750 CE / 25950 PE." },
+                { name: "Exact Numeric Strike (e.g., 25900)", desc: "Trades a fixed hard-coded strike price.", example: "Always enter 25900 CE regardless of spot level." }
+            ],
+            example: "OTM 4 on NIFTY strangle adds 200 pts wing safety on each side."
         },
         "th_type": {
             title: "Option Type (CE / PE)",
-            desc: "CE (Call Option) profits when underlying rises (for BUY) or stays below strike (for SELL). PE (Put Option) profits when underlying falls (for BUY) or stays above strike (for SELL).",
-            example: "Selling 25850 CE + 25850 PE creates a delta-neutral ATM Straddle."
+            desc: "Option contract right for this leg.",
+            options: [
+                { name: "CE (Call Option)", desc: "Gains value if underlying rises above strike. For SELL CE, profit is maximized if spot stays at/below strike.", example: "SELL 25850 CE @ ₹180 decays toward ₹0 if NIFTY finishes below 25850." },
+                { name: "PE (Put Option)", desc: "Gains value if underlying falls below strike. For SELL PE, profit is maximized if spot stays at/above strike.", example: "SELL 25850 PE @ ₹165 decays toward ₹0 if NIFTY finishes above 25850." }
+            ],
+            example: "Selling ATM CE + ATM PE creates a delta-neutral short straddle."
         },
         "th_lots": {
             title: "Lots (Per Leg)",
             desc: "Base number of lots for this specific leg before the global Lots Multiplier is applied.",
-            example: "For NIFTY (65 qty/lot), Lots = 2 with Multiplier = 1 trades 130 quantity."
+            example: "Lots = 1 with Multiplier = 200 trades 200 lots (sliced cleanly within exchange freeze limits)."
         },
         "th_hedge": {
             title: "Dynamic Associated Hedge",
             desc: "Automatically buys a deep OTM option before placing this SELL leg to slash exchange margin by ~60–70% and cap tail-risk.",
-            example: "Selling 25850 CE with a +500 OTM Hedge automatically buys 26350 CE first, reducing margin from ~₹1.4L to ~₹45K."
+            example: "Selling 200 lots NIFTY 25850 CE with OTM 20 Hedge buys 200 lots 26850 CE FIRST across 8 parallel slices before selling 25850 CE."
         },
         "th_target": {
-            title: "Leg Target",
-            desc: "Profit target for this individual leg, configurable in Percentage (%), Points (Pts), or None, and executed With Broker (Limit) or With Self.",
-            example: "SELL CE at ₹180 with Target 50% exits when CE drops to ₹90."
+            title: "Leg Target & Placement",
+            desc: "Profit target unit, value, and order routing for this leg.",
+            options: [
+                { name: "TGT: %", desc: "Target based on percentage gain from Reference Price (SELL: Ref × (1 − pct/100); BUY: Ref × (1 + pct/100)).", example: "SELL @ ₹100 with TGT: 50% -> exits when price hits ₹50." },
+                { name: "TGT: pts", desc: "Target in absolute option points from Reference Price.", example: "SELL @ ₹180 with TGT: 60 pts -> exits at ₹120." },
+                { name: "TGT: UL % / TGT: UL pts", desc: "Target triggered when Underlying Spot moves by X% or X points favorably.", example: "TGT: UL 100 pts on NIFTY." },
+                { name: "None", desc: "Disables individual leg Target (leg closes only on SL, MTM exit, or End Time).", example: "Hold winners until 15:25 close." },
+                { name: "💻 With Self vs 🏦 With Broker (Limit)", desc: "'With Self' monitors live LTP in engine; 'With Broker' rests an actual LIMIT order on Kotak Neo (with automatic DPR floor protection on MCX).", example: "Set 'With Broker' for instant exchange wick fills." }
+            ],
+            example: "SELL CE at ₹180 with Target 50% + 'With Broker' rests a BUY Limit at ₹90."
         },
         "th_tgt_reexec": {
             title: "Target Re-Execution (Re-Entry / Re-Cost)",
-            desc: "Controls how many times and how this leg re-enters after hitting its Target: RE-ENTRY (new ATM strike), RE-COST (same strike at original entry price), or RE-EXECUTE.",
-            example: "TGT Re-Exec = RE-ENTRY (6) re-enters a fresh ATM leg up to 6 times whenever Target is hit."
+            desc: "Controls if and how this leg re-enters after hitting its Target.",
+            options: [
+                { name: "NONE", desc: "Does NOT re-enter after Target is hit.", example: "Book target once and close leg for the day." },
+                { name: "RE ENTRY", desc: "Immediately evaluates and opens a NEW strike based on live spot (e.g., fresh ATM Strike at current spot).", example: "Sold 25850 CE @ ₹180 -> Target hit at 25600 spot -> RE ENTRY sells fresh 25600 CE." },
+                { name: "RE COST", desc: "Watches the SAME original strike; re-enters only when its premium returns to your original Entry Reference price.", example: "Sold 25850 CE @ ₹180 -> exited at ₹90 -> waits and re-sells 25850 CE if it rebounds to ₹180." },
+                { name: "RE EXECUTE", desc: "Immediately re-enters the leg up to Count times using live spot / configured strike rule.", example: "Active until count exhausted or No-ReEntry cutoff." },
+                { name: "RE ENTRY REVERSE / RE COST REVERSE / RE EXECUTE REVERSE", desc: "Same trigger conditions as RE ENTRY / RE COST / RE EXECUTE, but FLIPS order side (SELL ↔ BUY).", example: "If a BUY breakout leg hits target/SL, REVERSE flips direction cleanly." }
+            ],
+            example: "TGT Re-Exec = RE ENTRY (6) shifts profit-booked legs back to live ATM up to 6 times."
         },
         "th_sl": {
-            title: "Leg Stoploss (SL)",
-            desc: "Maximum loss threshold for this individual leg in Percentage (%), Points (Pts), or None, placed either With Broker (SL-L) or With Self.",
-            example: "SELL CE at ₹180 with SL 30% exits if CE rises to ₹234."
+            title: "Leg Stoploss (SL) & Placement",
+            desc: "Maximum loss threshold unit, value, and order routing for this leg.",
+            options: [
+                { name: "SL: %", desc: "Stoploss percentage move against Reference Price (SELL: Ref × (1 + pct/100); BUY: Ref × (1 − pct/100)).", example: "SELL @ ₹100 with SL: 30% -> exits at ₹130." },
+                { name: "SL: pts", desc: "Stoploss in absolute option points against Reference Price.", example: "SELL @ ₹100 with SL: 25 pts -> exits at ₹125." },
+                { name: "SL: UL % / SL: UL pts", desc: "Stoploss triggered when Underlying Spot moves adversely by X% or X points.", example: "Exit if underlying rallies 1.0%." },
+                { name: "None", desc: "Disables individual leg SL (rely on MTM SL / Hedge protection instead).", example: "Wide strangle using overall MTM SL only." },
+                { name: "💻 With Self vs 🏦 With Broker (SL-L)", desc: "'With Self' exits from software; 'With Broker' places resting SL-Limit across all freeze slices for 0ms exchange trigger.", example: "Use 'With Broker' for instant spike protection." }
+            ],
+            example: "SELL PE at ₹150 with SL 66% + 'With Broker' rests an SL-L order at trigger ₹249."
         },
         "th_tsl": {
             title: "Trailing Stoploss (TSL)",
-            desc: "Automatically ratchets the leg's Stoploss favorably as price moves in your direction by every X% or X pts.",
-            example: "SELL at ₹200 (SL ₹260) with TSL '10% / 10%': when price drops to ₹180, SL trails down from ₹260 to ₹240."
+            desc: "Automatically ratchets the leg's Stoploss favorably (and auto-modifies broker SL slices asynchronously) as price moves in profit.",
+            options: [
+                { name: "None", desc: "Stoploss stays fixed at its initial price (or Move-to-Cost price).", example: "SL stays at ₹130." },
+                { name: "TSL: %", desc: "Specifies Profit Step and Trail Step in Percentage (%) of entry price.", example: "SELL @ ₹200 (SL ₹260) with 10% / 10%: once profit hits +10% (LTP ₹180), SL trails down 10% (₹240)." },
+                { name: "TSL: pts", desc: "Specifies Profit Step and Trail Step in exact option points.", example: "SELL @ ₹100 (SL ₹140) with 20 / 10 pts: at ₹80, SL moves to ₹130; at ₹70, SL moves to ₹120." }
+            ],
+            example: "Ratchets SL asynchronously across all 200-lot slices without slowing the tick loop."
         },
         "th_sl_reexec": {
             title: "SL Re-Execution (Re-Entry / Re-Cost)",
-            desc: "Controls how many times and how this leg re-enters after hitting its Stoploss: RE-ENTRY (new ATM strike), RE-COST (re-enters same strike at entry price), or RE-EXECUTE.",
-            example: "SL Re-Exec = RE-COST (1) waits for the stopped-out strike to return to your original entry price and re-enters once."
+            desc: "Controls if and how this leg re-enters after hitting its Stoploss.",
+            options: [
+                { name: "NONE", desc: "Stays out once Stoploss is hit.", example: "Hard stop for that leg." },
+                { name: "RE ENTRY", desc: "Re-enters a fresh strike (e.g., new ATM) up to Count times after SL exit (respecting Re-Execute Method like Candle Close).", example: "Stopped at 25850 PE -> re-enters at 25750 PE on next candle close." },
+                { name: "RE COST", desc: "Waits for the exact stopped-out strike to come back to its original entry price, then re-enters.", example: "Sold 25850 PE @ ₹100 -> SL hit @ ₹130 -> if it drops back to ₹100, re-sells 25850 PE." },
+                { name: "RE EXECUTE", desc: "Re-executes the leg rule up to Count times after SL hit.", example: "Classic continuous straddle defense." },
+                { name: "RE ENTRY REVERSE / RE COST REVERSE / RE EXECUTE REVERSE", desc: "Same re-entry trigger but reverses BUY ↔ SELL side.", example: "Flip from short to long on momentum breakout." }
+            ],
+            example: "SL Re-Exec = RE COST (1) catches whipsaws when the market reverses back to entry cost."
         },
         "th_action": {
             title: "Leg Exit Action",
-            desc: "Defines what happens to the rest of the strategy when this leg hits its SL/Target: 'Square off leg' (only this leg exits) or 'Square off all' (exits entire strategy).",
-            example: "Set 'Square off all' on a protective leg if you want the whole straddle to close when one side breaches."
+            desc: "Defines the blast radius when this leg hits SL or Target.",
+            options: [
+                { name: "Square off leg", desc: "Closes ONLY this leg (and its associated hedge if no longer needed), leaving the opposing leg open.", example: "If CE hits SL, CE closes & may re-enter while PE keeps decaying." },
+                { name: "Square off all", desc: "Immediately closes ALL open legs (both CE & PE + hedges) in the entire strategy when this leg exits.", example: "Use if you want complete flat exit whenever either side stops out." }
+            ],
+            example: "Use 'Square off leg' for classic re-entry straddles."
         },
         "th_underlying": {
-            title: "Underlying Index / Commodity",
-            desc: "The market instrument for this leg (NIFTY, BANKNIFTY, FINNIFTY, MIDCPNIFTY, SENSEX, BANKEX, or MCX commodities).",
-            example: "Select NIFTY for NSE weekly index options or SENSEX for BSE Friday/Tuesday options."
+            title: "Leg Underlying Instrument",
+            desc: "Market asset traded by this specific leg row (defaults to Strategy Underlying, or supports multi-asset custom baskets).",
+            options: UNDERLYING_DROPDOWN_OPTIONS,
+            example: "Match NIFTY CE & PE or set per-leg underlying."
         },
         "th_expiry": {
-            title: "Contract Expiry",
-            desc: "Selects which expiry series to trade: Weekly (current week), Next Weekly (upcoming week), or Monthly.",
-            example: "On expiry day afternoon, switch to 'Next Weekly' to avoid high gamma spikes."
+            title: "Contract Expiry Selector",
+            desc: "Selects which expiry series the resolver picks from Kotak Neo's instrument master.",
+            options: [
+                { name: "Weekly (Indices)", desc: "Nearest upcoming weekly expiry (e.g. current Tuesday NIFTY / Thursday SENSEX).", example: "0DTE / current-week highest theta decay." },
+                { name: "Next Weekly (Indices)", desc: "The following week's expiry series (+7 days).", example: "Switch here on expiry afternoon to avoid extreme gamma swings." },
+                { name: "Monthly (Indices)", desc: "Current month's final monthly expiry contract.", example: "Lower gamma, slower time decay for positional spreads." },
+                { name: "Current Month / Next Month / Far Month (MCX Commodities)", desc: "Selects front-month, next-month, or far-month MCX option/future series (with automatic DTE rollover buffer near expiry).", example: "MCX CRUDEOILM & GOLDM use 'Current Month' during active liquid weeks." }
+            ],
+            example: "Use 'Weekly' for NIFTY and 'Current Month' for MCX CRUDEOILM / GOLDM / SILVERM."
         },
 
         // ==================== SECTION 2: TIMINGS, UNDERLYING & TOGGLES ====================
         "cfgToggleMoveSlToCost": {
             title: "Move SL to Cost (Pair SL)",
-            desc: "When one leg hits Stoploss or Target and finishes, the opposing open leg's Stoploss is automatically moved to its entry cost price for risk-free riding.",
-            example: "CE & PE sold at ₹150 each. If CE hits SL, PE's SL automatically shifts from ₹200 to ₹150 (breakeven)."
+            desc: "When one leg hits Stoploss or Target and finishes, the opposing open leg's Stoploss automatically moves to its Reference/Entry cost price (and modifies resting broker SL slices).",
+            example: "CE & PE sold at ₹150 each. If CE hits SL, PE's SL shifts from ₹200 to ₹150 (breakeven)."
         },
         "cfgToggleWaitAndTrade": {
             title: "Wait & Trade (Momentum Entry)",
-            desc: "Delays initial entry until option premium or underlying moves by a configured percentage/points from the start-time reference, avoiding premature entries.",
+            desc: "Delays initial entry until option premium or underlying moves by a configured percentage/points from the start-time reference.",
             example: "Wait for CE premium at 09:20 (₹180) to drop 5% (to ₹171) before selling."
         },
         "cfgToggleReEntry": {
@@ -145,270 +275,376 @@
         "cfgToggleRangeBreakout": {
             title: "Range Breakout (ORB)",
             desc: "Opening Range Breakout: monitors the high/low range of the opening window before triggering entries only when price breaks out of that range.",
-            example: "Tracks 09:15–09:30 high/low and enters only when NIFTY breaks above the 15-min high or below the 15-min low."
+            example: "Tracks 09:15–09:30 high/low and enters only when NIFTY breaks above high or below low."
         },
         "cfgToggleDynamicHedges": {
             title: "Dynamic Associated Hedges (Margin Saver)",
-            desc: "Automatically buys deep OTM protective options before SELL legs and dynamically rolls/exits them with parent legs to save ~60–70% margin.",
-            example: "On a 10-lot NIFTY straddle, margin drops from ~₹14L to ~₹4.5L while protecting against gap/spike risk."
+            desc: "Automatically buys deep OTM protective options before SELL legs and dynamically rolls/exits them with parent legs across all freeze slices.",
+            example: "On 200 lots NIFTY, hedges buy first in 8 parallel slices, dropping margin from ~₹3 Cr to ~₹95L."
         },
         "grp_underlying_src": {
             title: "Underlying Price Source (Spot / Futures / Synthetic)",
-            desc: "Chooses the reference price used to determine ATM strike: Spot (Cash Index), Futures (Near-Month Future), or Synthetic Futures (Strike + CE - PE).",
-            example: "If NIFTY Spot is 25,820 and Futures is 25,880, 'Spot' picks 25800 ATM while 'Futures' picks 25900 ATM."
+            desc: "Chooses the reference price used to determine ATM strike.",
+            options: [
+                { name: "Spot", desc: "Cash Index spot price (NSE/BSE Index feed).", example: "NIFTY Spot 25,840 -> 25850 ATM." },
+                { name: "Futures", desc: "Near-month Futures contract price (includes cost-of-carry premium, also default for MCX commodities).", example: "If NIFTY Futures = 25,910 while Spot = 25,840, selects 25900 ATM." },
+                { name: "Synthetic Futures", desc: "Calculated from Strike + CE LTP − PE LTP (most accurate reflection of options implied forward).", example: "Useful when Futures premium diverges on dividend/expiry days." }
+            ],
+            example: "Use Spot for NSE Index straddles; Futures is auto-used for MCX commodities."
         },
         "grp_trade_type": {
             title: "Trade Type (Intraday / Positional)",
-            desc: "Intraday auto-squares off all positions at End Time with zero overnight risk. Positional keeps positions open across days until SL, Target, or Expiry.",
-            example: "Use Intraday for 09:20–15:25 daily straddles; use Positional for multi-day Iron Condors."
+            desc: "Selects whether the algo auto-closes all positions at End Time or carries overnight.",
+            options: [
+                { name: "Intraday", desc: "Squares off all open main legs and hedges automatically at End Time.", example: "Enter 09:15, auto-exit 15:25 IST." },
+                { name: "Positional", desc: "Skips End Time auto-square-off and holds NRML legs overnight until Target/SL/manual exit.", example: "Hold MCX/NSE NRML iron condor across multiple days." }
+            ],
+            example: "Use Intraday for daily straddles; Positional for multi-day Iron Flies."
         },
         "grp_active_days": {
             title: "Active Schedule Days",
-            desc: "Selects which weekdays (Mon–Fri) the algo is permitted to automatically start and execute.",
-            example: "Enable only Tuesday & Thursday if you want this strategy to run exclusively on NIFTY/SENSEX expiry days."
+            desc: "Selects which weekdays (Mon–Sun) the algo is permitted to automatically start and execute.",
+            example: "Enable Mon–Fri for regular sessions, or only Tue/Thu for expiry-only deployment."
         },
         "cfgStartTime": {
             title: "Start Time (HH:MM:SS)",
-            desc: "Exact IST time when the strategy wakes up and evaluates entry conditions (or punches orders immediately).",
-            example: "Set 09:20:00 to avoid opening 5-minute volatility and enter right at 9:20 AM."
+            desc: "Exact IST time when the strategy wakes up and evaluates entry conditions (with sub-second precision trigger).",
+            example: "Set 09:15:00 for open execution or 10:15:00 for MCX morning entries."
         },
         "cfgEndTime": {
             title: "End Time (HH:MM:SS)",
-            desc: "Exact IST auto square-off time for Intraday strategies. All open main legs and hedges are squared off cleanly.",
-            example: "Set 15:25:00 (or 15:29:50) to exit before broker RMS auto-square-off penalties."
+            desc: "Exact IST auto square-off time for Intraday strategies. Squares off SELL legs first across all slices, then BUY hedges.",
+            example: "15:25:00 for NSE or 23:25:00 for MCX."
         },
         "cfgNoReEntryAfterTime": {
             title: "No Re-Entry After Cutoff",
-            desc: "Optional cutoff time after which no new re-entries or re-executions are triggered, while existing open positions continue to be managed until End Time.",
-            example: "Set 14:45:00 so a leg stopped out at 14:50 does not open a fresh trade in the final 35 minutes."
+            desc: "Optional cutoff time after which no new re-entries or re-executions are triggered, while existing open positions remain protected until End Time.",
+            example: "Set 14:45:00 on NSE or 22:45:00 on MCX."
         },
 
         // ==================== SECTION 3: MTM TARGET & STOPLOSS ====================
         "grp_mtm_calc_mode": {
             title: "MTM Calculation Mode (Overall / Per Lot)",
-            desc: "Overall applies your MTM Target & SL ₹ values to the entire strategy basket. Per Lot multiplies your ₹ values by total active lots.",
-            example: "With Per Lot = ₹1,500 SL and 4 lots traded, total strategy MTM SL automatically scales to -₹6,000."
+            desc: "Determines whether MTM Target & SL ₹ thresholds are absolute portfolio amounts or scaled per lot.",
+            options: [
+                { name: "Overall", desc: "Compares total combined ₹ P&L directly against your entered MTM Target/SL.", example: "MTM SL = -₹50,000 exits when total strategy P&L reaches -₹50,000 regardless of lot count." },
+                { name: "Per Lot", desc: "Multiplies entered ₹ Target/SL by total active multiplier lots.", example: "MTM SL ₹1,000/lot × 100 lots = -₹1,00,000 strategy MTM SL automatically." }
+            ],
+            example: "Use 'Per Lot' when Auto Sizing or Per-Lot Capital varies your lot count daily."
         },
         "cfgMtmTargetType": {
             title: "MTM Trailing / Target Type",
-            desc: "Selects how overall strategy profit is booked or trailed: Lock & Trail (locks profit at threshold then trails), Lock Profit, Trail Profit, Fixed Target (₹ or %), or None.",
-            example: "Choose 'Lock and Trail' to secure ₹8,000 once profit hits ₹10,000, and trail higher as profit grows."
+            desc: "Selects how overall strategy profit is booked or trailed across all options/options.",
+            options: [
+                { name: "Lock and Trail", desc: "Once profit reaches Threshold X, locks guaranteed floor Y; then for every Step S profit climbs higher, raises locked floor by Trail T.", example: "Reach ₹1,00,000 -> Lock ₹70,000 -> every +₹20,000 step lifts lock by +₹15,000." },
+                { name: "Lock Profit", desc: "Static floor once activation threshold is reached: exits all legs if profit falls back to Locked Profit.", example: "Reach ₹50,000 -> Lock ₹30,000 (no further step-up)." },
+                { name: "Trail Profit", desc: "Continuously trails peak MTM by a fixed drawdown distance from the high-water mark.", example: "Peak ₹80,000 with Trail ₹20,000 -> exits if MTM drops back to ₹60,000." },
+                { name: "Fixed Target (Amount)", desc: "Hard rupee profit exit target across all open + closed strategy legs.", example: "Set ₹1,50,000 -> squares off everything immediately at +₹1,50,000 MTM." },
+                { name: "Fixed Target (%)", desc: "Hard percentage profit target relative to total short entry premium value.", example: "Short credit ₹4,00,000 with Target 40% -> exits at +₹1,60,000." },
+                { name: "None", desc: "No overall MTM Target (rely on individual leg targets or End Time).", example: "Let winning legs decay fully to 15:25 close." }
+            ],
+            example: "Choose 'Lock and Trail' on high-lot deployments to protect large intraday gains while allowing upside capture."
         },
         "cfgMtmTargetReach": {
             title: "If Profit Reaches (Activation Threshold)",
             desc: "The MTM profit level (in ₹) that must be reached before Lock Profit or Lock & Trail activates.",
-            example: "If set to ₹10,000, profit locking activates only after strategy MTM touches +₹10,000."
+            example: "If set to ₹1,00,000, profit locking activates only after strategy MTM touches +₹1,00,000."
         },
         "cfgMtmTargetLock": {
             title: "Lock Profit (Minimum Guaranteed Floor)",
             desc: "Once 'If profit reaches' is hit, this becomes your minimum locked profit floor. If MTM falls back to this level, all positions square off.",
-            example: "If profit reaches ₹10,000 and Lock Profit = ₹7,000, a pullback to ₹7,000 exits all legs with +₹7,000 locked."
+            example: "Reach ₹1,00,000 and Lock ₹70,000 -> pullback to ₹70,000 exits all legs."
         },
         "cfgMtmTargetTrailStep": {
             title: "For Every Increase in Profit By (Trail Step)",
             desc: "Each time MTM rises by this increment above the activation threshold, the locked profit floor steps up.",
-            example: "Step = ₹2,000, Trail = ₹1,500: when profit rises from ₹10,000 to ₹12,000, locked profit rises from ₹7,000 to ₹8,500."
+            example: "Step ₹20,000, Trail ₹15,000 -> at ₹1,20,000 MTM, lock steps from ₹70,000 to ₹85,000."
         },
         "cfgMtmTargetTrailVal": {
             title: "Trail Profit By (Step-Up Amount)",
             desc: "The amount (in ₹) added to your locked profit floor each time MTM advances by one Trail Step.",
-            example: "With Step = ₹2,000 and Trail = ₹1,500, you retain 75% of every new profit surge."
+            example: "Step = ₹20,000, Trail = ₹15,000 keeps 75% of every profit surge."
         },
         "cfgMtmTargetValue": {
             title: "Fixed Target Value (₹ / %)",
             desc: "Exact MTM profit amount (₹) or percentage (%) at which all open positions immediately square off.",
-            example: "Fixed Target = ₹15,000 exits the entire strategy the instant combined MTM reaches +₹15,000."
+            example: "Fixed Target = ₹1,50,000 exits the entire strategy once combined MTM reaches +₹1,50,000."
         },
         "cfgMtmTargetReEntry": {
             title: "MTM Target Re-Entry",
-            desc: "Determines whether the whole strategy restarts (RE-ENTRY / RE-EXECUTE) after booking an MTM Target, or stops for the day (None).",
-            example: "Set 'None' to bank the day's profit and stop; set 'RE ENTRY' to start a fresh cycle."
+            desc: "Determines what happens after overall MTM Target is hit.",
+            options: [
+                { name: "None", desc: "Exits and stays flat for the rest of the day.", example: "Recommended after booking full daily MTM target." },
+                { name: "RE EXECUTE", desc: "Re-runs the strategy entry cycle using the configured leg settings.", example: "Take multiple portfolio profit cycles in one day." },
+                { name: "RE ENTRY", desc: "Re-enters a fresh cycle at current live spot/ATM strikes.", example: "Fresh straddle at new spot after MTM target." }
+            ],
+            example: "Set 'None' to bank full portfolio profit without giving it back."
         },
         "cfgMtmTargetAction": {
             title: "MTM Target Action",
-            desc: "Action taken when MTM Target or Trailing floor is hit: square off all open positions, or square off and permanently terminate the algo.",
-            example: "Use 'Square off all positions & terminate algo' if you want no further activity after target is booked."
+            desc: "Final state action when MTM Target or Trail floor hits.",
+            options: [
+                { name: "Square off all positions", desc: "Closes all open legs and hedges (leaves strategy enabled if MTM Target Re-Entry is configured).", example: "Closes all open trades cleanly." },
+                { name: "Square off all positions & terminate algo", desc: "Closes all open legs/hedges AND marks the strategy TERMINATED for today so nothing else fires.", example: "Recommended when you want hard lock-out after target." }
+            ],
+            example: "Use 'Square off all positions & terminate algo' after target is booked."
         },
         "cfgMtmSlType": {
             title: "MTM Fixed Stoploss Type",
-            desc: "Sets a hard strategy-wide maximum loss limit in Fixed Amount (₹), Fixed Percentage (%), or None.",
-            example: "Fixed Amount = -₹5,000 caps your worst-case daily loss across all legs combined."
+            desc: "Sets a hard strategy-wide maximum loss limit.",
+            options: [
+                { name: "None", desc: "Disables portfolio-level MTM SL (individual leg SLs still active).", example: "Use only leg-by-leg SLs." },
+                { name: "Fixed Amount (₹)", desc: "Portfolio exits immediately if combined strategy MTM drops to or below -₹Value.", example: "Value = 100000 exits if net MTM touches -₹1,00,000." },
+                { name: "Fixed %", desc: "Exits when MTM loss equals X% of initial total credit/debit value.", example: "50% MTM SL on ₹4,00,000 short premium = -₹2,00,000 max loss." }
+            ],
+            example: "Fixed Amount caps your worst-case daily rupee drawdown across all legs & slices."
         },
         "cfgMtmSlValue": {
             title: "MTM Stoploss Value (₹ / %)",
-            desc: "The maximum loss threshold (e.g., -5000 for ₹5,000 loss). When combined MTM drops to or below this value, all positions exit.",
-            example: "If CE + PE combined MTM hits -₹5,000, the engine immediately squares off all legs."
+            desc: "The maximum loss magnitude. When combined MTM drops to or below -Value, all positions exit across all slices.",
+            example: "Value 50000 -> squares off everything at -₹50,000 MTM."
         },
         "cfgMtmSlAction": {
             title: "MTM Stoploss Action",
-            desc: "Action triggered when MTM Stoploss is breached: square off all positions, or square off and terminate the strategy.",
-            example: "Select 'Square off all positions & terminate algo' to prevent any re-entries after a max-loss day."
+            desc: "Final state action when overall MTM Stoploss is breached.",
+            options: [
+                { name: "Square off all positions", desc: "Squares off all open legs/hedges cleanly.", example: "Exits all legs while keeping strategy log visible." },
+                { name: "Square off all positions & terminate algo", desc: "Squares off everything AND hard-terminates the strategy for the day to block any accidental re-entries.", example: "Recommended safety lock on max-loss days." }
+            ],
+            example: "Always terminate algo on max portfolio loss."
         },
 
         // ==================== SECTION 4: PREMIUM MATCHING & RANGE ====================
         "radPremNone": {
             title: "No Premium Matching (Immediate Entry)",
-            desc: "Standard strike selection. Executes immediately at Start Time without waiting for CE/PE premiums to match any difference or range.",
-            example: "At 09:20:00, immediately sells ATM CE (₹180) and ATM PE (₹165) regardless of the ₹15 difference."
+            desc: "Standard strike selection. Executes immediately at Start Time using your ATM/OTM/ITM strike rule.",
+            example: "At 09:15:00, immediately sells ATM CE and ATM PE."
         },
         "radPremMaxDiff": {
             title: "Match Premiums with Maximum Difference",
-            desc: "Waits or selects strikes such that |CE LTP - PE LTP| is less than or equal to your threshold (in Points or %).",
-            example: "With Max Diff = ₹10, if 25850 CE = ₹185 and 25850 PE = ₹168 (diff ₹17), entry waits until |CE - PE| ≤ ₹10."
+            desc: "Waits or selects strikes such that |CE LTP − PE LTP| ≤ threshold (in Points or %).",
+            example: "Max Diff ₹10 waits until CE & PE premiums differ by at most ₹10."
         },
         "radPremCloseTo": {
             title: "Premium Close To Target",
-            desc: "Selects or waits for CE & PE strikes whose premiums are closest to your target rupee value (±10%).",
-            example: "Target = ₹100 automatically picks the OTM CE and PE strikes trading nearest to ₹100."
+            desc: "Scans option chain and picks CE & PE strikes whose LTPs are closest to your target rupee premium.",
+            example: "Target = ₹100 automatically finds nearest ~₹100 OTM strangle strikes."
         },
         "radPremRange": {
             title: "Premium Range (Min to Max)",
-            desc: "Ensures both CE and PE leg premiums lie strictly within [Min ₹, Max ₹] before entry is allowed.",
-            example: "Range 80 TO 150 enters only when both CE and PE premiums are between ₹80 and ₹150."
+            desc: "Ensures both CE and PE leg premiums lie strictly within [Min ₹, Max ₹] before entry.",
+            example: "Range 80 to 150 enters only when both premiums fall inside ₹80–₹150."
+        },
+        "cfgPremMaxDiffType": {
+            title: "Max Difference Unit (Points vs Percent)",
+            desc: "Selects whether the Maximum Difference threshold is measured in Rupees or Percentage.",
+            options: [
+                { name: "Points (₹)", desc: "Compares absolute rupee difference |CE LTP − PE LTP| ≤ Value.", example: "CE ₹180, PE ₹172 -> diff ₹8 ≤ ₹10 (matches)." },
+                { name: "Percent (%)", desc: "Compares relative spread |CE − PE| / max(CE, PE) × 100 ≤ Value%.", example: "Max 10% allows ₹200 & ₹182, rejects ₹50 & ₹35 (30% diff)." }
+            ],
+            example: "Use Points (₹) for stable spreads or Percent (%) across varying expiries."
         },
         "cfgToggleCombinedPrem": {
             title: "Combined Premium Filter (Sum of Legs)",
             desc: "Adds a condition on (CE LTP + PE LTP) being Lower than (≤) or Higher than (≥) your ₹ threshold before entry.",
-            example: "Lower than ₹250 ensures you only enter the straddle when combined CE+PE premium is ≤ ₹250."
+            example: "Higher than ₹200 avoids selling cheap dead-premium straddles on low-IV afternoons."
+        },
+        "cfgCombinedPremType": {
+            title: "Combined Premium Comparator",
+            desc: "Condition operator for combined CE + PE premium check.",
+            options: [
+                { name: "Lower than (≤)", desc: "Enters ONLY when (CE LTP + PE LTP) ≤ Threshold ₹.", example: "Lower than ₹250 avoids entering during extreme IV spikes." },
+                { name: "Higher than (≥)", desc: "Enters ONLY when (CE LTP + PE LTP) ≥ Threshold ₹.", example: "Higher than ₹300 ensures sufficient premium cushion before selling." }
+            ],
+            example: "Use 'Higher than ≥ ₹220' to avoid low-VIX days."
         },
         "cfgPremFrequency": {
             title: "Condition Matching Frequency",
-            desc: "How frequently live quotes are evaluated against your premium matching rules: Continuous (<10ms LTP), 1 sec, or 5 sec (filters wicks).",
-            example: "Use '1 sec' or '5 sec' to avoid triggering on a 50ms illiquid tick spike."
+            desc: "How often live quotes are evaluated against your Premium Matching rules.",
+            options: [
+                { name: "LTP (Continuous Monitoring - <10ms)", desc: "Evaluates on every 25ms engine tick immediately.", example: "Fastest possible trigger once spread narrows." },
+                { name: "1 sec (Quantiply Standard Cadence)", desc: "Evaluates once per second (1s snapshot).", example: "Matches standard Quantiply cadence." },
+                { name: "5 sec (Wick & Noise Filter Cadence)", desc: "Evaluates every 5 seconds to ignore brief single-tick illiquid wicks.", example: "Good for thinly traded MCX contracts." }
+            ],
+            example: "Use 1 sec or Continuous for NIFTY, 5 sec for noisy far-month MCX options."
         },
 
         // ==================== SECTION 5: EXECUTION ORDER PARAMETERS ====================
         "cfgEntryOrderType": {
             title: "Entry Order Type",
-            desc: "Limit (L) / SL-L sends limit orders with your configured buffer for slippage control. Market (MKT) converts to ultra-tight Marketable Limit for instant fills on Kotak Neo.",
-            example: "LTP = ₹100 with 5% buffer places a SELL Limit at ₹95.00 so it fills immediately up to ₹95."
+            desc: "Determines how main leg entry orders are punched into Kotak Neo.",
+            options: [
+                { name: "Limit (L) / Stoploss Limit (SL-L)", desc: "Places a Limit order priced at Live Anchor ± Entry Buffer (safely inside exchange LPP/DPR bands) with Bid/Ask anchoring & optional Auto-Chase.", example: "Bid ₹140 with 3% buffer places SELL Limit @ ₹135.80 so it sweeps the book immediately without rogue spike fills." },
+                { name: "Market (MKT)", desc: "Places a Market order (or ultra-tight Marketable Limit on NSE/MCX options where exchange disallows pure MKT).", example: "Fastest unconditional sweep when liquidity is deep." }
+            ],
+            example: "Use 'Limit (L) / SL-L' with Bid/Ask Anchoring + Auto-Chase for ultra-fast, slippage-protected fills on 200 lots."
         },
         "cfgHedgeOrderType": {
             title: "Hedge Order Type (Margin Saver)",
-            desc: "Marketable Limit uses a smart ask-crossing buffer so buy hedges fill instantaneously (<25ms) before SELL legs fire, avoiding naked margin rejection.",
-            example: "Buy hedge LTP ₹5.50 places Limit @ ₹6.00 to guarantee immediate fill before selling the main leg."
+            desc: "Order pricing used specifically for Phase 1 BUY OTM Hedges so hedge margin activates instantaneously before Phase 2 SELL legs fire.",
+            options: [
+                { name: "Marketable Limit (Aggressive Buffer) [Quantiply Parity - Instant 0ms Fill]", desc: "Punches Limit BUY above Ask/LTP (up to Exchange Upper/LPP ceiling) across all parallel freeze slices simultaneously for zero-wait fill.", example: "8 slices of 25-27 lots NIFTY Hedge fill together inside 09:15:01." },
+                { name: "Same as Main Legs", desc: "Uses the same Entry Order Type & Buffer configured for main legs.", example: "Conservative limit hedge entry if no urgency." }
+            ],
+            example: "Keep 'Marketable Limit' so main SELL legs fire within the exact same second without margin rejection."
         },
         "cfgEntryBufferType": {
             title: "Entry Buffer Type (Percentage / Points)",
-            desc: "Unit used to calculate the limit-price protection buffer for entry orders: Percentage (%) of LTP or fixed Points (₹).",
-            example: "Points = 2 on a ₹150 option sets SELL limit at ₹148 and BUY limit at ₹152."
+            desc: "Unit used to calculate the limit-price protection buffer for entry Limit orders.",
+            options: [
+                { name: "Percentage", desc: "Buffer is a % of the anchor quote (BUY: Anchor × (1 + pct/100); SELL: Anchor × (1 − pct/100)).", example: "5% on ₹200 SELL = ₹190.00 limit; on ₹20 BUY = ₹21.00 limit." },
+                { name: "Points", desc: "Buffer is a flat ₹/point offset regardless of option price (BUY: Anchor + pts; SELL: Anchor − pts).", example: "3 Points on ₹100 SELL = ₹97.00 limit." }
+            ],
+            example: "Use 3–5% Percentage buffer for balanced protection on both ₹300 ATM and ₹50 OTM strikes."
         },
         "cfgEntryBufferVal": {
             title: "Entry Buffer Value",
-            desc: "Numeric buffer added to BUY limits or subtracted from SELL limits so orders fill immediately while protecting against freak spikes.",
-            example: "With 5% buffer on ₹200 SELL, limit order is sent at ₹190.00."
+            desc: "Numeric buffer added to BUY limits or subtracted from SELL limits so orders cross the bid-ask spread immediately.",
+            example: "Value = 5% on a ₹200 SELL sets limit ₹190.00 (fills immediately at best bid ~₹199.80)."
         },
         "cfgEntryMarketTimeoutSec": {
             title: "Entry Unfilled -> Market Timeout (secs)",
-            desc: "If a Limit entry order remains unfilled on the exchange for N seconds, automatically converts/re-places it as a Marketable order. Set 0 to disable.",
-            example: "Set 3 secs so an unfilled limit order automatically chases and fills after 3 seconds."
+            desc: "If a Limit entry order remains unfilled on the exchange for N seconds across any freeze slice, automatically converts remaining qty to Marketable. Set 0 to disable.",
+            example: "Set 3 secs so even 1 unfilled slice out of 8 chases and fills after 3s."
         },
         "cfgEntryDelaySide": {
             title: "Entry Delay Side (Hedge Sequencing)",
-            desc: "Controls sequencing between BUY hedge legs and SELL main legs. Always executes BUY hedges first so exchange margin benefit is active before SELL orders punch.",
-            example: "'Delay entry of Sell positions' confirms all BUY hedges are FILLED before dispatching SELL legs."
+            desc: "Controls sequencing between Phase 1 (BUY hedges) and Phase 2 (SELL main legs).",
+            options: [
+                { name: "Delay entry of Sell positions (Buy Hedge first)", desc: "Executes ALL BUY hedge freeze slices in parallel first, confirms fill, waits Delay By seconds, then dispatches all SELL freeze slices.", example: "200 lots NIFTY: 8 Buy Hedge slices fill first (crediting ~₹2 Cr margin benefit) -> 8 Sell slices punch safely." },
+                { name: "None (Buy Hedge first, 0s delay)", desc: "Still executes BUY hedges first for safety, then fires Phase 2 SELL legs with 0s extra sleep.", example: "Sub-second 09:15:01 total execution for both hedges and main straddle." }
+            ],
+            example: "Keep 0s delay (or 'None') for maximum speed once hedges confirm fill."
         },
         "cfgEntryDelaySec": {
             title: "Entry Delay By (seconds)",
-            desc: "Optional extra wait (in seconds) after BUY hedges fill before punching SELL legs. 0s dispatches immediately upon fill confirmation.",
-            example: "Keep 0s for fastest execution; use 1–2s only if your broker RMS takes extra time to credit hedge margin."
+            desc: "Extra wait time (in seconds) between BUY hedge fill confirmation and SELL leg placement. 0s fires SELL legs immediately.",
+            example: "Keep 0s for same-second execution (09:15:01 hedges -> 09:15:01 sells)."
         },
         "cfgEntryBidAskAnchor": {
             title: "Anchor SELL/BUY Limit to Live Bid/Ask",
-            desc: "Anchors SELL entry limit prices to min(LTP, Best Bid) and BUY entry limit prices to max(LTP, Best Ask) instead of LTP alone. Prevents orders from resting behind a widening spread at market open.",
-            example: "At 09:15:01, if PE LTP is ₹190 but Best Bid has already dropped to ₹178, anchoring to Bid ensures your SELL limit crosses ₹178 immediately instead of sitting unfilled at ₹180.50."
+            desc: "Anchors SELL limit to min(LTP, Safe Bid) and BUY limit to max(LTP, Safe Ask), ignoring thin/stale depth >20% off LTP.",
+            example: "At 09:15:01 open, prevents SELL limits from hanging behind a dropping Bid, while protecting against thin 1-lot dummy bids."
         },
         "cfgEntryChaseEnabled": {
             title: "Auto-Chase Unfilled Main Entry Orders",
-            desc: "If a main CE/PE entry order rests open on the exchange past the initial wait window, automatically fetches fresh Bid/Ask and modifies the limit price to sweep the book immediately.",
-            example: "If 25950 PE SELL rests open for 450 ms, the engine modifies the limit price down to fresh Bid minus buffer so it fills by 09:15:01 instead of waiting 6+ seconds."
+            desc: "If any slice of a main entry order stays OPEN past Wait Before Chase (ms), modifies remaining open slices immediately to fresh Bid/Ask.",
+            example: "Catches a lingering slice out of 8 slices within 450 ms instead of waiting 3–6 seconds."
         },
         "cfgEntryChaseWaitMs": {
             title: "Wait Before Chase (ms)",
-            desc: "Milliseconds to wait for the initial main entry order to fill before triggering the first automatic limit-price modification (150–3000 ms).",
-            example: "450 ms gives normal instant fills time to confirm, while catching any resting order within half a second."
+            desc: "Milliseconds to wait after order ACK before first Bid/Ask price-chase modification (150–3000 ms).",
+            example: "450 ms catches hung slices fast while letting normal instant fills settle."
         },
         "cfgEntryChaseMaxSteps": {
             title: "Max Chase Modify Attempts",
-            desc: "Maximum number of modify_order price steps the engine will attempt on an unfilled main entry order (1–6 attempts).",
-            example: "With 3 steps at ~600 ms each, an order actively chases the live Bid/Ask for up to ~2.2 seconds."
+            desc: "Maximum number of modify_order price steps per chase cycle (1–6 attempts).",
+            example: "3 attempts tracks fast price moves cleanly."
         },
         "cfgMktMaxBufferInr": {
             title: "Marketable Limit Max Buffer Cap (₹)",
-            desc: "Maximum rupee buffer (₹) applied when converting Market orders (or Marketable Limits) on Kotak Neo, clamped safely inside exchange LPP/circuit limits. Higher values prevent resting orders during 09:15:01 volatility.",
-            example: "Default ₹15 lets a ₹200 option use a ~3.5% (₹7) buffer instead of the old ₹3 cap, ensuring instant fills even on fast opening ticks."
+            desc: "Maximum rupee slippage cap when converting Market orders into Exchange-Compliant Marketable Limits (clamped inside LPP/DPR).",
+            example: "Default ₹15 guarantees fills on fast opening ticks while blocking extreme ₹50 freak spikes."
         },
         "cfgLegDispatchStaggerMs": {
             title: "Multi-Leg Dispatch Stagger (ms)",
-            desc: "Micro-delay in milliseconds between dispatching simultaneous CE and PE legs (0–150 ms) to avoid Kotak Neo RMS concurrency locks while keeping execution sub-second.",
-            example: "15 ms (default) fires CE and PE nearly simultaneously while avoiding session lock errors; 0 ms fires both in parallel."
+            desc: "Tiny millisecond stagger between launching CE and PE slice groups (0–150 ms) to avoid Kotak API concurrency throttling.",
+            example: "10–15 ms fires both legs almost simultaneously with zero RMS lock errors."
         },
         "cfgPrecisionEntryTrigger": {
             title: "Precision Pre-Scheduled Start Trigger",
-            desc: "Arms a dedicated sub-second timer ~5 seconds before Start Time that bypasses the main polling loop and pre-warms auth/TLS ahead of time for exact 09:15:00 execution.",
-            example: "Eliminates the ~1.0s startup lag at 09:15:00 so hedges and straddle legs dispatch within milliseconds of market open."
+            desc: "Arms a dedicated sub-second wake-up timer ~5s before Start Time and pre-warms broker auth/TLS for instant dispatch.",
+            example: "Eliminates polling loop jitter at 09:15:00."
         },
         "cfgEntryStartOffsetMs": {
             title: "Start Time Execution Offset (ms)",
-            desc: "Millisecond delay after Start Time (0–2000 ms) before the Precision Trigger fires orders. A small offset lets NSE's first continuous-session bid/ask tick populate.",
-            example: "250 ms fires at 09:15:00.250—fast enough to finish all 4 legs by 09:15:01, while avoiding stale 09:08 pre-open quotes at 09:15:00.000."
+            desc: "Millisecond offset after exact Start Time (0–2000 ms) before firing entry orders so opening continuous depth ticks settle.",
+            example: "200–250 ms fires at 09:15:00.250 and completes hedges + main legs inside 09:15:01."
         },
         "cfgExitOrderType": {
             title: "Exit Order Type",
-            desc: "Order type used when squaring off legs on SL, Target, or End Time: Limit (with exit buffer) or Market (Marketable Limit).",
-            example: "Use Market or Limit with 0.5–1% buffer on exits to guarantee fast fill during sharp moves."
+            desc: "Order type used when squaring off legs on SL, Target, End Time, or manual Square-Off.",
+            options: [
+                { name: "Limit (L) / Stoploss Limit (SL-L)", desc: "Places Limit exit at Live Price ± Exit Buffer across all freeze slices, with optional Market Timeout.", example: "SELL leg exits via BUY Limit at LTP + 1% buffer." },
+                { name: "Market (MKT)", desc: "Places Market / ultra-aggressive Marketable Limit across all slices for guaranteed instant exit.", example: "Best for rapid SL protection." }
+            ],
+            example: "Use Limit with 2–5% buffer or Market for reliable high-lot exits."
         },
         "cfgExitBufferType": {
             title: "Exit Buffer Type (Percentage / Points)",
-            desc: "Unit (Percentage or Points) for calculating the limit price buffer on exit orders.",
-            example: "Percentage 0.5% on a ₹200 BUY-to-close order places Limit at ₹201.00."
+            desc: "Unit for calculating the limit buffer on exit orders.",
+            options: [
+                { name: "Percentage", desc: "Exit limit moves by X% past live LTP/Bid/Ask so all exit slices cross spread immediately.", example: "5% on ₹200 BUY-to-close = ₹210.00 Limit." },
+                { name: "Points", desc: "Exit limit shifts by flat ₹ Points past live quote.", example: "5 Points on ₹100 BUY-to-close = ₹105.00 Limit." }
+            ],
+            example: "Percentage 2–5% works uniformly across cheap and expensive strikes."
         },
         "cfgExitBufferVal": {
             title: "Exit Buffer Value",
-            desc: "Buffer magnitude applied to exit Limit orders to ensure immediate execution without excessive slippage.",
-            example: "Value = 0.5% on a ₹100 exit sets limit at ₹100.50 (BUY) or ₹99.50 (SELL)."
+            desc: "Buffer magnitude applied to Exit Limit and Advance Broker SL-L Limit prices (e.g. SL trigger ₹150 + 5% -> Limit ₹157.50).",
+            example: "5% prevents SL-L orders from remaining unfilled ('OPEN') when price jumps past the trigger!"
         },
         "cfgExitMarketTimeoutSec": {
             title: "Exit Unfilled -> Market Timeout (secs)",
-            desc: "If a Limit exit order does not fill within N seconds, automatically converts to Marketable Limit to prevent unclosed risk. 0 = disabled.",
-            example: "Set 2 secs so any resting exit limit force-closes after 2 seconds."
+            desc: "If an exit Limit slice stays unfilled for N seconds, converts remaining qty to Marketable Limit. 0 = disabled.",
+            example: "2 secs guarantees all 8 exit slices finish cleanly."
         },
         "cfgExitDelaySide": {
             title: "Exit Delay Side",
-            desc: "Ensures SELL positions are exited before BUY hedge positions during square-off, preventing temporary naked short margin spikes.",
-            example: "'Delay exit of Buy positions' closes short CE/PE first, then closes the OTM BUY hedges."
+            desc: "Sequencing between Phase 1 (Exiting SELL main legs) and Phase 2 (Exiting BUY hedges).",
+            options: [
+                { name: "Delay exit of Buy positions (Exit Sell first)", desc: "Squares off ALL SELL main slices first, confirms fill, waits Delay By secs, then exits BUY hedges so you never incur naked short peak-margin penalty.", example: "CRITICAL for 200-lot deployments! Exits 8 Sell slices before closing 8 Hedge slices." },
+                { name: "None (Exit Sell first, 0s delay)", desc: "Exits SELL slices first, then immediately exits BUY hedges with 0s pause.", example: "Fastest safe square-off sequence." }
+            ],
+            example: "Always exit SELL legs before BUY hedges to prevent peak-margin shortfall."
         },
         "cfgExitDelaySec": {
             title: "Exit Delay By (seconds)",
-            desc: "Seconds to wait after SELL legs exit before squaring off BUY hedges (when Exit Delay Side is enabled).",
-            example: "Set 0–1s for fast square-off, or 3s if you want extra broker RMS settlement buffer."
+            desc: "Seconds to wait after all SELL legs exit before closing BUY hedges (when Delay Side is enabled).",
+            example: "0–1s for speed; 2–3s if your broker RMS needs settlement time on huge lots."
         },
         "cfgSlOrderPlacement": {
             title: "SL Order Placement (Individual Leg)",
-            desc: "'Place in advance' rests the SL-Limit order directly on Kotak Neo/NSE for 0ms exchange trigger. 'Keep with self' monitors LTP in software and sends exit on breach.",
-            example: "Choose 'Place in advance' for instant exchange-side protection against sudden spikes."
+            desc: "Global default routing for individual leg Stoploss orders.",
+            options: [
+                { name: "Place in advance with broker (0ms Exchange SL - Fastest)", desc: "Punches resting SL-L order(s) directly onto Kotak Neo across every freeze slice immediately after entry fill.", example: "8 resting SL-L orders wait on NSE matching engine for instant spike trigger." },
+                { name: "Keep with self (Software trigger)", desc: "Monitors live price continuously in platform engine and fires exit slices on SL breach.", example: "Avoids visible exchange SL orders / broker DPR checks." }
+            ],
+            example: "Use 'Place in advance with broker' for instant protection on large quantities."
         },
         "cfgTargetOrderPlacement": {
             title: "Target Order Placement (Individual Leg)",
-            desc: "'Place in advance' rests the Target Limit order on the broker OMS (OCO with SL). 'Keep with self' triggers from the platform when LTP hits target.",
-            example: "Choose 'Place in advance' to catch fast target wicks directly on the exchange order book."
+            desc: "Global default routing for individual leg Target orders.",
+            options: [
+                { name: "Place in advance (Broker Limit - OCO)", desc: "Punches resting Target LIMIT order(s) onto Kotak Neo across all freeze slices (auto-clamped to MCX/NSE DPR floor/ceiling so exchange never rejects).", example: "Catches fast target spikes directly on exchange orderbook." },
+                { name: "Keep with self (Send to broker upon trigger)", desc: "Monitors target in platform and fires Limit/Market exit once LTP crosses target.", example: "Useful when target is deep below exchange DPR lower circuit." }
+            ],
+            example: "Platform auto-clamps Advance Target inside DPR bounds for MCX & NSE."
         },
         "cfgSlPlacementDelaySec": {
             title: "SL Placement Delay (Individual Leg)",
-            desc: "Seconds to wait after entry fill before submitting the advance SL/Target orders to the broker.",
-            example: "0 secs places SL immediately upon fill; 2 secs waits 2s after entry."
+            desc: "Seconds to wait after entry fill before submitting advance SL/Target orders to broker.",
+            example: "0 secs places SL immediately upon entry fill."
         },
         "cfgMtmSlDelaySec": {
             title: "SL Placement Delay (MTM SL)",
-            desc: "Seconds after entry before MTM Stoploss monitoring becomes active, preventing false triggers from initial bid-ask spread noise.",
-            example: "Set 3 secs to ignore first-3-second spread widening right at 09:15."
+            desc: "Seconds after entry before MTM Stoploss monitoring becomes active (ignores opening 1–2s spread noise).",
+            example: "Set 3 secs to ignore wide 09:15:00 bid-ask spreads."
         },
 
         // ==================== SECTION 6: SL & TARGET PRICE BASIS ====================
         "cfgRefPriceMode": {
             title: "Initial Entry SL/Target Anchor",
-            desc: "Independent reference price used to compute SL & Target levels ONLY for the Initial Entry trade(s): Entry Minute Candle Close, Actual Broker Fill, Previous Candle Close (T-1), Entry Candle Open, Specific Time Close, or Spot Close.",
-            example: "If algo starts at 09:15:10 with 'Entry Minute Candle Close', SL & Target anchor to the 09:15 candle close (finalized at 09:16:00), NOT 09:16 close."
+            desc: "Reference price used to compute SL & Target ONLY for Initial Entry trades.",
+            options: [
+                { name: "Actual Broker Fill Price (Standard - No Wait)", desc: "Uses the weighted-average actual fill price across all freeze slices immediately upon fill.", example: "Filled 200 lots @ ₹142.35 avg -> 50% TGT = ₹71.18, 66% SL = ₹236.30." },
+                { name: "Entry Minute Candle Close (e.g. 09:15:10 → 09:15 Close @ 09:16:00)", desc: "Protects immediately using fill price, then auto-modifies all resting SL/Target slices at the close of the entry minute candle (:00) to match AlgoTest/Stockmock backtests.", example: "Enter @ 09:15:01 -> locks finalized 09:15 1m exchange candle close at 09:16:00." },
+                { name: "Previous 1-Min Candle Close (T-1 Close - 0ms Delay)", desc: "Immediately anchors to the ALREADY COMPLETED previous minute's close price with zero waiting.", example: "Enter at 10:15:00 -> uses finalized 10:14 1m close right away (zero double-modify!)." },
+                { name: "Entry Minute Candle Open (e.g. 09:15:00 Open)", desc: "Anchors SL/Target to the Open price of the entry minute's 1m candle.", example: "09:15 Open = ₹145.00 anchors SL/TGT immediately." },
+                { name: "Specific Benchmark Time Candle Close (AlgoTest Parity)", desc: "Locks to the exact 1-minute candle close at the Benchmark Time you specify.", example: "Enter 09:15:01 -> lock at 09:16:00 candle close." },
+                { name: "Underlying Index Spot Close (AlgoTest Spot Parity)", desc: "Anchors UL% / UL pts rules to Underlying Spot's benchmark candle close.", example: "Spot 09:16 Close = 25,850." }
+            ],
+            example: "Use 'Previous 1-Min Candle Close' at 10:15:00 for instant settled candle close without a second modify."
         },
         "cfgBenchmarkTime": {
             title: "Benchmark Candle Time (HH:MM:SS)",
@@ -417,305 +653,483 @@
         },
         "grp_benchmark_scope": {
             title: "Re-Entry SL/Target Anchor",
-            desc: "Independent reference price used to compute SL & Target for all follow-up / re-entry trades (separate from Initial Entry): Exit Minute Candle Close, Re-Entry Minute Candle Open, Actual Broker Fill, Previous 1-Min Close (T-1), Inherit Initial Anchor, or Wait +1 Min for Re-Entry Close.",
-            example: "Set Initial Entry to 'Entry Minute Candle Close' (09:15 Close @ 09:16:00) and Re-Entry to 'Exit Minute Candle Close' (exit @ 12:10:14 -> re-entry @ 12:11:00 locks 12:10 Close immediately)."
+            desc: "Reference price used to compute SL & Target specifically for RE-ENTRY / RE-EXECUTE trades.",
+            options: [
+                { name: "Exit Minute Candle Close", desc: "Anchors re-entry leg's SL/TGT to the 1-min candle close of the minute the prior leg exited.", example: "Exit @ 12:10:14 -> re-entry @ 12:11:00 immediately locks 12:10 close." },
+                { name: "Re-Entry Minute Candle Open", desc: "Anchors to the opening tick of the minute in which re-entry executes.", example: "Re-entry at 12:11:01 locks 12:11 Open." },
+                { name: "Actual Broker Fill Price", desc: "Uses actual weighted-average fill price of the re-entry order.", example: "Always matches real traded fill across all slices." },
+                { name: "Previous 1-Min Candle Close (T-1)", desc: "Locks immediately to the completed T-1 minute candle close.", example: "Re-entry at 12:11:00 -> uses finalized 12:10 close with 0ms delay." },
+                { name: "Inherit Initial Entry Anchor", desc: "Reuses morning's locked initial reference price (e.g., for Re-Cost strategies).", example: "Keeps all re-entries aligned to morning cost." },
+                { name: "Wait for Re-Entry Candle Close (+1 Min Wait)", desc: "Uses actual fill price during the first minute, then locks re-entry candle's close at the next :00.", example: "Enter 12:11:05 -> finalizes 12:11 close at 12:12:00." }
+            ],
+            example: "Pair Initial 'Entry Minute Candle Close' with Re-Entry 'Previous 1-Min Candle Close (T-1)' for zero-lag backtest parity."
         },
         "cfgBenchmarkInterimMode": {
             title: "Interim Protection (While Candle Forms)",
-            desc: "Defines how your position is protected during the <60 seconds while the initial entry 1-min candle is still forming: Actual Fill, Candle Open, or Wait for Close.",
-            example: "'Actual Traded Fill' places an immediate protective SL right after fill, then auto-modifies it to the exact candle close at MM:00."
+            desc: "Defines how a trade is protected during the seconds while the benchmark candle is still forming.",
+            options: [
+                { name: "Actual Traded Fill as Interim SL/Target (Zero Naked Risk) [Recommended]", desc: "Punches immediate protective SL/Target based on your actual fill price, then auto-modifies at candle close.", example: "Never leaves 200 lots naked for even 1 second." },
+                { name: "Strict Pure Backtest (No SL/Target until Candle Completes)", desc: "Holds off SL/Target placement until the benchmark candle closes (higher risk during flash spikes).", example: "Pure historical backtest simulation." },
+                { name: "Entry Candle Open as Interim SL/Target", desc: "Uses entry minute's Open price as interim anchor until Close is available.", example: "Consistent candle-based interim anchor." }
+            ],
+            example: "Always use 'Actual Traded Fill as Interim SL/Target' for live capital safety."
         },
         "cfgBenchmarkMaxDevPct": {
             title: "Max Candle-vs-Fill Deviation Cap (%)",
-            desc: "Safety cap against freak illiquid candle-close spikes. If the 1-min candle close differs from your actual traded fill price by more than X%, the reference price is capped at Fill ± X% (0 = Off, always use exact candle close).",
-            example: "You sell at ₹150, but a freak 1-tick wick closes the candle at ₹210 (+40%). With Cap = 10%, reference is capped at ₹165 (₹150 + 10%) instead of ₹210."
+            desc: "Safety cap against freak illiquid candle-close spikes. If 1m candle close differs from actual fill by more than X%, reference is capped at Fill ± X% (0 = Off).",
+            example: "Fill ₹150, freak candle close ₹210 (+40%). With Cap = 10%, ref is capped at ₹165."
         },
         "cfgBenchmarkBrokerAction": {
             title: "Broker Advance Orders Action",
-            desc: "Once the benchmark candle closes, chooses whether to Auto-Modify resting broker SL/Target orders in-place (fastest) or Cancel & Re-place.",
-            example: "'Auto-Modify' updates the existing Kotak Neo SL-L trigger price in one API call without losing queue priority."
+            desc: "How resting Kotak Neo SL/Target slices are updated when the benchmark candle closes.",
+            options: [
+                { name: "Auto-Modify Resting Broker SL/Target on Candle Close (Zero-Latency)", desc: "Calls parallel modify_order across all open SL & Target slices in-place under per-position lock.", example: "Updates 8 SL slices + 8 Target slices simultaneously with zero margin re-block." },
+                { name: "Cancel & Re-place Orders on Broker upon Candle Close", desc: "Cancels old SL/Target slices first and places fresh orders at new levels.", example: "Use only if broker rejects in-place modifications for a contract." }
+            ],
+            example: "'Auto-Modify' is fastest and prevents double margin locks."
         },
 
         // ==================== SECTION 7: RE-EXECUTION & MARGIN SAFETY GUARDS ====================
         "cfgReExecuteMethod": {
             title: "Re-Execute Method",
-            desc: "Determines when a re-entry order fires after a leg hits SL/Target: Immediate (0ms), Candle Close (:00 of next min), Next Minute Open (:01), or 60s Cooldown.",
-            example: "Select 'Candle Close (Stockmock)' to wait for the current 1-minute candle to finish before re-entering."
+            desc: "Determines exact timing when a re-entry order fires after a leg hits SL or Target.",
+            options: [
+                { name: "Immediate (0ms - Instant on SL/Target Breach)", desc: "Fires re-entry immediately as soon as the exit fill settles.", example: "Best for rapid scalping or immediate hedge-aligned re-cost." },
+                { name: "Candle Close (Stockmock) - Wait until next minute :00", desc: "Waits until the end of the exit minute (:00) so brief intra-minute wicks settle.", example: "Leg exits at 10:12:24 -> re-enters cleanly at 10:13:00." },
+                { name: "Next Minute Open - Wait until next minute :01", desc: "Fires at :01 of the next minute after fresh opening quotes populate.", example: "Exit at 10:12:24 -> enters at 10:13:01." },
+                { name: "Complete 1-Minute Bar - 60s Cooldown Delay", desc: "Waits 1 full 60-second bar after exit before re-entering.", example: "Avoids choppy same-minute stop-out & instant re-entry." }
+            ],
+            example: "Select 'Candle Close (Stockmock)' to match standard Stockmock / AlgoTest re-entry behavior."
         },
         "cfgReExecuteOrderDelaySec": {
             title: "Re-Execute Order Delay (secs)",
-            desc: "Additional cooldown delay (in seconds) after a leg exits before dispatching its re-entry order.",
-            example: "Set 5s to let volatile post-SL price action settle before re-entering."
+            desc: "Extra cooldown delay (in seconds) after exit fill before placing the re-entry order.",
+            example: "Set 0s for immediate execution after trigger, or 3s for broker margin credit settlement on very large lots."
         },
         "cfgReExecuteTriggerFilter": {
             title: "Trigger Re-Execution On",
-            desc: "Filters whether automated re-entry runs on Both SL & Target exits, Stoploss hits only, or Target hits only.",
-            example: "Choose 'Stoploss Hits Only' if you want to re-enter stopped legs but keep Target wins banked."
+            desc: "Controls which exit type triggers automatic re-entries.",
+            options: [
+                { name: "Both Stoploss & Target Breaches", desc: "Triggers re-entry when a leg hits either its Stoploss or its Target (up to each side's count).", example: "Keeps both straddle legs active all day." },
+                { name: "Stoploss Hits Only (Ignore Targets)", desc: "Re-enters only when stopped out; banked Target wins stay closed.", example: "Preserve winning exits without re-risking profit." },
+                { name: "Target Hits Only (Ignore Stoploss)", desc: "Rolls/re-enters winning Target sides while keeping SL hits permanently out.", example: "Cut losing trend side once and re-sell decaying side." }
+            ],
+            example: "Use 'Both Stoploss & Target Breaches' for symmetric straddle re-centering."
         },
         "cfgMarginExitGraceSec": {
             title: "Margin Error Grace Countdown",
-            desc: "Countdown window (in seconds) shown when a broker margin shortfall occurs, giving you time to add funds or manually choose before auto-square-off.",
-            example: "15 Seconds Grace lets you cancel auto-exit or square off immediately from the alert banner."
+            desc: "Grace countdown shown on screen if Kotak RMS reports Insufficient Margin during entry or re-entry.",
+            options: [
+                { name: "15 Seconds Grace (Recommended - Allows Manual Choice)", desc: "Gives 15s banner countdown before auto-squaring off opposing naked legs.", example: "Enough time to cancel or let Auto-Trim resolve." },
+                { name: "10 Seconds Grace Buffer / 30 Seconds Grace Buffer", desc: "Shorter or longer response window.", example: "Use 10s for tighter risk control." },
+                { name: "0 Seconds (Immediate Square-Off on Margin Error)", desc: "Immediately squares off open legs with zero countdown if a margin rejection happens.", example: "Strictest automated protection." }
+            ],
+            example: "15 Seconds Grace gives manual visibility while protecting against naked exposure."
         },
         "cfgReEntryPlacement": {
             title: "Re-Cost / Re-Entry Order Placement",
-            desc: "Specifies whether newly re-entered legs place their SL/Target orders in advance with Kotak Neo OMS or track them in platform software.",
-            example: "'Place in Advance with Broker' keeps re-entered legs protected by exchange-side SL orders."
+            desc: "Controls how SL/Target orders are routed for newly created Re-Entry legs.",
+            options: [
+                { name: "Place in Advance with Broker (Kotak Neo OMS)", desc: "Automatically submits advance SL-L & Target Limit slices to Kotak Neo on every re-entered leg.", example: "Keeps re-entries protected by 0ms exchange stops." },
+                { name: "Keep with Platform (Platform Trigger Monitoring)", desc: "Monitors SL/Target for re-entered legs continuously in platform software.", example: "Saves order modifications during rapid churning." }
+            ],
+            example: "Use 'Place in Advance with Broker' for full OCO protection on re-entries."
         },
         "grp_hedge_preshift": {
             title: "Hedge Pre-Shift & Margin Window",
-            desc: "Automatically rolls/shifts the associated OTM hedge 2.5s before a re-entry fires so full margin benefit is unlocked with zero RMS rejection.",
-            example: "When spot moves 400 pts and a new strike re-enters, the hedge pre-shifts first so margin stays locked."
+            desc: "Automatically rolls/shifts the associated OTM hedge 2.5s before a re-entry fires so full margin benefit stays active.",
+            example: "When spot moves 400 pts and a new strike re-enters, hedge pre-shifts first."
         },
         "cfgAutoReleaseMarginReEntry": {
             title: "Auto-Release Margin for Re-Execution",
-            desc: "Temporarily cancels opposing legs' resting advance Target/SL orders for a split second during re-entry to free blocked broker margin, then instantly reinstates them.",
-            example: "Prevents 'Insufficient Margin' rejections when Kotak Neo blocks extra margin for resting exit orders."
+            desc: "Temporarily cancels opposing legs' resting advance Target/SL orders during a re-entry to free blocked Kotak margin, then reinstates all slices immediately after.",
+            example: "Prevents false 'Insufficient Margin' errors when Kotak Neo blocks extra margin for resting exit orders on 200 lots."
         },
         "cfgAutoHandlingSl": {
             title: "Auto-Handling of Unexpected SL Cancellations",
-            desc: "Continuously monitors resting broker SL orders. If cancelled externally or by broker OMS, the platform immediately takes over live SL monitoring.",
-            example: "If a resting SL-L order is cancelled in the broker app, the algo watches LTP and market-exits on SL breach."
+            desc: "Continuously monitors resting broker SL orders. If cancelled externally or rejected by broker, automatically takes over live SL monitoring on platform.",
+            example: "Zero gap protection even if exchange/broker cancels a resting order."
         },
         "cfgAutoExitMargin": {
             title: "Auto Exit on Margin Error",
-            desc: "If any leg fails due to RMS margin shortfall during entry or re-entry, triggers the grace countdown and automatically squares off all open positions to avoid naked exposure.",
-            example: "Protects your account from holding an unhedged short leg if the hedge or opposing leg is rejected for margin."
+            desc: "If any leg fails due to RMS margin shortfall, starts the grace countdown and auto-squares off open positions to prevent naked exposure.",
+            example: "Protects account equity automatically if hedge or short leg is rejected for funds."
         },
 
-        // ==================== SECTION 8: AUTO SIZING & DAY-LOCK SYMMETRY ====================
+        // ==================== SECTION 8: UNIFIED QUANTITY SIZING & DAY-LOCK SYMMETRY ====================
         "cfgToggleDayLockSymmetry": {
-            title: "Day-Lock Symmetry (Lock Initial Auto Lots)",
-            desc: "Computes Auto lots once at initial entry and locks that exact lot count for all subsequent CE/PE re-entries today, preventing asymmetric leg sizes after a loss.",
-            example: "If 09:16 entry calculates 142 lots, all CE and PE re-entries stay at 142 lots even if intraday margin fluctuates."
+            title: "Day-Lock Symmetry (Lock Initial Lots)",
+            desc: "Computes Auto / Per-Lot Capital lots ONCE at initial entry and locks that exact lot count for all subsequent CE/PE re-entries today, keeping legs symmetric 1:1.",
+            example: "If morning entry calculates 200 lots, all CE & PE re-entries stay locked at 200 lots even if intraday MTM fluctuates."
         },
         "cfgToggleAutoTrimSymmetric": {
             title: "Auto-Trim Opposing Legs if Margin Drops",
-            desc: "If a re-entry occurs after a loss and available margin can only afford fewer lots than locked_day_lots, automatically trims excess lots from the opposing running leg first so both stay 1:1.",
-            example: "CE is running 142 lots and PE can only afford 138 lots: trims 4 lots from CE and re-enters PE at 138 lots (138 vs 138)."
+            desc: "If a re-entry occurs after a loss and Available Margin only affords fewer lots than locked_day_lots, trims excess lots from the running opposing leg first so both stay equal 1:1.",
+            example: "CE running 200 lots, margin now supports 185 lots for PE -> trims 15 lots from CE and enters 185 lots PE (185 vs 185)."
         },
         "cfgToggleProfitCushion": {
             title: "Profit-Released Cushion",
-            desc: "Starts the day with your full protective Cushion Margin/Lot, then automatically drops it to Reduced Cushion/Lot once your trigger condition is met — freeing cash for extra lots.",
-            example: "Base ₹10,000/lot cushion drops to ₹3,000/lot after +₹1,00,000 MTM, releasing ₹9.9L of cash for ~7 extra lots."
+            desc: "Starts with your protective Base Cushion/Lot in Auto mode, then drops it to Reduced Cushion/Lot once your profit or time trigger fires — unlocking capital for extra lots.",
+            example: "₹15,000/lot cushion drops to ₹3,000/lot after +₹1,00,000 MTM."
         },
         "cfgReducedCushionMargin": {
             title: "Reduced Cushion Margin (₹/lot)",
-            desc: "The lower cushion per lot applied once the Profit-Released Cushion trigger fires.",
-            example: "Set 3000 so each lot only reserves ₹3,000 buffer instead of ₹10,000 once you are safely in profit."
+            desc: "The lower cushion per lot applied once Profit-Released Cushion triggers.",
+            example: "Set ₹3,000 once safely in profit."
         },
         "cfgCushionReleaseTrigger": {
             title: "Cushion Release Trigger Condition",
-            desc: "Condition that unlocks the reduced cushion: MTM Reaches +₹X, Move SL to Cost triggers, Either MTM or SL-to-Cost, or After Specific IST Time.",
-            example: "Choose 'Either MTM or SL-to-Cost' so cushion releases as soon as risk is locked or profit target buffer is built."
+            desc: "Selects what condition unlocks the Reduced Cushion in Auto mode.",
+            options: [
+                { name: "MTM Reaches +₹X", desc: "Releases cushion once strategy MTM reaches or exceeds +MTM Threshold ₹.", example: "Drops cushion once strategy hits +₹1,00,000." },
+                { name: "Move SL to Cost", desc: "Releases cushion automatically once one leg finishes and the surviving leg's SL moves to Cost.", example: "Risk is at breakeven -> capital efficiency unlocks." },
+                { name: "Either MTM or SL-to-Cost", desc: "Triggers whichever happens first.", example: "Releases early on either +₹1L MTM or SL-to-Cost." },
+                { name: "After Specific Time", desc: "Releases cushion at the configured IST Release Time regardless of MTM.", example: "Set 12:30:00 for afternoon theta window." }
+            ],
+            example: "Choose 'Either MTM or SL-to-Cost' for dynamic capital scaling."
         },
         "cfgCushionReleaseMtmThreshold": {
             title: "MTM Profit Threshold (₹)",
-            desc: "Strategy MTM profit (in ₹) required to trigger Profit-Released Cushion when using MTM-based triggers.",
-            example: "Set 100000 so the cushion drops only after the strategy is +₹1,00,000 in profit."
+            desc: "Strategy MTM profit (in ₹) required to trigger Profit-Released Cushion.",
+            example: "Set 100000 to unlock reduced cushion after +₹1,00,000 profit."
         },
         "cfgCushionReleaseTime": {
             title: "Cushion Release Time (IST)",
-            desc: "IST time (HH:MM:SS) after which cushion drops to the reduced value when 'After Specific Time' trigger is selected.",
-            example: "Set 12:30:00 to use full ₹10,000 cushion in the volatile morning and ₹3,000 in the afternoon."
+            desc: "IST time (HH:MM:SS) when cushion drops under 'After Specific Time'.",
+            example: "12:30:00."
         },
         "cfgToggleCushionReleaseLatch": {
             title: "Latch Reduced Cushion for Rest of Day",
-            desc: "Keeps the reduced cushion active for the remainder of the trading day once triggered, rather than reverting if MTM dips slightly.",
-            example: "Enabled: once +₹1,00,000 triggers release at 11:00 AM, reduced cushion stays active until market close."
+            desc: "Keeps the reduced cushion active for the remainder of the trading day once triggered.",
+            example: "Prevents bouncing back if MTM fluctuates slightly around threshold."
         },
         "cfgTogglePreflightMarginSync": {
             title: "T-10s Pre-Flight Margin Sync",
-            desc: "Automatically refreshes live Kotak Neo basket margin and available capital N seconds before Start Time so Auto Multiplier uses exact same-day VIX/expiry margins.",
-            example: "At 09:15:50 (10s before 09:16:00), syncs exact live margin (e.g. ₹1,32,450/lot) and updates Auto lots before firing."
+            desc: "Refreshes live Kotak Neo basket margin and Available Margin N seconds before Start Time so Auto / Per-Lot Capital uses exact same-day numbers before entry fires.",
+            example: "Calibrates at 09:14:50 for a 09:15:00 strategy."
         },
         "cfgPreflightLeadSec": {
             title: "Pre-Flight Lead Time (seconds)",
-            desc: "How many seconds before Start Time (3–60s) the Pre-Flight Margin Sync runs.",
-            example: "10 secs runs the live margin calibration at 09:15:50 for a 09:16:00 strategy."
+            desc: "Seconds before Start Time (3–60s) when Pre-Flight Margin Sync runs.",
+            example: "10 secs syncs fresh margin at T-10s."
         },
         "cfgTogglePreflightLiveQuotes": {
             title: "Use Live Option Quotes for Margin Sync",
-            desc: "Uses live ATM/OTM option premiums during the Pre-Flight Margin Sync for maximum margin accuracy.",
-            example: "Enabled ensures expiry-day premium drops are reflected in the pre-flight margin calculation."
+            desc: "Uses live ATM/OTM premiums during Pre-Flight Margin Sync for exact margin calculation.",
+            example: "Reflects real expiry-day option premiums accurately."
         },
         "cfgToggleNoReEntryAfter": {
             title: "Enable No Re-Entry After Cutoff",
-            desc: "Master switch for the 'No Re-Entry After' time cutoff. When disabled, re-entries are allowed until strategy End Time.",
-            example: "Enable and set 14:45:00 to prevent opening fresh re-entry positions in the final 45 minutes."
+            desc: "Enables the time cutoff beyond which no fresh re-entries are punched.",
+            example: "Enable and set 14:45:00 on NSE."
         },
         "cfgToggleMtmTarget": {
             title: "Enable MTM Target & Lock-and-Trail",
-            desc: "Activates portfolio-level MTM profit target and Lock & Trail protection for this strategy.",
-            example: "Turn off if you only want leg-by-leg targets and an overall MTM Stoploss."
+            desc: "Activates portfolio-level MTM Target and Lock & Trail engine.",
+            example: "Turn OFF if using only leg-level targets."
         },
         "cfgToggleMtmSl": {
             title: "Enable MTM Stoploss",
-            desc: "Activates portfolio-level maximum MTM loss protection across all legs of this strategy.",
-            example: "Enable with ₹10,000 MTM SL so the whole basket exits if combined MTM hits -₹10,000."
-        },
-        "cfgCombinedPremType": {
-            title: "Combined Premium Condition Type",
-            desc: "Checks whether the sum of CE + PE premiums is Greater Than (>=) or Less Than (<=) your threshold before allowing entry.",
-            example: "Set '>= ₹350' to enter a short straddle only when combined ATM premium is rich enough (>= ₹350)."
+            desc: "Activates portfolio-level maximum MTM loss circuit breaker.",
+            example: "Protect overall capital with a hard -₹X portfolio stop."
         },
         "cfgCombinedPremVal": {
             title: "Combined Premium Threshold (₹)",
-            desc: "The combined CE + PE premium value in points/rupees required to satisfy the Combined Premium filter.",
-            example: "Value = 300 with '>=' waits until ATM CE + ATM PE >= ₹300 before punching orders."
+            desc: "Sum of CE + PE premium required to satisfy Combined Premium Filter.",
+            example: "Value = 300."
         },
         "cfgPremMaxDiffVal": {
             title: "Max Premium Difference Value",
-            desc: "Maximum allowed difference between CE and PE premiums (in ₹ or %) when 'Max difference' premium matching is active.",
-            example: "Set ₹15 so CE and PE only enter when |CE - PE| <= ₹15."
+            desc: "Threshold for |CE − PE| premium matching.",
+            example: "15 points or 10%."
         },
         "cfgPremCloseToVal": {
             title: "Close-To Premium Target (₹)",
-            desc: "Selects strikes whose option premiums are closest to this target rupee value when 'Close to' premium matching is active.",
-            example: "Set ₹100 to automatically pick the CE and PE strikes trading nearest to ₹100."
+            desc: "Target rupee premium when selecting OTM strikes closest to ₹X.",
+            example: "₹100 picks ~₹100 CE & PE."
         },
         "cfgPremRangeMin": {
             title: "Premium Range Minimum (₹)",
-            desc: "Lower bound of acceptable option premium when 'Premium Range' matching is selected.",
-            example: "Min = ₹80, Max = ₹120 only picks strikes trading between ₹80 and ₹120."
+            desc: "Minimum premium allowed per leg when Premium Range matching is active.",
+            example: "₹80."
         },
         "cfgPremRangeMax": {
             title: "Premium Range Maximum (₹)",
-            desc: "Upper bound of acceptable option premium when 'Premium Range' matching is selected.",
-            example: "Min = ₹80, Max = ₹120 skips any strike trading above ₹120."
+            desc: "Maximum premium allowed per leg when Premium Range matching is active.",
+            example: "₹150."
         },
 
-        // ==================== SECTION 9: STRADDLE LATCHER (0DTE / EXPIRY AUTO-RECENTER) ====================
+        // ==================== SECTION 9: STRADDLE LATCHER ====================
         "cfgToggleStraddleLatcher": {
             title: "Straddle Latcher (0DTE Auto-Recenter)",
-            desc: "Master toggle for dynamic Straddle Latcher. Periodically checks how far live ATM has drifted from your open straddle and automatically rolls legs back to the live ATM zone when your safe band is breached.",
-            example: "On CRUDEOILM at 7800 (step 50), if market drops to 7650 (3 strikes away > 2), Latcher exits 7800 CE/PE and opens 7650 CE/PE at the next scheduled check."
+            desc: "Master toggle for dynamic Straddle Latcher. Automatically rolls legs back toward live ATM across all freeze slices when spot breaches your safe band.",
+            example: "On CRUDEOILM at 7800, if spot drops to 7650 (>2 strikes), Latcher rolls open slices to 7650."
         },
         "cfgToggleLatcherSection": {
             title: "Enable Straddle Latcher Auto-Recenter",
-            desc: "Activates or pauses the Straddle Latcher engine for this strategy. When disabled, open legs remain at their original strikes until manual exit, SL, or Target.",
-            example: "Enable on expiry-day NIFTY or NATGASMINI/CRUDEOILM straddles to keep theta decay centered near ATM without manual intervention."
+            desc: "Activates or pauses the Straddle Latcher engine for this strategy.",
+            example: "Enable on trending expiry days to keep straddles centered."
         },
         "cfgLatcherRollStyle": {
             title: "Which Leg(s) to Move (Roll Style)",
-            desc: "Controls which legs Latcher rolls when distance breaches the safe band: Both CE & PE (full straddle recenter), CE Only, PE Only, Untested Leg Only (rolls the winning/OTM leg closer to ATM), or Tested Leg Only (rolls the ITM/pressured leg).",
-            example: "Straddle at 7800 and market rallies to 7950: 'Both CE & PE' shifts both to 7950; 'Untested Only' rolls 7800 PE up to 7950 while keeping 7800 CE."
+            desc: "Controls which leg(s) are squared off and re-entered during a Latcher shift.",
+            options: [
+                { name: "Move Both CE & PE (Full Straddle)", desc: "Exits both CE & PE (and realigns hedges) and re-enters centered straddle/strangle at new ATM.", example: "7800 CE+PE -> 7950 CE+PE." },
+                { name: "Move Only CE", desc: "Rolls only Call leg(s) toward new ATM while leaving PE untouched.", example: "Market drops: roll profitable 7800 CE down to 7650 CE to collect fresh credit." },
+                { name: "Move Only PE", desc: "Rolls only Put leg(s) toward new ATM while leaving CE untouched.", example: "Market rallies: roll 7800 PE up to 7950 PE." },
+                { name: "Move Untested Leg Only (Winning Side)", desc: "Automatically detects whichever leg is OTM/profitable and rolls only that winning leg closer to spot.", example: "Spot rallies -> rolls OTM PE up; Spot falls -> rolls OTM CE down." },
+                { name: "Move Tested Leg Only (ITM Side)", desc: "Rolls the challenged ITM leg to the new strike while leaving OTM leg alone.", example: "Defend the threatened side directly." }
+            ],
+            example: "'Move Both CE & PE' keeps a true delta-neutral straddle; 'Move Untested Leg Only' acts like an auto-inverting strangle."
         },
         "cfgLatcherCheckMode": {
             title: "Latcher Monitoring Mode",
-            desc: "Defines when distance checks trigger normal shifts: Clock-Aligned Minutes (e.g. 09:20, 09:25, 09:30), Fast Interval Seconds (every N seconds), Continuous (every ~1s tick), or Elapsed Minutes (N minutes since entry/last check).",
-            example: "Choose 'Clock-Aligned (Minutes)' with Interval 15 on CRUDEOILM to check cleanly at 14:15, 14:30, 14:45—ignoring mid-candle noise until Emergency Bypass triggers."
+            desc: "Defines the timing cadence for evaluating whether spot has left the safe band.",
+            options: [
+                { name: "Clock-Aligned (Minutes)", desc: "Evaluates cleanly at exact wall-clock minute boundaries (:00, :05, :15, :30...).", example: "Interval 15 checks at 10:15, 10:30, 10:45 IST." },
+                { name: "Fast Interval (Seconds)", desc: "Evaluates every N seconds continuously from entry.", example: "Interval 30 checks every 30 seconds." },
+                { name: "Continuous (Every Tick ~1s)", desc: "Evaluates continuously every ~1 second with zero interval wait.", example: "Fastest response for tight scalping." },
+                { name: "Elapsed Timer (Minutes)", desc: "Evaluates N minutes after entry or after the previous Latcher shift.", example: "Shifted at 10:07 with Interval 10 -> next check at 10:17." }
+            ],
+            example: "Use Clock-Aligned 5m or 15m + Emergency Bypass for clean noise-free rolling."
         },
         "cfgLatcherIntervalVal": {
             title: "Check Interval (Minutes / Seconds)",
-            desc: "Number of minutes (for Clock-Aligned / Elapsed) or seconds (for Fast Interval) between distance evaluations. Ignored when Monitoring Mode is Continuous.",
-            example: "Mode = Clock-Aligned + Interval = 5 checks at :00, :05, :10, :15...; Mode = Fast Interval + Interval = 15 checks every 15 seconds."
+            desc: "Minutes (for Clock-Aligned / Elapsed) or Seconds (for Fast Interval) between distance checks.",
+            example: "Interval = 5 under Clock-Aligned checks every 5 minutes."
         },
         "cfgLatcherComparator": {
             title: "Shift Trigger Rule (Comparator)",
-            desc: "'More than (> N strikes)' keeps the straddle unchanged at distance = N and rolls only at N+1 strikes away. 'At least (>= N strikes)' rolls as soon as distance reaches N strikes.",
-            example: "With Strikes Away = 2 on CRUDEOILM (step 50) centered at 7800: 'More than > 2' allows 7700–7900 and shifts at 7650/7950; 'At least >= 2' shifts immediately at 7700/7900."
+            desc: "Threshold comparison against Safe Band Distance.",
+            options: [
+                { name: "More than (> N strikes)", desc: "Triggers strictly when distance exceeds N strikes (e.g., for N=2, shifts at ≥3 strikes away).", example: "7800 with >2: 7700–7900 safe; shifts at 7650 / 7950." },
+                { name: "At least (>= N strikes)", desc: "Triggers as soon as distance hits N strikes (inclusive).", example: "7800 with >=2 shifts immediately at 7700 / 7900." }
+            ],
+            example: "'More than > 2' gives full 2-strike breathing room."
         },
         "cfgLatcherTriggerDist": {
             title: "Safe Band Distance (Strikes Away)",
-            desc: "Maximum distance in strike steps between live ATM and your straddle anchor before Latcher triggers a recenter roll. Supports 0.5-strike steps for midpoint triggers.",
-            example: "NATGASMINI (step 5) straddle at 330 with Trigger = 2 (> 2 strikes): safe band is 320–340; rolling triggers when ATM reaches 315 or 345."
+            desc: "Allowed strike drift from straddle anchor before Latcher rolls (supports 0.5 increments).",
+            example: "Distance = 2 on NIFTY (step 50) = ±100 pts safe zone."
         },
         "cfgLatcherTargetOffset": {
             title: "Move Offset (Strikes from ATM)",
-            desc: "How many strike steps away from live ATM to place the new rolled leg(s). Set 0 to roll directly onto exact live ATM.",
-            example: "Value = 0 rolls 7800 straddle directly to 7650 ATM; Value = 1 with 'OTM Strangle' rolls to 7700 CE + 7600 PE when ATM is 7650."
+            desc: "Number of strike steps away from live ATM for newly rolled strikes (0 = exact ATM).",
+            example: "Offset 0 rolls right onto ATM; Offset 1 creates a 1-strike OTM strangle."
         },
         "cfgLatcherTargetOffsetMode": {
             title: "Target Offset Direction",
-            desc: "Determines where Offset strikes are applied relative to live ATM: Behind ATM (conservative lag against trend), OTM Strangle (CE = ATM+N, PE = ATM-N), or Ahead of ATM (leads the trend).",
-            example: "Market rallies 7200 → 7350 with Offset = 1 (step 50): Behind ATM = 7300 CE/PE; OTM Strangle = 7400 CE + 7300 PE; Ahead of ATM = 7400 CE/PE."
+            desc: "How Move Offset is applied relative to live ATM when rolling.",
+            options: [
+                { name: "Behind ATM (Lagging)", desc: "Places new strikes N steps behind the direction spot moved from.", example: "Spot rallies 7200->7350, Offset 1 -> rolls to 7300 CE+PE." },
+                { name: "OTM Strangle (CE+N / PE-N)", desc: "Always places CE at ATM+N and PE at ATM−N.", example: "ATM 7350, Offset 1 -> 7400 CE + 7300 PE." },
+                { name: "Ahead of ATM (Leading)", desc: "Places new strikes N steps ahead in the trend direction.", example: "Spot rallies 7200->7350, Offset 1 -> rolls to 7400 CE+PE." }
+            ],
+            example: "'Behind ATM' avoids over-chasing reversals; 'OTM Strangle' gives wider range."
         },
         "cfgLatcherEmergencyBypass": {
             title: "Instant Emergency Bypass",
-            desc: "Overrides clock/minute timers and rolls immediately on any tick if spot surges beyond the Emergency Strikes threshold, protecting against sudden news/inventory spikes.",
-            example: "Even with a 15-min Clock check (next check at 14:30), if CRUDEOILM spikes 4 strikes at 14:21, Emergency Bypass rolls immediately without waiting 9 minutes."
+            desc: "Overrides clock/timer waits and rolls instantaneously if spot surges >= Emergency Strikes.",
+            example: "Spot jumps 4 strikes mid-candle -> rolls immediately without waiting for 15m clock."
         },
         "cfgLatcherEmergencyDist": {
             title: "Emergency Bypass Threshold (Strikes >=)",
-            desc: "Distance in strikes at or above which Instant Emergency Bypass fires immediately without waiting for the scheduled timer or Wick Hold.",
-            example: "Set Normal Trigger = 2 and Emergency = 4: normal 3-strike drift waits for the 5-min clock, while a 4-strike flash move shifts instantaneously."
+            desc: "Strike distance triggering immediate Emergency Bypass roll.",
+            example: "Trigger 2, Emergency 4."
         },
         "cfgLatcherMaxShifts": {
             title: "Max Shifts Per Day (0 = Unlimited)",
-            desc: "Hard cap on total Latcher rolls allowed today. Once reached, Latcher switches to 'Cap Reached' and only leg SL/Target/MTM protections remain active.",
-            example: "Set Max Shifts = 5 to prevent over-trading in a whipsaw market; after the 5th shift, positions hold until SL, Target, or End Time."
+            desc: "Daily cap on total Latcher rolls.",
+            example: "Max Shifts = 5 stops endless whipsaw rolling."
         },
         "cfgLatcherCooldownSec": {
             title: "Cooldown After Shift (Seconds)",
-            desc: "Minimum mandatory pause (in seconds) after completing a roll before another Latcher shift can trigger, preventing rapid ping-pong whipsaws.",
-            example: "Set 15s (or 30s on volatile NATGASMINI/CRUDEOILM) so Kotak margin & quotes settle cleanly before evaluating the next move."
+            desc: "Mandatory pause after a roll completes before evaluating the next shift.",
+            example: "15–30s lets Kotak margin & quotes settle cleanly."
         },
         "cfgLatcherConfirmSec": {
             title: "Wick Hold Confirmation (Seconds)",
-            desc: "Requires live ATM to stay outside the safe band continuously for N seconds before rolling (0 = immediate on check). Ignored by Emergency Bypass.",
-            example: "Set 10s so a brief 2-second spike above 2 strikes that snaps right back inside doesn't trigger an unnecessary roll and brokerage/slippage."
+            desc: "Requires ATM to remain outside Safe Band continuously for N seconds before rolling (ignored by Emergency Bypass).",
+            example: "10s filters 2-second flash spikes."
         },
         "cfgLatcherNoShiftAfter": {
             title: "No-Latch After Time Cutoff (IST)",
-            desc: "Optional IST time (HH:MM:SS) after which Latcher stops opening new shifts for the day while keeping existing SL, Target, and End-Time square-off active.",
-            example: "Set 15:10:00 for NIFTY or 23:10:00 for MCX CRUDEOILM/NATGASMINI to avoid rolling into thin illiquid spreads near market close."
+            desc: "Stops opening new Latcher shifts after this IST time.",
+            example: "15:10:00 (NSE) or 23:10:00 (MCX)."
         },
         "cfgLatcherPauseAboveMtm": {
             title: "Pause Latcher Above MTM (₹, 0 = Off)",
-            desc: "Optional strategy MTM profit threshold (in ₹) above which Latcher holds the current straddle steady to collect remaining theta decay without paying roll slippage.",
-            example: "Set ₹2,500 on CRUDEOILM: once strategy MTM reaches +₹2,500, Latcher pauses new rolls while SL/Target and Lock & Trail protect the profit."
+            desc: "Holds current straddle steady once strategy MTM exceeds +₹X to lock theta decay without roll slippage.",
+            example: "Pause above +₹50,000 MTM."
         },
         "cfgLatcherMinRollCredit": {
             title: "Min Combined Roll Credit (₹, 0 = Off)",
-            desc: "Skips rolling if the combined live premium (CE + PE) of the target strikes is below this minimum rupee value—protecting against rolling into near-zero expiry premiums.",
-            example: "Set ₹4.0 on NATGASMINI expiry evening so Latcher won't pay brokerage & slippage to roll into a 330 straddle worth only ₹2.50 combined."
+            desc: "Skips rolling if combined target-strike CE+PE premium is below ₹X.",
+            example: "Skip worthless ₹2 expiry rolls."
         },
         "cfgLatcherPauseReentry": {
             title: "Pause Latcher During Re-Entry",
-            desc: "Automatically pauses Latcher evaluations while any leg is in the middle of a Target/SL re-entry countdown or pending exit, preventing conflicting orders.",
-            example: "Enabled (recommended): if CE hits SL and is waiting for a 1-min candle close re-entry, Latcher waits until the CE re-entry completes before evaluating shifts."
+            desc: "Pauses Latcher while any leg is in an active SL/Target re-entry cycle.",
+            example: "Prevents race conditions between leg re-entry and latcher."
         },
         "cfgLatcherRealignHedges": {
             title: "Auto-Realign Hedges on Shift",
-            desc: "After shifting short legs to a new strike, automatically checks associated OTM Buy hedges and widens/realigns them if they crossed the short strike or exceeded Max Distance.",
-            example: "Enabled: if CE shifts from 7200 up to 7400 and your 8200 CE hedge is still valid, it stays; if CE shifted past the hedge or >22 strikes away, the hedge auto-realigns."
+            desc: "Checks associated OTM hedges after every shift and widens/rolls them across all slices if too close or too far.",
+            example: "Keeps all 200-lot hedges margin-valid after shifting 300+ pts."
         },
         "cfgLatcherMaxLoss": {
             title: "Max Roll Loss Stop (₹, 0 = Off)",
-            desc: "Pauses Latcher rolling for the day if total strategy P&L (Realised + Open MTM) drops to or below -₹X, stopping repeated whipsaw losses while leaving leg SL/Target active.",
-            example: "Set ₹3,000 on NATGASMINI: if bumpy reversals accumulate -₹3,000 strategy drawdown, Latcher pauses new shifts ('Paused Max Loss Stop') until manual review or MTM recovery."
+            desc: "Pauses Latcher rolling if total strategy MTM falls to -₹X.",
+            example: "Stops choppy whipsaw rolls once loss reaches threshold."
         },
         "latcherQuickPresetsLabel": {
             title: "Quick Cadence Presets",
-            desc: "One-click buttons that automatically configure Monitoring Mode and Check Interval (e.g. Live Continuous, 5s/15s/30s fast scalping, or 1m–30m Clock-Aligned candle checks) and turn Latcher ON.",
-            example: "Click '15m' for CRUDEOILM: sets Monitoring Mode = Clock-Aligned (Minutes), Interval = 15, and activates Straddle Latcher immediately."
+            desc: "One-click buttons setting Monitoring Mode + Check Interval and enabling Latcher.",
+            example: "Click '5m' or '15m' for instant setup."
         },
         "latcherLiveRulePreview": {
             title: "Live Latcher Rule Summary",
-            desc: "Shows a live plain-English summary of your active Latcher configuration (which legs move, check cadence, distance trigger, daily shift cap, and emergency bypass).",
-            example: "Reads 'Roll Both CE & PE | Every 5m (Clock) | Trigger > 2 strikes | Max 5 shifts | ⚡ Bypass >=4' and updates instantly whenever you change a control."
+            desc: "Plain-English summary of active Latcher configuration.",
+            example: "Shows leg scope, cadence, trigger distance, shift cap & bypass."
         },
         "latcherSafeBandExample": {
             title: "Dynamic Safe Band Example",
-            desc: "Automatically calculates concrete strike numbers for the currently selected Underlying and strike step so you can verify your Trigger Distance & Offset math before deploying live.",
-            example: "On CRUDEOILM (step 50) near 7500 with Trigger > 2: immediately displays Safe Band 7400–7600 and exact breakout shift strikes 7650 / 7350."
+            desc: "Live numeric strike band calculation for the chosen Underlying.",
+            example: "Displays exact breakout strikes dynamically."
         },
         "straddleLatcherLiveBadge": {
             title: "Live Straddle Latcher Status",
-            desc: "Real-time telemetry pill showing current straddle anchor strike, Safe Band range, Live ATM & distance in strikes, completed shifts vs cap, and countdown to next check.",
-            example: "Shows 'Straddle 7500 (Band 7400–7600) | ATM 7500 (0.0 strk) | Shifts: 0/5 | Next: 04:12' while active."
+            desc: "Telemetry pill showing current anchor, safe band, live ATM drift, shifts used, and next check countdown.",
+            example: "'Straddle 7500 | ATM 7500 | Shifts 0/5'."
+        },
+
+        // ==================== OTHER MODALS, FILTERS & LIVE LEG DROPDOWNS ====================
+        "newAlgoPreset": {
+            title: "Strategy Template Preset",
+            desc: "Pre-populates leg structure & default protections when creating a new strategy.",
+            options: [
+                { name: "Short Straddle (ATM CE + PE Sell)", desc: "Adds 1 SELL ATM CE + 1 SELL ATM PE with dynamic hedges & standard targets.", example: "Classic non-directional theta decay template." },
+                { name: "Short Strangle (OTM CE + PE Sell)", desc: "Adds OTM CE + OTM PE sells for wider breakeven range.", example: "Sell 4-OTM CE + 4-OTM PE." },
+                { name: "Iron Condor (OTM Sell + Far OTM Buy Hedges)", desc: "Explicit OTM Short legs + Far OTM Buy wings.", example: "Defined-risk range-bound strategy." },
+                { name: "Iron Fly (ATM Sell + OTM Wings Buy)", desc: "ATM Short Straddle + OTM protective Buy wings.", example: "High premium collection with capped tail risk." },
+                { name: "Blank / Custom Strategy", desc: "Starts empty so you can add custom multi-leg combinations manually.", example: "Calendar spread or ratio backspread." }
+            ],
+            example: "Choose 'Short Straddle' and pick NIFTY or CRUDEOILM."
+        },
+        "newAlgoUnderlying": {
+            title: "New Strategy Underlying",
+            desc: "Initial underlying instrument assigned to all template legs.",
+            options: UNDERLYING_DROPDOWN_OPTIONS,
+            example: "Defaults trading hours (09:15 for NSE/BSE, 09:00–23:30 for MCX) automatically."
+        },
+        "legSettingsMultipleSelect": {
+            title: "Multiple Strike Filter",
+            desc: "Rounds strike selection to broader multiples on high-step underlyings.",
+            options: [
+                { name: "None", desc: "Uses every available exchange strike step.", example: "NIFTY uses all 50-pt strikes (25800, 25850, 25900)." },
+                { name: "500/100 multiple", desc: "Restricts strikes to round 100/500 multiples for maximum orderbook liquidity.", example: "NIFTY picks only 25800, 25900, 26000 (skips 25850)." }
+            ],
+            example: "Choose '500/100 multiple' if deploying huge lots needing deepest liquidity."
+        },
+        "legSettingsHedgeInitialOtm": {
+            title: "Hedge Initial Distance (OTM Steps)",
+            desc: "Sets how many strike steps Out-of-the-Money the protective BUY hedge is bought relative to the short strike at initial entry.",
+            options: [
+                { name: "OTM 5 .. OTM 10", desc: "Tighter protective wing: higher hedge cost, lowest margin & tightest tail cap.", example: "OTM 8 on NIFTY = 400 pts away." },
+                { name: "OTM 12 .. OTM 20 (Recommended)", desc: "Balanced cheap OTM wing: pennies of theta decay while keeping full Kotak SPAN margin benefit (~65% off).", example: "OTM 20 on NIFTY = 1000 pts away (~₹4–₹8 premium)." },
+                { name: "OTM 21 .. OTM 30", desc: "Deep cheap wing: ultra-low hedge cost (verify strike liquidity on MCX).", example: "OTM 25 on NIFTY = 1250 pts away." }
+            ],
+            example: "OTM 15–20 gives best margin-per-rupee efficiency on NIFTY."
+        },
+        "legSettingsHedgeResetOtm": {
+            title: "Hedge Reset Distance on Re-Entry (OTM Steps)",
+            desc: "Target OTM distance used if the hedge auto-rolls/resets during re-entries or Latcher shifts.",
+            options: [
+                { name: "OTM 5 .. OTM 30", desc: "Keeps hedge within liquid OTM distance from the new rolled short strike.", example: "Set OTM 15–20 matching Initial Distance." }
+            ],
+            example: "Prevents hedges from drifting too far out or crossing in-the-money after large spot moves."
+        },
+        "candleRefFieldSelect": {
+            title: "Candle Reference OHLC Field",
+            desc: "Selects which price component of a historical 1-minute candle anchors SL & Target inside the Candle Inspector.",
+            options: [
+                { name: "Close", desc: "Final closing price of that 1-minute candle (AlgoTest/Stockmock standard).", example: "09:15 Candle Close = ₹142.50." },
+                { name: "Open", desc: "Opening tick of that minute.", example: "09:15 Candle Open." },
+                { name: "High / Low", desc: "Extreme High or Low tick reached inside that minute.", example: "Anchor SL against 09:15 wick high." },
+                { name: "Midpoint (H+L)/2", desc: "Midpoint average of High and Low.", example: "(150+140)/2 = ₹145." },
+                { name: "Pivot (H+L+C)/3", desc: "Typical price average of High, Low, Close.", example: "(150+140+145)/3 = ₹145." }
+            ],
+            example: "Choose 'Close' for standard backtest parity."
+        },
+        "orderbookOptionTypeSelect": {
+            title: "Orderbook Option Filter",
+            desc: "Filters broker orderbook rows by option type.",
+            options: [
+                { name: "All (CE/PE)", desc: "Shows both Calls and Puts.", example: "Full audit view." },
+                { name: "Call (CE) / Put (PE)", desc: "Isolates only CE or only PE orders.", example: "Check all 8 CE slices separately." }
+            ],
+            example: "Filter by PE when verifying PE hedge + sell slices."
+        },
+        "orderbookSideSelect": {
+            title: "Orderbook Side Filter",
+            desc: "Filters orderbook rows by transaction direction.",
+            options: [
+                { name: "All Sides", desc: "Shows both BUY and SELL orders.", example: "Full ledger." },
+                { name: "Buy / Sell", desc: "Shows only BUY (entries/hedges/exits) or only SELL orders.", example: "Verify all BUY hedges filled before SELL legs." }
+            ],
+            example: "Compare Buy vs Sell timestamps in seconds."
+        },
+        "orderbookStatusSelect": {
+            title: "Orderbook Status Filter",
+            desc: "Filters orders by exchange/Kotak Neo execution status.",
+            options: [
+                { name: "All Status", desc: "Shows all orders.", example: "Complete day's audit." },
+                { name: "Completed", desc: "Fully traded/filled orders.", example: "Confirm all freeze slices completed." },
+                { name: "Rejected", desc: "Orders rejected by broker RMS or exchange DPR.", example: "Quickly spot any rejection reasons." },
+                { name: "Cancelled", desc: "Cancelled resting SL/Target or OCO orders.", example: "Normal OCO auto-cancellations." },
+                { name: "Open / Pending", desc: "Resting Limit or Trigger-Pending SL-L orders currently live on exchange.", example: "Verify all 8 advance SL/Target slices are resting." }
+            ],
+            example: "Filter 'Rejected' anytime an error badge appears."
+        },
+        "live_ref_select_help": {
+            title: "Live Position SL/Target Reference Price Dropdown",
+            desc: "Allows live mid-trade recalculation of Target & Stoploss prices for an open position (automatically syncs all resting broker SL/Target slices!).",
+            options: [
+                { name: "Avg Fill (₹)", desc: "Resets SL/Target anchor to your actual entry fill price.", example: "Return from candle close back to fill price." },
+                { name: "Entry Candle Close / Open / High / Low / Mid", desc: "Anchors to the exact 1-minute candle OHLC bar of entry.", example: "Align manually to 09:15 Candle Close." },
+                { name: "Prior Minute (T-1) Close", desc: "Anchors to the completed minute just before entry.", example: "10:14 Close for 10:15 trade." },
+                { name: "🕯️ Candle Inspector / Pick Time...", desc: "Opens visual 1m candle picker for any minute today.", example: "Pick exact 09:29 candle OHLC." },
+                { name: "Underlying Spot Close / Current LTP / ✏️ Custom Price...", desc: "Locks to spot reference, resets SL/TGT relative to current LTP, or applies an exact typed price.", example: "Type Custom ₹140.00 to shift SL/TGT instantly." }
+            ],
+            example: "Select 'Entry Candle Close' to sync resting broker orders on the fly."
         }
     };
 
     let portalEl = null;
     let hideTimer = null;
+    let portalPinned = false;
 
     function ensurePortal() {
         if (portalEl) return portalEl;
         portalEl = document.createElement("div");
         portalEl.id = "algoHelpTooltipPortal";
         portalEl.setAttribute("role", "tooltip");
+        portalEl.addEventListener("mouseenter", () => {
+            if (hideTimer) {
+                clearTimeout(hideTimer);
+                hideTimer = null;
+            }
+        });
+        portalEl.addEventListener("mouseleave", () => {
+            portalPinned = false;
+            hideTooltip();
+        });
+        document.addEventListener("click", (e) => {
+            if (portalEl && !portalEl.contains(e.target) && !e.target.closest?.(".algo-help-dot")) {
+                portalPinned = false;
+                portalEl.classList.remove("visible");
+            }
+        });
         document.body.appendChild(portalEl);
         return portalEl;
     }
@@ -728,18 +1142,38 @@
             .replace(/"/g, "&quot;");
     }
 
-    function showTooltip(dotEl, key) {
+    function showTooltip(dotEl, key, pinOnClick = false) {
         const info = ALGO_TOOLTIPS[key];
         if (!info) return;
         if (hideTimer) {
             clearTimeout(hideTimer);
             hideTimer = null;
         }
+        if (pinOnClick) portalPinned = true;
         const portal = ensurePortal();
-        portal.innerHTML =
+        const hasOpts = Array.isArray(info.options) && info.options.length > 0;
+        portal.classList.toggle("has-options", hasOpts);
+
+        let html =
             `<div class="aht-title">${escapeHtml(info.title)}</div>` +
-            `<div class="aht-desc">${escapeHtml(info.desc)}</div>` +
-            `<div class="aht-example"><strong>Example:</strong> ${escapeHtml(info.example)}</div>`;
+            `<div class="aht-desc">${escapeHtml(info.desc)}</div>`;
+
+        if (hasOpts) {
+            html += `<div class="aht-options-hdr">Dropdown Options Explained (${info.options.length}) — Click ? to scroll</div>`;
+            html += `<div class="aht-options">`;
+            info.options.forEach(opt => {
+                html +=
+                    `<div class="aht-opt-item">` +
+                        `<div class="aht-opt-name">▸ ${escapeHtml(opt.name)}</div>` +
+                        `<div class="aht-opt-desc">${escapeHtml(opt.desc)}</div>` +
+                        (opt.example ? `<div class="aht-opt-ex"><strong>Ex:</strong> ${escapeHtml(opt.example)}</div>` : "") +
+                    `</div>`;
+            });
+            html += `</div>`;
+        }
+
+        html += `<div class="aht-example"><strong>Example:</strong> ${escapeHtml(info.example)}</div>`;
+        portal.innerHTML = html;
 
         portal.style.left = "-9999px";
         portal.style.top = "-9999px";
@@ -768,10 +1202,10 @@
     }
 
     function hideTooltip() {
-        if (!portalEl) return;
+        if (!portalEl || portalPinned) return;
         hideTimer = setTimeout(() => {
-            if (portalEl) portalEl.classList.remove("visible");
-        }, 60);
+            if (portalEl && !portalPinned) portalEl.classList.remove("visible");
+        }, 120);
     }
 
     function createDot(key) {
@@ -782,14 +1216,14 @@
         dot.setAttribute("data-help-key", key);
         dot.setAttribute("aria-label", ALGO_TOOLTIPS[key]?.title || "Help");
 
-        dot.addEventListener("mouseenter", () => showTooltip(dot, key));
+        dot.addEventListener("mouseenter", () => showTooltip(dot, key, false));
         dot.addEventListener("mouseleave", hideTooltip);
-        dot.addEventListener("focus", () => showTooltip(dot, key));
-        dot.addEventListener("blur", hideTooltip);
+        dot.addEventListener("focus", () => showTooltip(dot, key, false));
+        dot.addEventListener("blur", () => { portalPinned = false; hideTooltip(); });
         dot.addEventListener("click", (e) => {
             e.preventDefault();
             e.stopPropagation();
-            showTooltip(dot, key);
+            showTooltip(dot, key, true);
         });
         return dot;
     }
@@ -798,6 +1232,16 @@
         if (!el || !ALGO_TOOLTIPS[key]) return;
         if (el.querySelector(`.algo-help-dot[data-help-key="${key}"]`)) return;
         el.appendChild(createDot(key));
+    }
+
+    function attachDotAfterSelect(selEl, key) {
+        if (!selEl || !ALGO_TOOLTIPS[key]) return;
+        const parent = selEl.parentElement;
+        if (!parent) return;
+        if (parent.querySelector(`.algo-help-dot[data-help-key="${key}"]`)) return;
+        const dot = createDot(key);
+        dot.style.marginLeft = "4px";
+        selEl.insertAdjacentElement("afterend", dot);
     }
 
     function attachByInputId(inputId, key) {
@@ -811,11 +1255,22 @@
                 return;
             }
         }
-        // Fallback: direct parent or previous sibling label
         const box = inp.closest("div[id^='box_mtm_']");
         if (box) {
             const lbl = box.querySelector("label");
-            if (lbl) attachDotToLabel(lbl, key);
+            if (lbl) {
+                attachDotToLabel(lbl, key);
+                return;
+            }
+        }
+        // Inline label / previous sibling span
+        const prev = inp.previousElementSibling;
+        if (prev && (prev.tagName === "SPAN" || prev.tagName === "LABEL")) {
+            attachDotToLabel(prev, key);
+            return;
+        }
+        if (inp.tagName === "SELECT") {
+            attachDotAfterSelect(inp, key);
         }
     }
 
@@ -839,11 +1294,11 @@
     }
 
     function initAlgoTooltips() {
-        // 1. Standard form-group inputs/selects
         const idMappings = [
             ["cfgSegment", "cfgSegment"],
             ["cfgMultiplier", "cfgMultiplier"],
             ["cfgCushionMargin", "cfgCushionMargin"],
+            ["cfgPerLotMargin", "cfgPerLotMargin"],
             ["cfgBulkEdit", "cfgBulkEdit"],
             ["cfgStartTime", "cfgStartTime"],
             ["cfgEndTime", "cfgEndTime"],
@@ -860,6 +1315,7 @@
             ["cfgMtmSlValue", "cfgMtmSlValue"],
             ["cfgMtmSlAction", "cfgMtmSlAction"],
             ["cfgPremFrequency", "cfgPremFrequency"],
+            ["cfgPremMaxDiffType", "cfgPremMaxDiffType"],
             ["cfgEntryOrderType", "cfgEntryOrderType"],
             ["cfgHedgeOrderType", "cfgHedgeOrderType"],
             ["cfgEntryBufferType", "cfgEntryBufferType"],
@@ -921,11 +1377,23 @@
             ["cfgLatcherNoShiftAfter", "cfgLatcherNoShiftAfter"],
             ["cfgLatcherPauseAboveMtm", "cfgLatcherPauseAboveMtm"],
             ["cfgLatcherMinRollCredit", "cfgLatcherMinRollCredit"],
-            ["cfgLatcherMaxLoss", "cfgLatcherMaxLoss"]
+            ["cfgLatcherMaxLoss", "cfgLatcherMaxLoss"],
+            // Modal, Orderbook & Terminal Dropdowns
+            ["algoPositionsSortSelect", "algoPositionsSortSelect"],
+            ["straddleStrategySelect", "straddleStrategySelect"],
+            ["orderbookOptionTypeSelect", "orderbookOptionTypeSelect"],
+            ["orderbookSideSelect", "orderbookSideSelect"],
+            ["orderbookStatusSelect", "orderbookStatusSelect"],
+            ["newAlgoPreset", "newAlgoPreset"],
+            ["newAlgoUnderlying", "newAlgoUnderlying"],
+            ["legSettingsMultipleSelect", "legSettingsMultipleSelect"],
+            ["legSettingsHedgeInitialOtm", "legSettingsHedgeInitialOtm"],
+            ["legSettingsHedgeResetOtm", "legSettingsHedgeResetOtm"],
+            ["candleRefFieldSelect", "candleRefFieldSelect"]
         ];
         idMappings.forEach(([id, key]) => attachByInputId(id, key));
 
-        // 1b. Strategy Header Bar & Switch Controls (non-form-group layout)
+        // Strategy Header Bar & Switch Controls
         [
             ["cfgStrategyName", "cfgStrategyName"],
             ["cfgStrategyUnderlying", "cfgStrategyUnderlying"],
@@ -949,13 +1417,16 @@
         const noReLbl = noReInp?.closest(".straddle-form-group")?.querySelector("label");
         if (noReLbl) attachDotToLabel(noReLbl, "cfgToggleNoReEntryAfter");
 
-        // 2. Button-group labels
-        const btnGroupMap = [
-            ["btnMultModeManual", "mult_mode"],
+        // Unified Multiplier Mode label (works whether inside .straddle-form-group or unified bar span)
+        const multBtn = document.getElementById("btnMultModeManual");
+        const multLbl = multBtn?.closest(".straddle-form-group")?.querySelector("label") || multBtn?.parentElement?.previousElementSibling;
+        if (multLbl) attachDotToLabel(multLbl, "mult_mode");
+
+        // Other Button-group labels
+        [
             ["btnUndSpot", "grp_underlying_src"],
             ["btnTradeIntraday", "grp_trade_type"]
-        ];
-        btnGroupMap.forEach(([btnId, key]) => {
+        ].forEach(([btnId, key]) => {
             const btn = document.getElementById(btnId);
             const grp = btn?.closest(".straddle-form-group");
             const lbl = grp?.querySelector("label");
@@ -980,7 +1451,7 @@
             }
         });
 
-        // 3. Toggle chips & checkboxes
+        // Toggle chips & checkboxes
         const toggleIds = [
             ["cfgToggleMoveSlToCost", "cfgToggleMoveSlToCost"],
             ["cfgToggleWaitAndTrade", "cfgToggleWaitAndTrade"],
@@ -1005,12 +1476,10 @@
         ];
         toggleIds.forEach(([id, key]) => attachByToggleId(id, key));
 
-        // Ensure Section 9 header switch attaches tooltip to the section title span cleanly
         const secLatcherSwitch = document.getElementById("cfgToggleLatcherSection");
         const secLatcherHeader = secLatcherSwitch?.closest(".straddle-collapsible-header")?.querySelector(".algo-section-title");
         if (secLatcherHeader) attachDotToLabel(secLatcherHeader, "cfgToggleLatcherSection");
 
-        // Additional Section 9 helpers & live badge tooltips
         [
             ["latcherQuickPresetsLabel", "latcherQuickPresetsLabel"],
             ["latcherLiveRulePreview", "latcherLiveRulePreview"],
@@ -1020,7 +1489,6 @@
             if (el) attachDotToLabel(el, key);
         });
 
-        // 4. Premium Matching Radio Cards
         [
             ["radPremNone", "radPremNone"],
             ["radPremMaxDiff", "radPremMaxDiff"],
@@ -1032,7 +1500,6 @@
             if (lbl) attachDotToLabel(lbl, key);
         });
 
-        // 5. Legs Builder Table Column Headers
         const thMap = [
             ["Side", "th_side"],
             ["Prod", "th_prod"],
@@ -1055,8 +1522,9 @@
             if (match) attachDotToLabel(th, match[1]);
         });
 
-        // Hide tooltip on scroll so it never floats detached
-        window.addEventListener("scroll", hideTooltip, true);
+        window.addEventListener("scroll", () => {
+            if (!portalPinned) hideTooltip();
+        }, true);
     }
 
     if (document.readyState === "loading") {

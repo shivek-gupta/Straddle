@@ -124,19 +124,26 @@ FREEZE_LIMITS = {
     "BANKNIFTY": 600,    # Max order limit: 600 qty (20 lots * 30 = 600)
     "FINNIFTY": 1200,    # Max order limit: 1200 qty (20 lots * 60 = 1200)
     "MIDCPNIFTY": 2800,  # Max order limit: 2800 qty (23 lots * 120 = 2760)
-    "SENSEX": 1000,      # 50 lots * 20
-    "BANKEX": 900,       # 30 lots * 30
+    "SENSEX": 1000,      # 50 lots * 20 (Options)
+    "BANKEX": 900,       # 30 lots * 30 (Options)
     "CRUDEOIL": 10000,   # 100 lots * 100
     "CRUDEOILM": 10000,  # 1000 lots * 10
     "CRUDEOIL_NSE": 100, # 100 lots * 1
     "CRUDEOILM_NSE": 1000, # 1000 lots * 1
     "NATURALGAS": 60000, # 48 lots * 1250
     "NATGASMINI": 60000, # 240 lots * 250
-    "GOLD": 100,         # 100 lots * 1
+    "GOLD": 100,         # 100 lots * 1 (Options; Futures = 10 lots)
     "GOLDM": 10000,      # 100 lots * 100
     "SILVER": 600,       # 20 lots * 30
     "SILVERM": 600,      # 120 lots * 5
     "COPPER": 70000,     # 28 lots * 2500
+}
+
+# Futures-specific freeze limits (in lots) where Exchange differs from Options
+FUTURES_FREEZE_LIMIT_LOTS = {
+    "GOLD": 10,
+    "SENSEX": 25,
+    "BANKEX": 20,
 }
 
 # Minimum Price Tick Size per Underlying (Futures / Default)

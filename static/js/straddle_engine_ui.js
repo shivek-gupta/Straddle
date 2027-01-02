@@ -548,11 +548,31 @@ async function initStraddlePlatform() {
 }
 
 window._lastKnownSpot = 0.0;
+window._lastSpotPctMap = window._lastSpotPctMap || {};
 
-function updateSpotPriceDisplay(spot, atm, und) {
+function formatSpotWithPctHtml(fmtPrice, netChgPct) {
+    if (netChgPct !== undefined && netChgPct !== null && !isNaN(Number(netChgPct)) && Math.abs(Number(netChgPct)) < 100) {
+        const pct = Number(netChgPct);
+        const sign = pct > 0 ? "+" : "";
+        const clr = pct > 0 ? "#34d399" : (pct < 0 ? "#f43f5e" : "#94a3b8");
+        return `₹${fmtPrice} <span style="color:${clr}; font-size:0.9em; margin-left:3px;">(${sign}${pct.toFixed(2)}%)</span>`;
+    }
+    return `₹${fmtPrice}`;
+}
+
+function updateSpotPriceDisplay(spot, atm, und, netChg, netChgPct) {
     const spotEl = document.getElementById("straddleSpotPrice");
     const undLabel = document.getElementById("straddleUnderlyingLabel");
     const clean = String(und || window._activeGlobalUnderlying || "NIFTY").toUpperCase().replace(/\s+/g, "");
+    if (netChgPct !== undefined && netChgPct !== null && !isNaN(Number(netChgPct)) && Number(netChgPct) !== 0) {
+        window._lastSpotPctMap[clean] = Number(netChgPct);
+    } else if (netChgPct === 0 && netChg === 0) {
+        window._lastSpotPctMap[clean] = 0;
+    }
+    const effPct = (netChgPct !== undefined && netChgPct !== null && !isNaN(Number(netChgPct)))
+        ? Number(netChgPct)
+        : window._lastSpotPctMap[clean];
+
     if (undLabel && und) {
         const disp = (typeof COMMODITY_DISPLAY_NAMES !== "undefined" && COMMODITY_DISPLAY_NAMES[clean]) ? COMMODITY_DISPLAY_NAMES[clean] : und;
         undLabel.textContent = disp.toUpperCase() + ":";
@@ -563,9 +583,10 @@ function updateSpotPriceDisplay(spot, atm, und) {
         const fmtPrice = (numSpot >= 1000) ?
             numSpot.toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 }) :
             numSpot.toFixed(2);
+        const spotHtml = formatSpotWithPctHtml(fmtPrice, effPct);
 
         if (spotEl) {
-            spotEl.textContent = "₹" + fmtPrice;
+            spotEl.innerHTML = spotHtml;
             if (prev > 0 && Math.abs(numSpot - prev) > 0.01) {
                 const isUp = numSpot > prev;
                 spotEl.classList.remove("tick-flash-up", "tick-flash-down");
@@ -576,10 +597,10 @@ function updateSpotPriceDisplay(spot, atm, und) {
             }
         }
 
-        // Live update topbar pill asset spot price
+        // Live update topbar pill asset spot price + Day % change
         const topbarSpot = document.getElementById("topbarAssetSpot");
         if (topbarSpot) {
-            topbarSpot.textContent = "₹" + fmtPrice;
+            topbarSpot.innerHTML = spotHtml;
             if (prev > 0 && Math.abs(numSpot - prev) > 0.01) {
                 const isUp = numSpot > prev;
                 topbarSpot.classList.remove("tick-flash-up", "tick-flash-down");
@@ -596,7 +617,7 @@ function updateSpotPriceDisplay(spot, atm, und) {
             ? String(window._straddleState.activeStrategy.underlying).toUpperCase().replace(/\s+/g, "")
             : "";
         if (termSpotEl && (!activeStratUnd || clean === activeStratUnd)) {
-            termSpotEl.textContent = "₹" + fmtPrice;
+            termSpotEl.innerHTML = spotHtml;
             if (prev > 0 && Math.abs(numSpot - prev) > 0.01) {
                 const isUp = numSpot > prev;
                 termSpotEl.classList.remove("tick-flash-up", "tick-flash-down");
@@ -610,7 +631,7 @@ function updateSpotPriceDisplay(spot, atm, und) {
         // Live update focused asset hero card LTP and ATM
         const heroLtpEl = document.getElementById("activeUndLtp");
         if (heroLtpEl) {
-            heroLtpEl.textContent = "₹ " + fmtPrice;
+            heroLtpEl.innerHTML = "₹ " + spotHtml.replace(/^₹/, "");
             if (prev > 0 && Math.abs(numSpot - prev) > 0.01) {
                 const isUp = numSpot > prev;
                 heroLtpEl.classList.remove("tick-flash-up", "tick-flash-down");
@@ -677,7 +698,7 @@ async function fetchLiveSpotTick() {
             if (inTerminal && stratUnd && respUnd !== String(stratUnd).toUpperCase().replace(/\s+/g, "")) {
                 return;
             }
-            updateSpotPriceDisplay(data.spot, data.atm, respUnd);
+            updateSpotPriceDisplay(data.spot, data.atm, respUnd, data.net_change, data.net_change_pct);
             const activeChart = String(window._activeChartUnderlying || "");
             const isOptionChart = activeChart.includes("CE") || activeChart.includes("PE");
             if (!isOptionChart && typeof updateLiveCandleTick === "function" && activeChart === und) {
@@ -750,6 +771,8 @@ async function fetchStraddleState() {
             window._straddleState.broker_connected = s.broker_connected;
             window._straddleState.underlying_spot = s.underlying_spot;
             window._straddleState.underlying_symbol = s.underlying_symbol;
+            window._straddleState.underlying_net_change = s.underlying_net_change;
+            window._straddleState.underlying_net_change_pct = s.underlying_net_change_pct;
             window._straddleState.underlying_atm_strike = s.underlying_atm_strike;
             window._straddleState.total_mtm = s.total_mtm;
             window._straddleState.group_mtm = s.group_mtm;
@@ -1169,7 +1192,7 @@ function renderStraddleHeader(state) {
     }
 
     if (!window._activeGlobalUnderlying || window._activeGlobalUnderlying === state.underlying_symbol) {
-        updateSpotPriceDisplay(state.underlying_spot, state.underlying_atm_strike, state.underlying_symbol);
+        updateSpotPriceDisplay(state.underlying_spot, state.underlying_atm_strike, state.underlying_symbol, state.underlying_net_change, state.underlying_net_change_pct);
     }
 
     // Top Nav Total MTM
@@ -2445,11 +2468,12 @@ function renderStraddleAlgosTable(forceRebuild = false) {
             const dotColor = stInfo.dotColor;
 
             const multType = (s.multiplier_type || "MANUAL").toUpperCase();
-            const isManual = (multType !== "AUTO");
+            const isManual = !["AUTO", "PER_LOT_CAPITAL", "CAPITAL_DIV"].includes(multType);
             const multiplier = Math.max(1, parseInt(s.multiplier, 10) || 1);
             const cushionMargin = (s.cushion_margin !== undefined && s.cushion_margin !== null) ? Number(s.cushion_margin) : 15000;
+            const perLotMargin = Math.max(1, Number(s.per_lot_margin || 150000));
             const brokerMargin = Number(s.broker_margin_per_lot) || 130750.0;
-            const totalMarginPerLot = brokerMargin + cushionMargin;
+            const totalMarginPerLot = (multType === "PER_LOT_CAPITAL" || multType === "CAPITAL_DIV") ? perLotMargin : (brokerMargin + cushionMargin);
             let liveAvailCap = 0.0;
             if (window._straddleState?.margin?.available_margin !== undefined && window._straddleState?.margin?.available_margin !== null) {
                 liveAvailCap = parseFloat(window._straddleState.margin.available_margin);
@@ -2960,7 +2984,14 @@ async function onChangeAlgoMultiplier(strategyId, val) {
 window.onChangeAlgoMultiplier = onChangeAlgoMultiplier;
 
 function openStrategyInTerminal(strategyId, fallbackStrat = null) {
-    let strat = (window._straddleState.allStrategies || []).find(s => 
+    // Discard any queued stale auto-save timer from a prior algo before loading the selected one
+    if (window._straddleAutoSaveTimer) {
+        clearTimeout(window._straddleAutoSaveTimer);
+        window._straddleAutoSaveTimer = null;
+    }
+    window._straddleSettingsDirty = false;
+
+    let strat = (window._straddleState.allStrategies || []).find(s =>
         (s.strategy_id && String(s.strategy_id).trim().toLowerCase() === String(strategyId).trim().toLowerCase()) ||
         (s.name && String(s.name).trim().toLowerCase() === String(strategyId).trim().toLowerCase())
     );
@@ -2981,6 +3012,7 @@ function openStrategyInTerminal(strategyId, fallbackStrat = null) {
         if (undBadge) {
             undBadge.textContent = canonicalUnderlying(strat.underlying || "NIFTY");
         }
+        updateStraddleStrategyDropdown(window._straddleState.allStrategies || [], strat);
         populateStraddleSettingsForm(strat);
         renderStraddlePositions(strat.positions || [], strat.group_mtm || 0.0, strat.mtm || 0.0);
     }
@@ -3427,6 +3459,27 @@ async function submitRenameStraddleAlgo() {
             closeRenameStraddleAlgoModal();
             showStraddleToast(`Strategy renamed to '${newName}'`, "success", 2000);
 
+            // Cancel any pending auto-save that could overwrite the new name
+            if (window._straddleState?.activeStrategyId === strategyId) {
+                if (window._straddleAutoSaveTimer) {
+                    clearTimeout(window._straddleAutoSaveTimer);
+                    window._straddleAutoSaveTimer = null;
+                }
+                window._straddleSettingsDirty = false;
+            }
+
+            // Update local in-memory cache + localStorage immediately so opening it shows the new name
+            if (Array.isArray(window._straddleState?.allStrategies)) {
+                const sEntry = window._straddleState.allStrategies.find(s => s.strategy_id === strategyId);
+                if (sEntry) {
+                    sEntry.name = newName;
+                    sEntry.config_updated_at = Date.now() / 1000.0;
+                }
+                try {
+                    localStorage.setItem("straddle_cached_strategies", JSON.stringify(window._straddleState.allStrategies));
+                } catch (_) { }
+            }
+
             // Sync with active strategy if currently open
             if (window._straddleState?.activeStrategy && window._straddleState.activeStrategy.strategy_id === strategyId) {
                 window._straddleState.activeStrategy.name = newName;
@@ -3434,10 +3487,9 @@ async function submitRenameStraddleAlgo() {
                 if (cfgName) cfgName.value = newName;
                 const titleEl = document.getElementById("straddleTerminalStrategyTitle");
                 if (titleEl) titleEl.textContent = newName;
-                const opt = document.querySelector(`#straddleStrategySelect option[value="${strategyId}"]`);
-                if (opt) opt.textContent = newName;
             }
 
+            updateStraddleStrategyDropdown(window._straddleState?.allStrategies || [], window._straddleState?.activeStrategy);
             await fetchStraddleState();
             renderStraddleAlgosTable(true);
         } else {
@@ -5004,8 +5056,8 @@ function updateStraddleStrategyDropdown(strategies, activeStrat) {
     if (!sel) return;
 
     const activeId = activeStrat ? activeStrat.strategy_id : (window._straddleState?.activeStrategyId || null);
-    const curOpts = Array.from(sel.options).map(o => o.value).join(",");
-    const newOpts = (strategies || []).map(s => s.strategy_id).join(",");
+    const curOpts = Array.from(sel.options).map(o => `${o.value}:${o.textContent}`).join("||");
+    const newOpts = (strategies || []).map(s => `${s.strategy_id}:${s.name || s.strategy_id}`).join("||");
 
     if (curOpts !== newOpts || sel.options.length !== (strategies || []).length) {
         sel.innerHTML = "";
@@ -8823,12 +8875,16 @@ function populateStraddleSettingsForm(s) {
 
     document.getElementById("cfgSegment").value = s.segment || "Options";
     const multType = (s.multiplier_type || "MANUAL").toUpperCase();
-    setFormMultiplierMode(multType, false);
     document.getElementById("cfgMultiplier").value = s.multiplier || 1;
     const cushionInput = document.getElementById("cfgCushionMargin");
     if (cushionInput) {
         cushionInput.value = (s.cushion_margin !== undefined && s.cushion_margin !== null) ? s.cushion_margin : 15000;
     }
+    const perLotInput = document.getElementById("cfgPerLotMargin");
+    if (perLotInput) {
+        perLotInput.value = (s.per_lot_margin !== undefined && s.per_lot_margin !== null && Number(s.per_lot_margin) > 0) ? s.per_lot_margin : 150000;
+    }
+    setFormMultiplierMode(multType, false);
     updateFormAutoMultiplierPreview();
     if (typeof scheduleAutoMultiplierLiveRecalc === "function") {
         scheduleAutoMultiplierLiveRecalc();
@@ -9782,12 +9838,23 @@ function onToggleMtmSubSl(enabled) {
 }
 window.onToggleMtmSubSl = onToggleMtmSubSl;
 
+function getCurrentFormMultiplierMode() {
+    if (document.getElementById("grpPerLotCapMultiplier")?.style.display !== "none") return "PER_LOT_CAPITAL";
+    if (document.getElementById("grpAutoMultiplier")?.style.display !== "none") return "AUTO";
+    return "MANUAL";
+}
+window.getCurrentFormMultiplierMode = getCurrentFormMultiplierMode;
+
 function getActiveStrategyLots() {
     const active = window._straddleState?.activeStrategy || {};
-    const multType = (document.getElementById("grpAutoMultiplier")?.style.display !== "none") ? "AUTO" : "MANUAL";
+    const multType = getCurrentFormMultiplierMode();
     let mult = 1;
     if (multType === "MANUAL") {
         mult = parseInt(document.getElementById("cfgMultiplier")?.value) || 1;
+    } else if (multType === "PER_LOT_CAPITAL") {
+        const perLotM = Math.max(1, parseFloat(document.getElementById("cfgPerLotMargin")?.value) || 150000);
+        const avail = parseFloat(window._straddleState?.margin?.available_margin ?? window._straddleMargin?.available_margin ?? 0) || 0;
+        mult = Math.max(1, Math.floor(avail / perLotM) || parseInt(active.effective_multiplier || active.multiplier || 1) || 1);
     } else {
         mult = parseInt(active.effective_multiplier || active.multiplier || 1) || 1;
     }
@@ -11272,6 +11339,7 @@ function serializeCurrentStrategySettings() {
 
     const multParsed = parseInt(document.getElementById("cfgMultiplier")?.value, 10);
     const cushionParsed = parseFloat(document.getElementById("cfgCushionMargin")?.value);
+    const perLotParsed = parseFloat(document.getElementById("cfgPerLotMargin")?.value);
     const mtmTgtVal = parseFloat(document.getElementById("cfgMtmTargetValue")?.value);
     const mtmSlVal = parseFloat(document.getElementById("cfgMtmSlValue")?.value);
 
@@ -11282,9 +11350,10 @@ function serializeCurrentStrategySettings() {
         name: (inputName && inputName.trim()) ? inputName.trim() : (active.name || "Custom Straddle Strategy"),
         underlying: stratUnd,
         enabled: active.enabled !== false,
-        multiplier_type: (document.getElementById("grpAutoMultiplier")?.style.display !== "none") ? "AUTO" : "MANUAL",
+        multiplier_type: getCurrentFormMultiplierMode(),
         multiplier: (!isNaN(multParsed) && multParsed > 0) ? multParsed : 1,
         cushion_margin: !isNaN(cushionParsed) ? Math.max(0, cushionParsed) : 15000.0,
+        per_lot_margin: (!isNaN(perLotParsed) && perLotParsed >= 1000) ? perLotParsed : 150000.0,
         segment: document.getElementById("cfgSegment")?.value || "Options",
         start_time: document.getElementById("cfgStartTime")?.value || "09:15:56",
         end_time: document.getElementById("cfgEndTime")?.value || "15:29:50",
@@ -16805,25 +16874,37 @@ window.resetBasketAutoName = resetBasketAutoName;
 // Note: onStrategyUnderlyingChange is consolidated and defined in the Strategy Builder section.
 
 function setFormMultiplierMode(mode, syncToServer = true) {
-    const isManual = (mode === "MANUAL");
+    const normMode = String(mode || "MANUAL").toUpperCase();
+    const isPerLotCap = (normMode === "PER_LOT_CAPITAL" || normMode === "CAPITAL_DIV");
+    const isAuto = (normMode === "AUTO");
+    const isManual = (!isAuto && !isPerLotCap);
+    const effMode = isPerLotCap ? "PER_LOT_CAPITAL" : (isAuto ? "AUTO" : "MANUAL");
+
     const btnMan = document.getElementById("btnMultModeManual");
     const btnAuto = document.getElementById("btnMultModeAuto");
+    const btnCap = document.getElementById("btnMultModePerLotCap");
     const grpMan = document.getElementById("grpManualMultiplier");
     const grpAuto = document.getElementById("grpAutoMultiplier");
+    const grpCap = document.getElementById("grpPerLotCapMultiplier");
 
     if (btnMan) {
-        btnMan.style.background = isManual ? "#2563eb" : "#1e293b";
+        btnMan.style.background = isManual ? "#2563eb" : "#161822";
         btnMan.style.color = isManual ? "#fff" : "#94a3b8";
     }
     if (btnAuto) {
-        btnAuto.style.background = !isManual ? "#059669" : "#1e293b";
-        btnAuto.style.color = !isManual ? "#fff" : "#94a3b8";
+        btnAuto.style.background = isAuto ? "#059669" : "#161822";
+        btnAuto.style.color = isAuto ? "#fff" : "#94a3b8";
     }
-    if (grpMan) grpMan.style.display = isManual ? "" : "none";
-    if (grpAuto) grpAuto.style.display = !isManual ? "" : "none";
+    if (btnCap) {
+        btnCap.style.background = isPerLotCap ? "#7c3aed" : "#161822";
+        btnCap.style.color = isPerLotCap ? "#fff" : "#94a3b8";
+    }
+    if (grpMan) grpMan.style.display = isManual ? "flex" : "none";
+    if (grpAuto) grpAuto.style.display = isAuto ? "flex" : "none";
+    if (grpCap) grpCap.style.display = isPerLotCap ? "flex" : "none";
 
     updateFormAutoMultiplierPreview();
-    if (typeof scheduleAutoMultiplierLiveRecalc === "function") {
+    if (isAuto && typeof scheduleAutoMultiplierLiveRecalc === "function") {
         scheduleAutoMultiplierLiveRecalc();
     }
     if (typeof onAutoSizingFieldChange === "function") {
@@ -16832,33 +16913,36 @@ function setFormMultiplierMode(mode, syncToServer = true) {
 
     const activeStrat = window._straddleState?.activeStrategy;
     if (activeStrat) {
-        activeStrat.multiplier_type = mode;
+        activeStrat.multiplier_type = effMode;
         const sid = activeStrat.strategy_id;
         if (sid && syncToServer) {
             window._pendingMultiplierModes = window._pendingMultiplierModes || {};
-            window._pendingMultiplierModes[String(sid).trim()] = { mode: mode, timestamp: Date.now() };
+            window._pendingMultiplierModes[String(sid).trim()] = { mode: effMode, timestamp: Date.now() };
         }
         if (sid && Array.isArray(window._straddleState?.allStrategies)) {
             const found = window._straddleState.allStrategies.find(s => s.strategy_id === sid);
             if (found) {
-                found.multiplier_type = mode;
+                found.multiplier_type = effMode;
             }
         }
         renderStraddleAlgosTable(true);
 
         if (syncToServer && activeStrat.strategy_id) {
+            const plm = parseFloat(document.getElementById("cfgPerLotMargin")?.value) || activeStrat.per_lot_margin || 150000;
             fetch("/api/straddle/strategy/update_multiplier", {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
                 body: JSON.stringify({
                     strategy_id: activeStrat.strategy_id,
-                    multiplier_type: mode
+                    multiplier_type: effMode,
+                    per_lot_margin: plm
                 })
             }).then(r => r.json()).then(res => {
                 if (window._pendingMultiplierModes) delete window._pendingMultiplierModes[String(activeStrat.strategy_id).trim()];
                 if (res.success && res.strategy) {
                     Object.assign(activeStrat, res.strategy);
                     renderStraddleAlgosTable(true);
+                    updateFormAutoMultiplierPreview();
                 }
             }).catch(e => console.warn(e));
         }
@@ -16970,8 +17054,10 @@ window.scheduleAutoMultiplierLiveRecalc = scheduleAutoMultiplierLiveRecalc;
 
 function updateFormAutoMultiplierPreview(overrideMargin) {
     const cushionVal = parseFloat(document.getElementById("cfgCushionMargin")?.value) || 0;
+    const perLotVal = Math.max(1000, parseFloat(document.getElementById("cfgPerLotMargin")?.value) || 150000);
     const badge = document.getElementById("cfgAutoMultBadge");
-    if (!badge) return;
+    const capBadge = document.getElementById("cfgPerLotCapBadge");
+    const summaryBadge = document.getElementById("legsSizingSummaryBadge");
 
     const strat = window._straddleState?.activeStrategy;
     const und = (document.getElementById("cfgStrategyUnderlying")?.value || strat?.underlying || "NIFTY").toUpperCase();
@@ -16982,15 +17068,17 @@ function updateFormAutoMultiplierPreview(overrideMargin) {
         "MIDCPNIFTY": 110000.0,
         "SENSEX": 135000.0,
         "BANKEX": 135000.0,
-        "CRUDEOIL": 240000.0,
-        "CRUDEOILM": 24000.0,
-        "NATURALGAS": 175000.0,
-        "NATGASMINI": 45000.0,
-        "GOLD": 450000.0,
-        "GOLDM": 45000.0,
-        "SILVER": 320000.0,
-        "SILVERM": 65000.0,
-        "COPPER": 220000.0
+        "CRUDEOIL": 210000.0,
+        "CRUDEOILM": 21000.0,
+        "CRUDEOIL_NSE": 210000.0,
+        "CRUDEOILM_NSE": 21000.0,
+        "NATURALGAS": 140000.0,
+        "NATGASMINI": 28000.0,
+        "GOLD": 1815574.25,
+        "GOLDM": 181557.42,
+        "SILVER": 625000.0,
+        "SILVERM": 104500.0,
+        "COPPER": 285000.0
     };
 
     const dynHedgeChecked = document.getElementById("cfgToggleDynamicHedges") ? document.getElementById("cfgToggleDynamicHedges").checked : (strat?.dynamic_hedging || strat?.toggles?.dynamic_hedging);
@@ -17025,23 +17113,83 @@ function updateFormAutoMultiplierPreview(overrideMargin) {
     }
 
     const lots = totalPerLot > 0 ? Math.floor(avail / totalPerLot) : 0;
+    const capLots = perLotVal > 0 ? Math.floor(avail / perLotVal) : 0;
 
-    if (lots > 0) {
-        badge.innerHTML = `⚡ Auto: <b>${lots} Lots</b> (₹${(totalPerLot / 100000).toFixed(2)}L/lot)`;
-        badge.style.color = "#38bdf8";
-        badge.style.background = "rgba(56, 189, 248, 0.1)";
-        badge.title = `Broker Required: ₹${brokerMargin.toLocaleString('en-IN', { maximumFractionDigits: 0 })} + Cushion: ₹${cushionVal.toLocaleString('en-IN', { maximumFractionDigits: 0 })} = ₹${totalPerLot.toLocaleString('en-IN', { maximumFractionDigits: 0 })} / lot\nLive Available Capital: ₹${avail.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} ➔ ${lots} Lots`;
-    } else {
-        badge.innerHTML = `⚡ Auto: <b>0 Lots</b> (₹${(totalPerLot / 100000).toFixed(2)}L/lot)`;
-        badge.style.color = "#f87171";
-        badge.style.background = "rgba(248, 113, 113, 0.1)";
-        badge.title = `Live Available Capital (₹${avail.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}) is less than Required Margin per lot (₹${totalPerLot.toLocaleString('en-IN', { maximumFractionDigits: 0 })}). Minimum ₹${totalPerLot.toLocaleString('en-IN', { maximumFractionDigits: 0 })} needed for 1 lot.`;
+    if (badge) {
+        if (lots > 0) {
+            badge.innerHTML = `⚡ Auto: <b>${lots} Lots</b> (₹${(totalPerLot / 100000).toFixed(2)}L/lot)`;
+            badge.style.color = "#38bdf8";
+            badge.style.background = "rgba(56, 189, 248, 0.1)";
+            badge.title = `Broker Required: ₹${brokerMargin.toLocaleString('en-IN', { maximumFractionDigits: 0 })} + Cushion: ₹${cushionVal.toLocaleString('en-IN', { maximumFractionDigits: 0 })} = ₹${totalPerLot.toLocaleString('en-IN', { maximumFractionDigits: 0 })} / lot\nAvailable Margin: ₹${avail.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} ➔ ${lots} Lots`;
+        } else {
+            badge.innerHTML = `⚡ Auto: <b>0 Lots</b> (₹${(totalPerLot / 100000).toFixed(2)}L/lot)`;
+            badge.style.color = "#f87171";
+            badge.style.background = "rgba(248, 113, 113, 0.1)";
+            badge.title = `Available Margin (₹${avail.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}) is less than Required Margin per lot (₹${totalPerLot.toLocaleString('en-IN', { maximumFractionDigits: 0 })}).`;
+        }
     }
-    if (typeof syncSec8MultiplierBar === "function") {
-        syncSec8MultiplierBar();
+
+    if (capBadge) {
+        if (capLots > 0) {
+            capBadge.innerHTML = `🧮 Capital/Lot: <b>${capLots} Lots</b> (₹${(avail / 100000).toFixed(2)}L ÷ ₹${(perLotVal / 100000).toFixed(2)}L)`;
+            capBadge.style.color = "#c4b5fd";
+            capBadge.style.background = "rgba(167, 139, 250, 0.14)";
+            capBadge.title = `Available Margin: ₹${avail.toLocaleString('en-IN', { maximumFractionDigits: 0 })} ÷ ₹${perLotVal.toLocaleString('en-IN', { maximumFractionDigits: 0 })} per lot = ${capLots} Lots`;
+        } else {
+            capBadge.innerHTML = `🧮 Capital/Lot: <b>0 Lots</b> (₹${(perLotVal / 100000).toFixed(2)}L/lot)`;
+            capBadge.style.color = "#f87171";
+            capBadge.style.background = "rgba(248, 113, 113, 0.1)";
+            capBadge.title = `Available Margin (₹${avail.toLocaleString('en-IN', { maximumFractionDigits: 0 })}) is less than ₹${perLotVal.toLocaleString('en-IN', { maximumFractionDigits: 0 })}.`;
+        }
+    }
+
+    if (summaryBadge) {
+        const curMode = getCurrentFormMultiplierMode();
+        if (curMode === "PER_LOT_CAPITAL") {
+            summaryBadge.innerHTML = `🧮 Sizing: <b>Per-Lot Cap ${capLots}x</b> (₹${(perLotVal / 100000).toFixed(2)}L/lot) ▾`;
+        } else if (curMode === "AUTO") {
+            summaryBadge.innerHTML = `⚡ Sizing: <b>Auto ${lots}x</b> (Cushion ₹${cushionVal.toLocaleString('en-IN')}) ▾`;
+        } else {
+            const manM = Math.max(1, parseInt(document.getElementById("cfgMultiplier")?.value, 10) || 1);
+            summaryBadge.innerHTML = `⚙️ Sizing: <b>Manual ${manM}x</b> ▾`;
+        }
     }
 }
 window.updateFormAutoMultiplierPreview = updateFormAutoMultiplierPreview;
+
+let _perLotMarginSyncTimer = null;
+function onFormPerLotMarginChange(val) {
+    const parsed = parseFloat(val);
+    const perLot = (!isNaN(parsed) && parsed >= 1000) ? parsed : 150000;
+    updateFormAutoMultiplierPreview();
+    const activeStrat = window._straddleState?.activeStrategy;
+    if (activeStrat && activeStrat.strategy_id) {
+        activeStrat.per_lot_margin = perLot;
+        clearTimeout(_perLotMarginSyncTimer);
+        _perLotMarginSyncTimer = setTimeout(async () => {
+            try {
+                const resp = await fetch("/api/straddle/strategy/update_multiplier", {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({
+                        strategy_id: activeStrat.strategy_id,
+                        multiplier_type: getCurrentFormMultiplierMode(),
+                        per_lot_margin: perLot
+                    })
+                });
+                const res = await resp.json();
+                if (res.success && res.strategy) {
+                    Object.assign(activeStrat, res.strategy);
+                    updateFormAutoMultiplierPreview();
+                    renderStraddleAlgosTable(true);
+                }
+            } catch (e) {
+                console.warn("Error updating per_lot_margin:", e);
+            }
+        }, 350);
+    }
+}
+window.onFormPerLotMarginChange = onFormPerLotMarginChange;
 
 function onFormManualMultiplierChange(val) {
     const activeStrat = window._straddleState?.activeStrategy;

@@ -346,7 +346,11 @@ def api_straddle_spot():
     try:
         und = request.args.get("underlying", "NIFTY").upper()
         mgr = get_straddle_manager()
-        spot = mgr.get_cached_spot_price(und)
+        spot_info = mgr.get_cached_spot_info(und) if hasattr(mgr, "get_cached_spot_info") else {}
+        spot = float(spot_info.get("spot") or mgr.get_cached_spot_price(und))
+        prev_close = float(spot_info.get("prev_close") or 0.0)
+        net_change = float(spot_info.get("net_change") or 0.0)
+        net_change_pct = float(spot_info.get("net_change_pct") or 0.0)
         strike_steps = getattr(config, "STRIKE_STEPS", {})
         step = float(strike_steps.get(und, 50))
         atm = round(spot / step) * step if (spot > 0 and step > 0) else 0
@@ -355,6 +359,9 @@ def api_straddle_spot():
             "underlying": und,
             "spot": spot,
             "spot_price": spot,
+            "prev_close": prev_close,
+            "net_change": net_change,
+            "net_change_pct": net_change_pct,
             "atm": atm,
             "timestamp": datetime.now().strftime("%H:%M:%S")
         })
@@ -1127,6 +1134,7 @@ def api_straddle_strategy_update_multiplier():
         mult_type = data.get("multiplier_type")
         mult = data.get("multiplier")
         cushion = data.get("cushion_margin")
+        per_lot_margin = data.get("per_lot_margin")
         capital = data.get("available_capital")
         mgr = get_straddle_manager()
         res = mgr.update_strategy_multiplier(
@@ -1134,6 +1142,7 @@ def api_straddle_strategy_update_multiplier():
             multiplier_type=mult_type,
             multiplier=mult,
             cushion_margin=cushion,
+            per_lot_margin=per_lot_margin,
             available_capital=capital
         )
         return jsonify(res)

@@ -26,15 +26,15 @@ import config
 import kotak_auth
 import concurrent.futures
 
-_ORDER_THREAD_POOL = concurrent.futures.ThreadPoolExecutor(max_workers=40, thread_name_prefix="KotakFastOrder")
+_ORDER_THREAD_POOL = concurrent.futures.ThreadPoolExecutor(max_workers=64, thread_name_prefix="KotakFastOrder")
 
 
 class _KotakOrderRateLimiter:
     """Thread-safe token-bucket rate limiter for Kotak Neo order mutations (place/modify/cancel).
-    Allows a burst of up to 12 simultaneous order slices (0ms wait for 200-lot single leg or multi-leg bursts)
-    while pacing sustained traffic at 12 req/s to prevent Kotak 429 / HTTP/2 GOAWAY drops.
+    Allows a burst of up to 16 simultaneous order slices (0ms wait for 200-lot multi-slice legs)
+    while pacing sustained traffic at 15 req/s to prevent Kotak 429 / HTTP/2 GOAWAY drops.
     """
-    def __init__(self, rate_per_sec: float = 12.0, burst_capacity: float = 12.0):
+    def __init__(self, rate_per_sec: float = 15.0, burst_capacity: float = 16.0):
         self._lock = threading.Lock()
         self._rate = float(rate_per_sec)
         self._capacity = float(burst_capacity)
@@ -69,7 +69,7 @@ class _KotakOrderRateLimiter:
             self._tokens = 0.0
 
 
-_KOTAK_ORDER_LIMITER = _KotakOrderRateLimiter(rate_per_sec=12.0, burst_capacity=12.0)
+_KOTAK_ORDER_LIMITER = _KotakOrderRateLimiter(rate_per_sec=15.0, burst_capacity=16.0)
 _TAG_SEQ = 0
 _TAG_LOCK = threading.Lock()
 _IST_TZ = datetime.timezone(datetime.timedelta(hours=5, minutes=30)) if hasattr(datetime, "timezone") else None
@@ -157,6 +157,15 @@ def _is_kotak_disconnected() -> bool:
     return False
 
 
+def _normalize_kotak_freeze_qty(raw_frz: int, lot_size: int = 0, segment: str = "NSE_FO") -> int:
+    """Normalize NSE lFreezeQty strict '>' thresholds (e.g. 1801 -> 1800, 601 -> 600)."""
+    rf = int(raw_frz or 0)
+    lr = int(lot_size or 0)
+    if str(segment or "").upper() == "NSE_FO" and rf > 100 and (rf % 10 == 1 or (lr > 0 and (rf % lr) == 1)):
+        return rf - 1
+    return rf
+
+
 def _init_kotak_symbol_maps():
     """Initializes high-speed token and symbol resolution cache."""
     global _KOTAK_TOKEN_MAP, _KOTAK_DISPLAY_MAP, _MAP_LOADED
@@ -185,8 +194,7 @@ def _init_kotak_symbol_maps():
                                 if tsym:
                                     _KOTAK_LOT_MAP[tsym.upper()] = lot_r
                             if raw_frz > 0 and raw_frz < 90000000:
-                                # NSE lFreezeQty uses strict '>' threshold (e.g. 1801 -> max valid qty 1800)
-                                eff_frz = (raw_frz - 1) if (seg == "NSE_FO" and lot_r > 0 and (raw_frz % lot_r) == 1) else raw_frz
+                                eff_frz = _normalize_kotak_freeze_qty(raw_frz, lot_r, seg)
                                 if eff_frz > 0:
                                     _KOTAK_FREEZE_MAP[ikey_r] = eff_frz
                                     if tsym:
@@ -396,6 +404,9 @@ def get_freeze_limit_lots_for_symbol(symbol: str = "", instrument_key: str = "",
             return fl_lots
     if underlying:
         norm_u = config.normalize_underlying_key(underlying)
+        is_fut = "FUT" in sym_u and not _is_option_contract_symbol(symbol, instrument_key)
+        if is_fut and norm_u in getattr(config, "FUTURES_FREEZE_LIMIT_LOTS", {}):
+            return int(config.FUTURES_FREEZE_LIMIT_LOTS[norm_u])
         if norm_u in getattr(config, "FREEZE_LIMIT_LOTS", {}):
             return int(config.FREEZE_LIMIT_LOTS[norm_u])
     return 27 if "NIFTY" in s else 20
@@ -2159,8 +2170,8 @@ class KotakNeoBrokerAdapter(BaseBrokerAdapter):
         with ob_lock:
             now_ts = time.time()
             cache_age = now_ts - getattr(self, "_order_book_cache_ts", 0.0)
-            # Single-flight coalescing: even with force=True, share a <120ms-fresh snapshot across concurrent threads
-            if cache_age < (0.12 if force else max_age_sec):
+            # Single-flight coalescing: share a <40ms-fresh snapshot across concurrent threads on force=True
+            if cache_age < (0.04 if force else max_age_sec):
                 return list(self._order_book_cache) if getattr(self, "_order_book_cache", None) else []
             if now_ts < getattr(self, "_order_book_rl_until", 0.0):
                 return list(self._order_book_cache) if getattr(self, "_order_book_cache", None) else []
@@ -2210,6 +2221,8 @@ class KotakNeoBrokerAdapter(BaseBrokerAdapter):
                     f_qty = int(item.get("fldQty", item.get("filled_quantity", 0)) or 0)
                     prc = float(item.get("prc", item.get("price", 0.0)) or 0.0)
                     avg_prc = float(item.get("avgPrc", item.get("average_price", prc)) or prc)
+                    trg_prc = float(item.get("trgPrc", item.get("trigger_price", 0.0)) or 0.0)
+                    ot_raw = str(item.get("prcTp") or item.get("order_type") or "").upper().strip()
 
                     standardized.append({
                         "order_id": oid,
@@ -2219,8 +2232,11 @@ class KotakNeoBrokerAdapter(BaseBrokerAdapter):
                         "status": status,
                         "quantity": qty,
                         "filled_quantity": f_qty,
+                        "pending_quantity": max(0, qty - f_qty),
                         "price": prc,
                         "average_price": avg_prc,
+                        "trigger_price": trg_prc,
+                        "order_type": ot_raw,
                         "order_timestamp": item.get("ordDtTm") or item.get("order_timestamp") or time.strftime("%H:%M:%S"),
                         "status_message": item.get("rejRsn") or item.get("status_message") or "",
                         "product": item.get("prod", "MIS"),
@@ -2683,10 +2699,22 @@ class KotakNeoBrokerAdapter(BaseBrokerAdapter):
                                 best_bid = float(q.get("bid", 0.0) or (q.get("depth", {}).get("buy", [{}])[0].get("price", 0.0) if isinstance(q.get("depth"), dict) and q.get("depth", {}).get("buy") else 0.0))
                                 best_ask = float(q.get("ask", 0.0) or (q.get("depth", {}).get("sell", [{}])[0].get("price", 0.0) if isinstance(q.get("depth"), dict) and q.get("depth", {}).get("sell") else 0.0))
                                 q_ltp = float(q.get("ltp") or q.get("last_traded_price") or q.get("lp") or 0.0)
+                                q_ohlc = q.get("ohlc") if isinstance(q.get("ohlc"), dict) else {}
+                                q_prev_close = float(q_ohlc.get("close") or q.get("close") or q.get("pClose") or q.get("prev_close") or 0.0)
+                                q_net_chg = float(q.get("change") or q.get("net_change") or 0.0)
+                                if q_net_chg == 0.0 and q_prev_close > 0.0 and q_ltp > 0.0:
+                                    q_net_chg = round(q_ltp - q_prev_close, 2)
+                                q_high_rng = float(q.get("high_price_range") or q.get("upper_circuit_limit") or q.get("upper_ckt") or 0.0)
+                                q_low_rng = float(q.get("low_price_range") or q.get("lower_circuit_limit") or q.get("lower_ckt") or 0.0)
                                 entry = {
                                     "ltp": q_ltp,
                                     "bid": best_bid,
                                     "ask": best_ask,
+                                    "close": q_prev_close,
+                                    "prev_close": q_prev_close,
+                                    "net_change": q_net_chg,
+                                    "high_price_range": q_high_rng,
+                                    "low_price_range": q_low_rng,
                                     "oi": int(q.get("open_int", q.get("oi", 0)) or 0),
                                     "volume": int(q.get("last_volume", q.get("vol", 0)) or 0)
                                 }
